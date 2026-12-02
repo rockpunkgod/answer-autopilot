@@ -111,6 +111,16 @@
       "historical_ref": "AA-017 防止旧版已见的照片在改判图片后被当成新题"
     },
     {
+      "case_id": "FS-READ-012",
+      "domain": "reading",
+      "title": "冷启动首次未读角标在同级定时读取中先调度，保留发送、补语境和值守规则",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "fs_read_012_first_unread_badge_breaks_normal_read_ties",
+      "historical_ref": "AA-019 启动后首次侧栏扫描早于读取任务创建，导致未读角标未参与排序"
+    },
+    {
       "case_id": "FS-READ-GAP-001",
       "domain": "reading",
       "title": "动图导致的企业微信画面视觉不稳定与超长图片跨屏拼接",

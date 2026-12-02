@@ -66,8 +66,9 @@ impl Reader {
             }
             let mut note = note.to_string();
             if active.is_some_and(|j| j.priority == 3)
-                && task
-                    .is_some_and(|t| t.ready_since > 0. && when - t.ready_since > 30. && !t.urgent)
+                && task.is_some_and(|t| {
+                    t.ready_since > 0. && when - t.ready_since > 30. && t.notice != Notice::Urgent
+                })
                 && !calibrate
             {
                 note = format!(

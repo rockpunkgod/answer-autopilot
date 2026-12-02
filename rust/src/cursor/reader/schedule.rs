@@ -2,6 +2,13 @@ use super::*;
 use crate::cursor::{chat, layout, sidebar};
 use blake2::{Blake2b, Digest, digest::consts::U16};
 use std::collections::{BTreeMap, BTreeSet};
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Notice {
+    #[default]
+    Ordinary,
+    FirstUnread,
+    Urgent,
+}
 #[derive(Default)]
 struct Task {
     release: f64,
@@ -9,7 +16,7 @@ struct Task {
     ready_since: f64,
     runs: u64,
     note: String,
-    urgent: bool,
+    notice: Notice,
     notified_at: f64,
 }
 #[derive(Default)]
@@ -26,6 +33,7 @@ pub struct ReadJob {
     pub kind: &'static str,
     pub priority: u8,
     pub last_run: f64,
+    pub(crate) first_unread: bool,
     pub question: Value,
     offset: f64,
 }
@@ -38,7 +46,16 @@ impl ReadJob {
         } else {
             ("context".to_owned(), "context")
         };
-        Self { name, kind, group:group.into(), priority:0, last_run:0., question, offset:0. }
+        Self {
+            name,
+            kind,
+            group: group.into(),
+            priority: 0,
+            last_run: 0.,
+            first_unread: false,
+            question,
+            offset: 0.,
+        }
     }
 }
 impl Reader {
@@ -47,11 +64,22 @@ impl Reader {
         self.scheduling.sent_at.insert(g.into(), epoch());
     }
     pub fn notify(&mut self, g: &str, why: &str, urgent: bool, when: f64) {
-        if let Some(task) = self.scheduling.tasks.get_mut(&format!("read:{g}"))
-            && (task.note.is_empty() || urgent && !task.urgent)
-        {
+        use std::collections::btree_map::Entry;
+        let (task, notice) = match self.scheduling.tasks.entry(format!("read:{g}")) {
+            Entry::Vacant(entry) if urgent => (entry.insert(Task::default()), Notice::FirstUnread),
+            Entry::Vacant(_) => return,
+            Entry::Occupied(entry) => {
+                let task = entry.into_mut();
+                // The sidebar and open chat can both signal before the first ready() call.
+                if task.notice == Notice::FirstUnread && task.release == 0. {
+                    return;
+                }
+                (task, if urgent { Notice::Urgent } else { Notice::Ordinary })
+            }
+        };
+        if task.note.is_empty() || notice == Notice::Urgent && task.notice != Notice::Urgent {
             task.note = why.into();
-            task.urgent = urgent;
+            task.notice = notice;
             task.notified_at = when
         }
     }
@@ -138,7 +166,7 @@ impl Reader {
         }
         Ok(())
     }
-    /// Ready read/context jobs can be merged with the sending queue by priority, last_run and name.
+    /// A group's first unread alert breaks ties between ordinary polls only.
     pub fn ready(
         &mut self,
         db: &Connection,
@@ -178,14 +206,14 @@ impl Reader {
             let task = self.scheduling.tasks.entry(name.clone()).or_default();
             if !enabled.contains(group) {
                 task.release = 0.;
-                task.urgent = false;
+                task.notice = Notice::Ordinary;
                 task.note.clear();
                 task.ready_since = 0.;
                 continue;
             }
             let calibrate = ledger::kv(db, &format!("calibrate:{group}"))?.is_some();
             if !on_duty && !calibrate {
-                task.urgent = false;
+                task.notice = Notice::Ordinary;
                 task.note.clear();
                 task.ready_since = 0.;
                 continue;
@@ -202,22 +230,24 @@ impl Reader {
                 task.ready_since = 0.;
                 continue;
             }
-            let rank = if calibrate || task.urgent { 3 } else { 1 };
             if task.ready_since <= 0. {
                 task.ready_since = when
             }
+            let priority =
+                if calibrate || task.notice == Notice::Urgent || when - task.ready_since > 30. {
+                    3
+                } else {
+                    1
+                };
             let offset = enabled.iter().position(|&n| n == group).unwrap_or(0) as f64 * poll
                 / enabled.len() as f64;
             jobs.push(ReadJob {
                 name,
                 group: group.into(),
                 kind: "read",
-                priority: if when - task.ready_since > 30. {
-                    3
-                } else {
-                    rank
-                },
+                priority,
                 last_run: task.last_run,
+                first_unread: priority == 1 && task.notice == Notice::FirstUnread,
                 question: Value::Null,
                 offset,
             });
@@ -244,6 +274,7 @@ impl Reader {
                     2
                 },
                 last_run: context.last_run,
+                first_unread: false,
                 question: q,
                 offset: 0.,
             });
@@ -254,6 +285,7 @@ impl Reader {
             b.priority
                 .cmp(&a.priority)
                 .then(a.last_run.total_cmp(&b.last_run))
+                .then(b.first_unread.cmp(&a.first_unread))
                 .then(a.name.cmp(&b.name))
         });
         Ok(jobs)
@@ -274,7 +306,7 @@ impl Reader {
         task.runs += 1;
         task.ready_since = 0.;
         let note = std::mem::take(&mut task.note);
-        task.urgent = false;
+        task.notice = Notice::Ordinary;
         if job.kind == "context" {
             let id = job.question["id"].as_i64();
             if let Err(e) = self.fill_context(db, d, nav, st, &job.question, stop) {

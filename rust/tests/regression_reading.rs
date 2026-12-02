@@ -20,6 +20,100 @@ fn utc(iso: &str) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_read_012_first_unread_badge_breaks_normal_read_ties() {
+    use answer_autopilot::cursor::{kernel::select_job, queue, reader::Reader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let db = store.connection();
+    let mut settings = Settings::load(dir.path());
+    settings.values["groups"] = json!([
+        "fixture-a",
+        "fixture-b",
+        "fixture-d",
+        "fixture-r",
+        "fixture-z"
+    ]);
+    settings.values["test_mode"] = json!(false);
+    let enabled = ["fixture-a", "fixture-b", "fixture-r", "fixture-z"].map(str::to_owned);
+    let when = 1_000.;
+    for group in &enabled {
+        db.execute(
+            "INSERT INTO groups(name,enabled,initialized) VALUES(?,1,1)",
+            [group],
+        )
+        .unwrap();
+    }
+    db.execute("INSERT INTO groups(name,enabled) VALUES('fixture-d',0)", [])
+        .unwrap();
+    db.execute(
+        "UPDATE groups SET retry_at=? WHERE name='fixture-r'",
+        [when + 30.],
+    )
+    .unwrap();
+
+    let mut reader = Reader::default();
+    for group in ["fixture-d", "fixture-r", "fixture-z"] {
+        reader.notify(group, "侧栏出现未读角标（2 条）", true, when);
+    }
+    reader.notify("fixture-z", "当前打开的群画面有变化", true, when);
+    let ready = reader.ready(db, &settings, when, true).unwrap();
+    assert_eq!(
+        ready
+            .iter()
+            .map(|job| job.group.as_str())
+            .collect::<Vec<_>>(),
+        ["fixture-z", "fixture-a", "fixture-b"]
+    );
+    assert_eq!(ready[0].priority, ready[1].priority);
+    let select = |reader: &mut Reader, on_duty| {
+        let ready = reader.ready(db, &settings, when, on_duty).unwrap();
+        let sends = queue::schedule(db, &enabled, when, 300., true).unwrap();
+        select_job(&ready, &sends.ready, &Default::default())
+    };
+    assert_eq!(
+        select(&mut reader, true),
+        Some(("read:fixture-z".into(), false))
+    );
+
+    db.execute(
+        "INSERT INTO questions(group_name,student,status) VALUES('fixture-a','合成学生甲','NEEDS_CONTEXT')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(select(&mut reader, true), Some(("context".into(), false)));
+
+    db.execute(
+        "INSERT INTO questions(group_name,student,status,ack_state) VALUES('fixture-b','合成学生乙','READY','DUE')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        select(&mut reader, true),
+        Some(("send:fixture-b".into(), true))
+    );
+
+    reader.notify("fixture-b", "侧栏出现未读角标", true, when);
+    assert_eq!(
+        select(&mut reader, true),
+        Some(("read:fixture-b".into(), false))
+    );
+
+    let mut off_duty = Reader::default();
+    off_duty.notify("fixture-z", "侧栏出现未读角标", true, when);
+    let ready = off_duty.ready(db, &settings, when, false).unwrap();
+    assert_eq!(
+        ready.iter().map(|job| job.kind).collect::<Vec<_>>(),
+        ["context"]
+    );
+    assert_eq!(
+        select(&mut off_duty, false),
+        Some(("send:fixture-b".into(), true))
+    );
+}
+
 #[test]
 fn fs_read_006_unicode_letter_names_keep_distinct_senders() {
     for name in ["λ", "Λ", "ν", "Ж", "Мария", "かな", "한", "𠮷"] {

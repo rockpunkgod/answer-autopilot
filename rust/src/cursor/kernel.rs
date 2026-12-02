@@ -371,17 +371,22 @@ pub fn select_job(
 ) -> Option<(String, bool)> {
     let mut all = ready
         .iter()
-        .map(|r| (r.priority, r.last_run, r.name.clone(), false))
+        .map(|r| (r.priority, r.last_run, r.first_unread, r.name.clone(), false))
         .chain(
             sends
                 .keys()
-                .map(|g| (3, ran.get(g).map_or(0., |v| v.0), format!("send:{g}"), true)),
+                .map(|g| (3, ran.get(g).map_or(0., |v| v.0), false, format!("send:{g}"), true)),
         )
         .collect::<Vec<_>>();
-    all.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    all.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.1.total_cmp(&b.1))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+    });
     all.into_iter()
         .next()
-        .map(|(_, _, name, send)| (name, send))
+        .map(|(_, _, _, name, send)| (name, send))
 }
 impl State {
     fn turn(
