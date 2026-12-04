@@ -15,6 +15,25 @@ static KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 static KNOWS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"答案|正确|解析|错了|做错|不对|应该(?:是|选|填)|标答").unwrap());
+/// The student already states which choice or fill is right, e.g. “为什么第四题要选C不选A”.
+static STATED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"为(?:什么|啥|何)(?P<lead>[^。？?！!]{0,12}?)(?:选\s*[A-Ga-g](?:[^A-Za-z]|$)|填\s*[A-Za-z]+(?:[^A-Za-z]|$))|",
+        r"选\s*[A-Ga-g]\s*(?:而|却)?\s*不(?:是|选|能选)\s*[A-Ga-g](?:[^A-Za-z]|$)"
+    ))
+        .unwrap()
+});
+fn stated_answer(words: &str) -> bool {
+    STATED.captures_iter(words).any(|c| {
+        c.name("lead").is_none_or(|lead| {
+            let lead = lead.as_str().trim_end();
+            !lead.contains('我')
+                || ["要", "该", "应当", "得", "不能"]
+                    .iter()
+                    .any(|suffix| lead.ends_with(suffix))
+        })
+    })
+}
 static MEANING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"什么意思|怎么翻译|翻译|单词|短语|词组|读音|发音").unwrap());
 fn exercise(p: &Value) -> bool {
@@ -70,11 +89,12 @@ pub fn marking_check(
     }
     let own = words(q, true)?;
     let r = &q["reading"];
-    if if truthy(r) {
+    let settled = if truthy(r) {
         truthy(&r["knows_result"]) || truthy(&r["writing"]) || truthy(&r["asks_meaning"])
     } else {
         KNOWS.is_match(&own) || MEANING.is_match(&own) || WRITING.is_match(&own)
-    } {
+    };
+    if settled || stated_answer(&own) {
         return Ok(false);
     }
     if photos.iter().any(|p| {
@@ -101,6 +121,11 @@ pub fn grading_photos(
     ink: &mut impl FnMut(&Path) -> Option<bool>,
 ) -> WorkResult<Vec<Value>> {
     let id = qid(row)?;
+    if q["intent"]["requested_material"]["source_question_id"].is_i64() {
+        // The current message supplies only text in response to an invitation. Old
+        // pages can provide vocabulary context, but must not be re-graded as new work.
+        return Ok(Vec::new());
+    }
     let catalog = items(&q["image_catalog"]);
     let objective = |p: &&Value| {
         let t = s(&p["text"]);
@@ -159,10 +184,10 @@ pub fn settle(store: &Store, st: &Settings, row: &Value, grading: &Value) -> Wor
     }
     let marked = photos.iter().any(|p| truthy(&p["has_unassigned_marks"]))
         || photos
-        .iter()
-        .flat_map(|p| items(&p["materials"]))
-        .flat_map(|m| items(&m["items"]))
-        .any(|i| matches!(s(&i["mark"]), "对" | "错" | "看不清"));
+            .iter()
+            .flat_map(|p| items(&p["materials"]))
+            .flat_map(|m| items(&m["items"]))
+            .any(|i| matches!(s(&i["mark"]), "对" | "错" | "看不清"));
     let (kind, key, note) = if marked {
         (
             "确认批改",
@@ -181,4 +206,71 @@ pub fn settle(store: &Store, st: &Settings, row: &Value, grading: &Value) -> Wor
         event(store.connection(),&iso(),"INFO",&format!("{}：{} 的题{why}“{text}”",s(&row["group_name"]),s(&row["student"])),row)?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_ticket_015_stated_answer_skips_the_marking_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Settings::load(dir.path());
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let row = json!({"id":2,"group_name":"测试","student":"同学甲","updated_at":1.0});
+        let photo = json!({"id":3,"question_id":2,"kind":"image","role":"student",
+            "image_number":1,"image_path":"page.jpg",
+            "text":"4. What can be the most suitable title for the text?\nA. A long road.\nB. A new start.\nC. A hope for others.\nD. The first one."});
+        let gate = |words: &str| {
+            let q = json!({"id":2,"intent":{"category":1},"parts":[photo.clone(),
+                {"id":4,"question_id":2,"kind":"text","role":"student","text":words}],
+                "reading":{"explain":[4],"knows_result":false,"writing":false,
+                    "asks_meaning":false,"find_wrong":false}});
+            marking_check(&store, &st, &row, &q, &mut |_| Some(false)).unwrap()
+        };
+        for words in [
+            "老师，为什么第四题要选C不选A，好像A是主要出现的吧。",
+            "第4题为啥选C",
+            "第4题是选C而不是A吗",
+            "第58题为什么填was noted",
+            "老师，为什么我第四题要选C？",
+            "老师第4题为什么不选A",
+        ] {
+            assert!(!gate(words), "{words}");
+        }
+        for words in [
+            "老师，第4题讲一下",
+            "老师看看第四题",
+            "第4题我选了C",
+            "老师为什么要选择这个选项？",
+            "为什么这道题要填空？",
+            "为什么选不出来？",
+            "我选C不是很确定，老师帮我看看。",
+            "为什么第4题我选C但不知道对不对？",
+        ] {
+            assert!(gate(words), "{words}");
+        }
+    }
+
+    #[test]
+    fn fs_ticket_010_requested_text_does_not_grade_historical_exam_pages() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let row = json!({"id":2});
+        let mut q = json!({"id":2,"intent":{"category":3},"image_catalog":[
+            {"question_id":1,"image_path":"fixture.jpg","text":"阅读理解"}
+        ]});
+        let mut ink = |_: &Path| unreachable!("no ink scan for a text continuation");
+        assert_eq!(
+            grading_photos(&store, &row, &q, false, &mut ink)
+                .unwrap()
+                .len(),
+            1
+        );
+        q["intent"]["requested_material"] = json!({"source_question_id":1});
+        assert!(
+            grading_photos(&store, &row, &q, false, &mut ink)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

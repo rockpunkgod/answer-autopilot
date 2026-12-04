@@ -19,8 +19,19 @@ static ONLY: LazyLock<Regex> = LazyLock::new(|| {
 });
 static FIRST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"先(?:看|改|批|讲)?\s*(应用文|(?:读后)?续写)").unwrap());
-static GUIDANCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new("帮.{0,4}写|怎么写|如何写|思路|范文|指导|构思|素材|示范").unwrap());
+static GUIDANCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"帮(?:我(?:们)?|忙)?\s*(?:一起|试着|来|去)?\s*(?:续)?写|思路|范文|指导|构思|素材|示范|",
+        r"(?:怎么|怎样|如何)\s*(?:来|去|才能?)?\s*(?:写|设计|安排|设置|展开|推进|衔接|过渡|收尾)|",
+        r"(?:设计|安排|推进|衔接|过渡)\s*的?\s*(?:原则|标准|要点)\s*(?:是什么|有哪些|有什么)|",
+        r"(?:设计|安排|推进|衔接|过渡)\s*(?:有哪些|有什么|有何)\s*(?:原则|标准|要点)|",
+        r"(?:能不能|可不可以|是不是可以|能否)[^。？！?!]{0,28}(?:当作|当做|作为)[^。？！?!]{0,8}",
+        r"(?:情节|转折|波折|冲突|结尾|解决办法|解决方法)|",
+        r"(?:当作|当做|作为)[^。？！?!]{0,8}(?:情节|转折|波折|冲突|结尾|解决办法|解决方法)",
+        r"\s*(?:可以|合适|行)(?:吗|么)"
+    ))
+    .unwrap()
+});
 fn english(s: &str) -> Vec<String> {
     super::ENGLISH
         .find_iter(&s.to_lowercase())
@@ -610,6 +621,7 @@ pub fn missing_draft_request(units: &[Value], words: &str) -> String {
     }
 }
 pub fn units_to_tasks(units: &mut [Value], words: &str, origin: &Value) -> Vec<Value> {
+    let guidance = GUIDANCE.is_match(words);
     let (only, first) = (wanted(&ONLY, words), wanted(&FIRST, words));
     let mut order = (0..units.len()).collect::<Vec<_>>();
     order.sort_by_key(|&i| {
@@ -635,7 +647,7 @@ pub fn units_to_tasks(units: &mut [Value], words: &str, origin: &Value) -> Vec<V
             u["status"] = "skipped_by_student".into();
             continue;
         }
-        if !truthy(&u["draft"]) && !GUIDANCE.is_match(words) {
+        if !truthy(&u["draft"]) && !guidance && !truthy(&u["linked_guidance"]) {
             u["status"] = "仅题面".into();
             continue;
         }
@@ -648,4 +660,26 @@ pub fn units_to_tasks(units: &mut [Value], words: &str, origin: &Value) -> Vec<V
         tasks.push(json!({"type":u["kind"],"targets":"全文","material":u["label"],"focus":words,"unit":u,"images":images}))
     }
     tasks
+}
+
+#[cfg(test)]
+mod guidance_tests {
+    use super::units_to_tasks;
+    use serde_json::json;
+
+    #[test]
+    fn fs_ticket_014_pure_correction_request_is_not_a_request_to_write() {
+        let unit = json!({"kind":"读后续写","status":"pending","prompt":[[1,"整页"]],"draft":[]});
+        for words in ["帮我批改续写", "帮我评改续写", "帮我改一下续写"] {
+            let mut units = [unit.clone()];
+            assert!(units_to_tasks(&mut units, words, &2.into()).is_empty(), "{words}");
+            assert_eq!(units[0]["status"], "仅题面");
+        }
+        for words in ["帮我写续写", "帮我续写这一段", "帮我批改续写，第二段怎么设计？"] {
+            let mut units = [unit.clone()];
+            let tasks = units_to_tasks(&mut units, words, &2.into());
+            assert_eq!(tasks.len(), 1, "{words}");
+            assert_eq!(tasks[0]["focus"], words);
+        }
+    }
 }

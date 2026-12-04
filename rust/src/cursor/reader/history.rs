@@ -292,12 +292,16 @@ fn select_view(
             last_page = older;
         }
         let visible = sequence::records(&all);
+        let mut candidate_changes = read_anchor::Changes::default();
         if !active {
-            anchor = screen_tail
-                .and_then(|t| read_anchor::anchor(&visible, t, r.at, ack, false, true, changes));
-            if anchor.is_none() && !(screen_tail.is_some() && truthy(&saved["resynced"])) {
-                anchor = read_anchor::anchor(&visible, &tail, r.at, ack, true, false, changes)
-            }
+            (anchor, candidate_changes) = read_anchor::history_anchor(
+                &visible,
+                screen_tail,
+                &tail,
+                r.at,
+                ack,
+                truthy(&saved["resynced"]),
+            );
         }
         let date = anchor.is_some_and(|i| {
             tail.first()
@@ -460,6 +464,8 @@ fn select_view(
                 )?
             }
             h.restore()?;
+            changes.recalled.append(&mut candidate_changes.recalled);
+            changes.reloaded.append(&mut candidate_changes.reloaded);
             return Ok((all.split_off(i + 1), false));
         }
         if pages >= limit {

@@ -41,6 +41,18 @@ fn grammar_scope_distinguishes_the_perfect_auxiliary_from_passive_be() {
 }
 
 #[test]
+fn fs_verify_015_nonfinite_voice_is_not_absent() {
+    let old = "第8空填 looking。主句已有谓语，此处没有语态可选，只有分词形式要选。";
+    let revised = repair_explanation("语法填空", old).unwrap();
+    assert!(revised.contains("非谓语同样有主动和被动之分"));
+    assert!(revised.contains("逻辑主语"));
+    assert!(revised.starts_with("第8空填 looking。"));
+    assert!(repair_explanation("语法填空", &revised).is_none());
+    assert!(repair_explanation("语法填空", "不能说此处没有语态可选，只有分词形式要选。").is_none());
+    assert!(explanation_guidance("语法填空").contains("非谓语动词同样有主动、被动形式"));
+}
+
+#[test]
 fn grammar_scope_preserves_scoped_reasoning_and_corrections_of_a_bad_rule() {
     let good = [
         "本句的 now 把两个动作放在同一时间，因此这里用现在分词作伴随状语。",

@@ -65,7 +65,8 @@ impl<T:Transport> Models for Teacher<'_,T>{
                 let retry=conversation::conversation(self.ocr,spec,self.prompts,q,t,index,total)?;ask_answer(self.transport,teacher,&retry,None)?
             }
         }else{ask_answer(self.transport,teacher,&messages,None)?};
-        Ok(clean_answer(&k,&text))
+        let cleaned=clean_answer(&k,&text);
+        Ok(if let Some(pair)=super::spelling::pair(q,t) { pair.correct(&cleaned) } else { cleaned })
     }
     fn verdict(&mut self,q:&Value,t:&Value,ours:&Value,lines:&Value,analysis:&str,model:&str)->Result<Value,String>{
         let ours=ours.as_object().into_iter().flatten().filter_map(|(n,v)|n.parse().ok().map(|num|(num,spelling(v)))).collect::<BTreeMap<_,_>>();

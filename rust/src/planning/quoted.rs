@@ -187,10 +187,54 @@ pub fn rules(q: &Value, mut tasks: Vec<Value>) -> Result<Vec<Value>, String> {
 }
 
 pub fn resolve(q: &Value, tasks: Vec<Value>) -> Result<Vec<Value>, String> {
-    let mut tasks = rules(q, tasks)?
+    let mut tasks = split_quote_targets(q, rules(q, tasks)?)?
         .iter()
         .map(|task| reading(q, task))
         .collect::<Result<Vec<_>, _>>()?;
+    let groups = quote_groups(q);
+    let claimed: BTreeSet<_> = tasks
+        .iter()
+        .flat_map(|task| items(&task["quoted_messages"]))
+        .filter_map(Value::as_i64)
+        .flat_map(|id| groups.get(&id).into_iter().flatten().copied())
+        .collect();
+    for task in &mut tasks {
+        if let Some(fields) = task.as_object_mut() {
+            fields.shift_remove("quoted_verified_options");
+            fields.shift_remove("other_quote_request_ids");
+        }
+        let own: BTreeSet<_> = items(&task["quoted_messages"])
+            .iter()
+            .filter_map(Value::as_i64)
+            .flat_map(|id| groups.get(&id).into_iter().flatten().copied())
+            .collect();
+        if !claimed.is_empty() {
+            task["other_quote_request_ids"] = json!(claimed.difference(&own).collect::<Vec<_>>());
+        }
+        if !own.is_empty() {
+            let focus = items(&q["parts"])
+                .iter()
+                .filter(|p| p["id"].as_i64().is_some_and(|id| own.contains(&id)))
+                .map(|p| s(p.get("student_text").unwrap_or(&p["text"])))
+                .filter(|words| !words.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !focus.is_empty() {
+                task["focus"] = focus.into();
+            }
+        }
+        if !truthy(&task["images"]) {
+            let options: BTreeSet<_> = items(&q["parts"])
+                .iter()
+                .filter(|p| items(&task["quoted_messages"]).contains(&p["id"]))
+                .flat_map(|p| items(&p["quoted"]["verified_options"]))
+                .filter_map(Value::as_str)
+                .collect();
+            if !options.is_empty() {
+                task["quoted_verified_options"] = json!(options);
+            }
+        }
+    }
     if truthy(&q["context_plan"]["manual_kind"]) {
         return Ok(tasks);
     }
@@ -236,6 +280,51 @@ pub fn resolve(q: &Value, tasks: Vec<Value>) -> Result<Vec<Value>, String> {
     Ok(tasks)
 }
 
+fn split_quote_targets(q: &Value, tasks: Vec<Value>) -> Result<Vec<Value>, String> {
+    if truthy(&q["context_plan"]["manual_kind"]) {
+        return Ok(tasks);
+    }
+    let mut order = Vec::new();
+    for part in items(&q["parts"])
+        .iter()
+        .filter(|p| p["quoted"]["source"] == "answer")
+    {
+        let ns = printed(s(&part["quoted"]["text"]))?;
+        if let Some(n) = ns
+            .first()
+            .copied()
+            .filter(|n| ns.len() == 1 && !order.contains(n))
+        {
+            order.push(n);
+        }
+    }
+    if order.len() < 2
+        || items(&q["parts"])
+            .iter()
+            .any(|p| p["kind"] == "image" && p["role"] != "context")
+    {
+        return Ok(tasks);
+    }
+    let mut result = Vec::new();
+    for task in tasks {
+        let ns = named(&field(&task["targets"], ""))?;
+        if task["type"] == "阅读理解"
+            && !truthy(&task["images"])
+            && ns.len() > 1
+            && ns.iter().all(|n| order.contains(n))
+        {
+            for n in order.iter().filter(|n| ns.contains(n)) {
+                let mut scoped = task.clone();
+                scoped["targets"] = n.to_string().into();
+                result.push(scoped);
+            }
+        } else {
+            result.push(task);
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod followup_tests {
     use super::*;
@@ -256,8 +345,90 @@ mod followup_tests {
         ]});
         assert_eq!(resolve(&mixed, vec![stray, reading]).unwrap().len(), 2);
     }
+
+    #[test]
+    fn same_delivery_quotes_keep_distinct_current_words_and_verified_options() {
+        let q = json!({"student":"同学","parts":[
+            {"id":10,"kind":"text","role":"student","text":"第一处怎么想","student_text":"第一处怎么想","quoted":{"source":"answer","question_id":5,"text":"31题的选项顺序","verified_options":["A Topic","C Case"]}},
+            {"id":11,"kind":"text","role":"student","text":"@答疑老师"},
+            {"id":12,"kind":"text","role":"student","text":"我不懂两个模型","student_text":"我不懂两个模型","quoted":{"source":"answer","question_id":5,"text":"33题的主要内容","verified_options":["B Contrast","D Types"]}},
+            {"id":13,"kind":"text","role":"student","text":"对比吗"},
+            {"id":14,"kind":"text","role":"student","text":"怎么不对啊"}
+        ],"history":[{"id":5,"status":"SENT","partial":true,"delivered":true,"answer":"两题旧讲解"}],"image_catalog":[]});
+        let tasks = resolve(
+            &q,
+            vec![json!({"type":"阅读理解","targets":"31,33","images":[],"focus":"错误混入两条"})],
+        )
+        .unwrap();
+        assert_eq!(tasks[0]["images"], json!([]));
+        assert_eq!(
+            tasks[0]["quoted_verified_options"],
+            json!(["A Topic", "C Case"])
+        );
+        assert_eq!(tasks[1]["images"], json!([]));
+        assert_eq!(
+            tasks[1]["quoted_verified_options"],
+            json!(["B Contrast", "D Types"])
+        );
+        assert_eq!(tasks[0]["focus"], "第一处怎么想");
+        assert_eq!(tasks[1]["focus"], "我不懂两个模型\n对比吗\n怎么不对啊");
+        let first = crate::brain::turns::current_words(&q, &tasks[0], &[], false, 2);
+        assert!(first.contains("第一处怎么想"));
+        assert!(!first.contains("对比吗") && !first.contains("两个模型"));
+        let second = crate::brain::turns::current_words(&q, &tasks[1], &[], false, 2);
+        assert!(second.contains("对比吗") && !second.contains("第一处怎么想"));
+        let history = crate::brain::turns::history(&q, &tasks[1], &[], false, false, 2, false);
+        assert_eq!(history[1]["content"], "33题的主要内容");
+        let mut missing = q.clone();
+        missing["image_catalog"] = json!([]);
+        missing["parts"][0]["quoted"]["verified_options"] = Value::Null;
+        let tasks = resolve(&missing, tasks).unwrap();
+        assert_eq!(tasks[0]["other_quote_request_ids"], json!([12, 13, 14]));
+        assert!(tasks[0]["quoted_verified_options"].is_null());
+
+        // A separately named question in Chinese numerals is not a continuation
+        // of the quoted paragraph merely because it starts with “那”.
+        let mut independent = q.clone();
+        independent["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":15,"kind":"text","role":"student","text":"那第六题怎么做"}));
+        let tasks = resolve(
+            &independent,
+            vec![
+                json!({"type":"阅读理解","targets":"31,33","images":[]}),
+                json!({"type":"阅读理解","targets":"6","images":[]}),
+            ],
+        )
+        .unwrap();
+        assert!(!s(&tasks[1]["focus"]).contains("第六题"));
+        assert!(!items(&tasks[2]["other_quote_request_ids"]).contains(&json!(15)));
+        assert!(
+            crate::brain::turns::current_words(&independent, &tasks[2], &[], false, 3)
+                .contains("第六题")
+        );
+    }
+
+    #[test]
+    fn quoted_target_prefers_same_students_saved_page_to_same_number_on_another_paper() {
+        let plan = json!([{"type":"阅读理解","material":"Saved student paper","images":[1],"targets":"31"}]);
+        let q = json!({"parts":[{
+            "id":12,"kind":"text","role":"student","student_text":"这一题我还是不懂",
+            "quoted":{"source":"answer","question_id":5,"text":"31题请考虑全文主旨","verified_options":["A Shared figure","B Other outcome"]}
+        }],"history":[{"id":5,"status":"SENT","plan":plan.to_string(),"context_plan":"{\"catalog_ids\":[51]}"}],
+        "image_catalog":[{"id":98,"image_number":1,"question_id":7,"kind":"image"},
+                         {"id":51,"image_number":2,"question_id":5,"kind":"image"}]});
+        let tasks = resolve(
+            &q,
+            vec![json!({"type":"阅读理解","targets":"31","images":[]})],
+        )
+        .unwrap();
+        assert_eq!(tasks[0]["images"], json!([2]));
+        assert_eq!(tasks[0]["material"], "Saved student paper");
+        assert!(tasks[0]["quoted_verified_options"].is_null());
+    }
 }
-fn printed(text: &str) -> Result<BTreeSet<u32>, String> {
+pub(crate) fn printed(text: &str) -> Result<BTreeSet<u32>, String> {
     PRINTED
         .captures_iter(text)
         .map(|m| {
@@ -268,6 +439,42 @@ fn printed(text: &str) -> Result<BTreeSet<u32>, String> {
         })
         .collect()
 }
+
+fn quote_groups(q: &Value) -> BTreeMap<i64, Vec<i64>> {
+    static FOLLOW: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A(?:那|所以|因为|但|可是|然后|而且|也|就是|这样|对比|怎么|为什么|为啥|不对|还是|是不是)").unwrap()
+    });
+    static CHINESE_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"第\s*[一二三四五六七八九十]{1,4}\s*(?:道|个|小)?[题空]").unwrap()
+    });
+    let mut groups = BTreeMap::<i64, Vec<i64>>::new();
+    let mut last = None;
+    for p in items(&q["parts"]).iter().filter(|p| p["role"] != "context") {
+        let Some(id) = p["id"].as_i64() else { continue };
+        if truthy(&p["quoted"]) {
+            last = Some(id);
+            groups.entry(id).or_default().push(id);
+            continue;
+        }
+        let words = s(p.get("student_text").unwrap_or(&p["text"])).trim();
+        if p["kind"] == "text" && crate::intake_text::teacher_reminder(words) {
+            continue;
+        }
+        if p["kind"] == "text"
+            && p["role"] == "student"
+            && FOLLOW.is_match(words)
+            && !SPECIFIC.is_match(words)
+            && !CHINESE_NUMBER.is_match(words)
+            && let Some(group) = last.and_then(|id| groups.get_mut(&id))
+        {
+            group.push(id);
+        } else {
+            last = None;
+        }
+    }
+    groups
+}
+
 pub fn reading(q: &Value, task: &Value) -> Result<Value, String> {
     let parts = items(&q["parts"])
         .iter()
@@ -293,18 +500,50 @@ pub fn reading(q: &Value, task: &Value) -> Result<Value, String> {
         else {
             continue;
         };
-        let (Ok(plan), Ok(context)) = (
-            serde_json::from_str::<Value>(s(&source["plan"])),
-            serde_json::from_str::<Value>(s(&source["context_plan"])),
-        ) else {
-            continue;
-        };
         let own = printed(s(&p["student_text"]))?;
         let mentioned = printed(s(&quote["text"]))?;
         if mentioned.is_empty()
             || !asked.is_empty() && asked.is_disjoint(&mentioned)
             || !own.is_empty() && own.is_disjoint(&mentioned)
         {
+            continue;
+        }
+        let plan = serde_json::from_str::<Value>(s(&source["plan"])).unwrap_or_default();
+        let context = serde_json::from_str::<Value>(s(&source["context_plan"])).unwrap_or_default();
+        if items(&plan).is_empty()
+            && mentioned.len() == 1
+            && (asked.is_empty() || asked == mentioned)
+        {
+            let source_kind = s(&source["kind"]);
+            if source_kind != "阅读理解"
+                && (is_objective(source_kind) || is_writing(source_kind) || source_kind == "听力")
+            {
+                continue;
+            }
+            let recovered = (quote["exact"] == true)
+                .then(|| {
+                    crate::service::question_review::quoted_source_pages(
+                        catalog,
+                        source,
+                        *mentioned.first().unwrap(),
+                    )
+                })
+                .flatten();
+            if recovered.is_none()
+                && (truthy(&task["images"])
+                    || task["type"] != "阅读理解"
+                        && source_kind != "阅读理解"
+                        && !truthy(&quote["verified_options"]))
+            {
+                continue;
+            }
+            let (title, images) =
+                recovered.unwrap_or_else(|| (s(&task["material"]).to_owned(), Vec::new()));
+            found
+                .entry((source["id"].as_i64(), title, images, mentioned.clone()))
+                .or_insert_with(|| (task["reading_genre"].clone(), Vec::new()))
+                .1
+                .push(p["id"].clone());
             continue;
         }
         for t in items(&plan) {
@@ -369,4 +608,63 @@ pub fn reading(q: &Value, task: &Value) -> Result<Value, String> {
     out["quoted_reading"] = json!(id);
     out["quoted_messages"] = linked.into();
     Ok(out)
+}
+
+#[cfg(test)]
+mod manual_photo_tests {
+    use super::*;
+    #[test]
+    fn fs_ticket_012_exact_quote_recovers_owned_pages_without_an_old_plan() {
+        let pic = |id: i64, number: i64, qid: i64, text: &str| json!({"id":id,"image_number":number,"question_id":qid,"kind":"image","text":text});
+        let first = pic(
+            10,
+            1,
+            5,
+            "The volunteers worked together to restore coastal habitat for the birds.",
+        );
+        let second = pic(
+            11,
+            2,
+            5,
+            "17. What can volunteers learn from restoring coastal habitat?",
+        );
+        let foreign = pic(
+            12,
+            3,
+            8,
+            "17. What can volunteers learn from restoring coastal habitat?",
+        );
+        let request = json!({"id":41,"role":"student","kind":"text","student_text":"怎么找","quoted":{"source":"answer","exact":true,"question_id":5,"text":"第17题，你可以先从句子的主语入手。"}});
+        let mut q = json!({"parts":[request],"history":[{"id":5,"parts":[first,second]}],"image_catalog":[first,second,foreign]});
+        let t = json!({"type":"阅读理解","targets":"17","images":[]});
+        assert_eq!(reading(&q, &t).unwrap()["images"], json!([1, 2]));
+        let mut reversed = q.clone();
+        let title_page = pic(12, 3, 5, "");
+        reversed["image_catalog"] = json!([first, second, title_page]);
+        reversed["history"][0]["parts"] = json!([first, second, title_page, {"id":15,"question_id":5,"role":"student","kind":"text","text":"想请教第17题"}]);
+        assert_eq!(reading(&reversed, &t).unwrap()["images"], json!([1, 2, 3]));
+        reversed["history"][0]["parts"][3]["text"] = "另一篇呢".into();
+        assert_eq!(reading(&reversed, &t).unwrap()["images"], json!([1, 2]));
+        q["parts"][0]["quoted"]["exact"] = false.into();
+        assert_eq!(reading(&q, &t).unwrap()["images"], json!([]));
+        q["parts"][0]["quoted"]["exact"] = true.into();
+        let mut repeat = second.clone();
+        repeat["id"] = 13.into();
+        repeat["image_number"] = 4.into();
+        q["history"][0]["parts"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!({"kind":"text","text":"下一篇"}), repeat.clone()]);
+        q["image_catalog"].as_array_mut().unwrap().push(repeat);
+        assert_eq!(reading(&q, &t).unwrap()["images"], json!([]));
+
+        let grammar = json!({"parts":[{"id":1,"kind":"text","role":"student","student_text":"这里还是不懂",
+            "quoted":{"source":"answer","question_id":5,"text":"第17题，填which。","exact":true}}],
+            "history":[{"id":5,"kind":"语法填空","status":"SENT"}],"image_catalog":[]});
+        let task = json!({"type":"其他英语问题","targets":"17","images":[]});
+        assert_eq!(reading(&grammar, &task).unwrap(), task);
+        let mut unknown = grammar;
+        unknown["history"][0]["kind"] = "".into();
+        assert_eq!(reading(&unknown, &task).unwrap(), task);
+    }
 }

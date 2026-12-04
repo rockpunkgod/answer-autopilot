@@ -19,6 +19,30 @@ static RUST_TESTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)\b").unwrap());
 static TAP_TESTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*ok[ \t]+\d+[ \t]+-[ \t]+([^\r\n]+)").unwrap());
+/// These missing-crate diagnostics sometimes occur under heavy parallel linking.
+/// Match actual rustc diagnostic lines, not text inside an assertion or source excerpt.
+static STARVED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^error(?:\[E0463\]: can't find crate for `|: crate `[^`\r\n]+` required to be available in rlib format)").unwrap()
+});
+const RETRY_JOBS: u32 = 4;
+
+pub(super) fn starved_link(stderr: &str, stdout: &str) -> bool {
+    STARVED.is_match(stderr)
+        && !stderr.contains("error: test failed")
+        && !RUST_TESTS.is_match(stdout)
+}
+
+pub(super) fn retry_jobs(configured: Option<&str>, available: u32) -> Option<u32> {
+    let jobs = match configured {
+        None => available,
+        Some(value) => match value.parse::<i32>().ok()? {
+            n if n > 0 => n as u32,
+            n if n < 0 => available.saturating_sub(n.unsigned_abs()),
+            _ => return None,
+        },
+    };
+    (jobs > 1).then(|| RETRY_JOBS.min(jobs - 1))
+}
 
 pub(super) fn run(runner: &mut Runner) {
     let files: Vec<_> = MANAGED_RUST_FMT_FILES
@@ -91,11 +115,38 @@ pub(super) fn run(runner: &mut Runner) {
         },
     );
 
-    let mut units = runner.cargo("test", false);
-    units.args(["--lib", "--bins"]);
-    runner.run_check("rust_unit_tests", units, |runner, output, duration| {
-        test_result(runner, "rust_unit_tests", output, duration, "unit tests")
-    });
+    runner.run_cargo_check(
+        "rust_unit_tests",
+        |runner| {
+            let mut units = runner.cargo("test", false);
+            units.args(["--lib", "--bins"]);
+            units
+        },
+        |runner, output, duration| {
+            test_result(runner, "rust_unit_tests", output, duration, "unit tests")
+        },
+    );
+
+    // The native vision crate is a separate package, so its own unit tests need their own run.
+    if runner.options.features == super::Features::NativeOcr {
+        runner.run_cargo_check(
+            "rust_vision_unit_tests",
+            |runner| {
+                let mut vision = runner.vision_cargo("test");
+                vision.arg("--lib");
+                vision
+            },
+            |runner, output, duration| {
+                test_result(
+                    runner,
+                    "rust_vision_unit_tests",
+                    output,
+                    duration,
+                    "vision unit tests",
+                )
+            },
+        );
+    }
 
     let mut js = runner.command("node");
     js.args(["--check", "helpdesk/autopilot/ui/app.js"]);
@@ -191,11 +242,13 @@ pub(super) fn run(runner: &mut Runner) {
     runner.push(privacy);
 
     if matches!(runner.options.tier, Tier::L2 | Tier::L3) {
-        let mut regression = runner.cargo("test", false);
-        regression.args(["--test", "*"]);
-        runner.run_check(
+        runner.run_cargo_check(
             "rust_fault_regression_suites",
-            regression,
+            |runner| {
+                let mut regression = runner.cargo("test", false);
+                regression.args(["--test", "*"]);
+                regression
+            },
             |runner, output, duration| {
                 test_result(
                     runner,
@@ -368,6 +421,36 @@ fn catalog_coverage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_lost_crates_from_parallel_links_trigger_a_rebuild() {
+        assert!(starved_link(
+            "error[E0463]: can't find crate for `answer_autopilot`\n",
+            ""
+        ));
+        assert!(starved_link(
+            "error: crate `tokio` required to be available in rlib format, but was not found in this form\n",
+            ""
+        ));
+        assert!(!starved_link(
+            "error[E0425]: cannot find value `x` in this scope\n",
+            ""
+        ));
+        assert!(!starved_link(
+            "thread panicked: can't find crate for `answer_autopilot`\nerror: test failed, to rerun pass `--lib`\n",
+            "test fs_read_001 ... FAILED\n"
+        ));
+        assert!(!starved_link(
+            "error[E0463]: can't find crate for `answer_autopilot`\n",
+            "test fs_read_001 ... FAILED\n"
+        ));
+        assert_eq!(retry_jobs(None, 32), Some(4));
+        assert_eq!(retry_jobs(None, 2), Some(1));
+        assert_eq!(retry_jobs(Some("4"), 32), Some(3));
+        assert_eq!(retry_jobs(Some("2"), 32), Some(1));
+        assert_eq!(retry_jobs(Some("1"), 32), None);
+        assert_eq!(retry_jobs(Some("-2"), 4), Some(1));
+    }
 
     #[test]
     fn rust_runs_do_not_count_ignored_cases_as_catalog_coverage() {

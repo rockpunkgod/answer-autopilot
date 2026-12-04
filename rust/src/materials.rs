@@ -405,7 +405,10 @@ fn render(parts: &[Value], limit: usize) -> Result<Vec<String>, fancy_regex::Err
 }
 
 fn legacy(q: &Value) -> Result<String, fancy_regex::Error> {
-    let mut lines = vec![format!("【本次学生消息】学生：{}", display(&q["student"]))];
+    let mut lines = vec![format!(
+        "【本次学生消息】\n{}",
+        crate::brain::student_identity(&display(&q["student"]))
+    )];
     lines.extend(render(list(&q["parts"]), 6000)?);
     if meaningful(&q["history"]) {
         if !list(&q["parts"]).iter().any(|p| p["kind"] == "image") {

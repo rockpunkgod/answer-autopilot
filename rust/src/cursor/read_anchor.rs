@@ -1,6 +1,9 @@
 //! Legacy sequence-boundary evidence including exact-minute anchors, recalled posts and reloaded photos.
 use super::{
-    fingerprint::{ack_name_variant, name_similarity, norm_name, plain},
+    fingerprint::{
+        ack_name_variant, name_similarity, norm_name, plain, read_address_variant,
+        read_sender_variant,
+    },
     receipts::same,
 };
 use chrono::{Datelike, NaiveDate, TimeDelta};
@@ -82,6 +85,61 @@ pub fn recall(text: &str) -> Option<(bool, String)> {
         },
     ))
 }
+fn recall_notice(row: &Value) -> Option<(bool, String)> {
+    (row["side"] == "center")
+        .then(|| recall(s(row, "text")))
+        .flatten()
+}
+fn recalled_sender(row: &Value, notice: &(bool, String)) -> bool {
+    if notice.0 {
+        row["side"] == "right"
+    } else {
+        row["side"] == "left" && name_similarity(&norm_name(s(row, "sender")), &notice.1) >= 0.8
+    }
+}
+
+/// Walk outwards from the surviving anchor. Each missing bubble must be replaced by its own
+/// notice, in order. Notices already present in history occupy their original slots too.
+fn recall_slots_match(
+    history: &[&Value],
+    view: &[&Value],
+    old_anchor: usize,
+    new_anchor: usize,
+    dropped: &[usize],
+) -> bool {
+    let significant = |row: &&Value| row["side"] != "center" || recall_notice(row).is_some();
+    let matches = |index: usize, current: &Value| {
+        let stored = history[index];
+        if dropped.contains(&index) {
+            recall_notice(current).is_some_and(|notice| recalled_sender(stored, &notice))
+        } else if stored["side"] == "center" {
+            recall_notice(stored) == recall_notice(current)
+        } else {
+            same(current, stored)
+        }
+    };
+    let mut before = view[..new_anchor].iter().copied().rev().filter(significant);
+    if dropped[0] < old_anchor {
+        // Include old notices immediately before the first substitution: a cropped view with
+        // just one of two identical notices cannot establish which occurrence survived.
+        let start = history[..dropped[0]]
+            .iter()
+            .rposition(|r| r["side"] != "center")
+            .map_or(0, |i| i + 1);
+        for i in (start..old_anchor)
+            .rev()
+            .filter(|&i| significant(&history[i]))
+        {
+            if !before.next().is_some_and(|row| matches(i, row)) {
+                return false;
+            }
+        }
+    }
+    let mut after = view[new_anchor + 1..].iter().copied().filter(significant);
+    (old_anchor + 1..history.len())
+        .filter(|&i| significant(&history[i]))
+        .all(|i| after.next().is_some_and(|row| matches(i, row)))
+}
 type Score = (bool, usize, bool);
 type Candidate = (Score, std::cmp::Reverse<usize>, usize);
 struct Search<'a> {
@@ -93,6 +151,21 @@ struct Search<'a> {
     contextual_only: bool,
 }
 impl Search<'_> {
+    fn variant_at(&self, end: usize, stored: &[(usize, &Value)], pos: usize) -> bool {
+        let (index, m) = self.current[end];
+        let (j, r) = stored[pos];
+        read_sender_variant(m, r)
+            || end > 0
+                && pos > 0
+                && self.stamps[index].is_some()
+                && self.stamps[index] == self.stored_clocks[j]
+                && read_address_variant(m, r, self.current[end - 1].1, stored[pos - 1].1, self.ack)
+    }
+
+    fn same_at(&self, end: usize, stored: &[(usize, &Value)], pos: usize) -> bool {
+        same(self.current[end].1, stored[pos].1) || self.variant_at(end, stored, pos)
+    }
+
     fn find(&self, stored: &[(usize, &Value)]) -> Option<Candidate> {
         let &(j, last) = stored.last()?;
         let last_clock = self.stored_clocks[j];
@@ -102,7 +175,8 @@ impl Search<'_> {
             if last_clock.is_some() && clock.is_some() && clock != last_clock {
                 continue;
             }
-            if !same(m, last) {
+            let ordinary = same(m, last);
+            if !ordinary && !self.variant_at(end, stored, stored.len() - 1) {
                 let preceding = stored.len().checked_sub(2).map(|k| stored[k].1);
                 if !(m["side"] == "right"
                     && last["side"] == "right"
@@ -135,7 +209,7 @@ impl Search<'_> {
             let mut run = 1;
             while run <= end
                 && run < stored.len()
-                && same(self.current[end - run].1, stored[stored.len() - run - 1].1)
+                && self.same_at(end - run, stored, stored.len() - run - 1)
             {
                 run += 1
             }
@@ -150,7 +224,10 @@ impl Search<'_> {
                     .rev()
                     .flat_map(|(_, m)| old(m).into_iter().rev())
                 {
-                    if run == stored.len() || !same(before, stored[stored.len() - run - 1].1) {
+                    if run == stored.len()
+                        || !(same(before, stored[stored.len() - run - 1].1)
+                            || read_sender_variant(before, stored[stored.len() - run - 1].1))
+                    {
                         break;
                     }
                     run += 1;
@@ -158,10 +235,14 @@ impl Search<'_> {
             }
             let streak = &stored[stored.len() - run..];
             let text = streak.iter().any(|(_, r)| r["kind"] == "text");
-            let long = m["kind"] == "text"
+            // A new nickname variant is evidence for a sequence, not a
+            // standalone anchor. Keep the existing single-row evidence rules.
+            let long = ordinary
+                && m["kind"] == "text"
                 && s(m, "fingerprint").chars().count() >= 15
                 && stored.iter().filter(|(_, r)| same(m, r)).take(2).count() == 1;
-            let first = self.allow_single
+            let first = ordinary
+                && self.allow_single
                 && stored.len() == 1
                 && end == 0
                 && m["fingerprint"] == last["fingerprint"];
@@ -184,6 +265,9 @@ impl Search<'_> {
 pub struct Changes {
     pub recalled: Vec<i64>,
     pub reloaded: Vec<(i64, String)>,
+    // The saved screen tail has no database IDs. A positional recall there must be
+    // corroborated against the durable tail before it can change a ticket.
+    recall_without_id: bool,
 }
 fn sequence(
     view: &[&Value],
@@ -237,23 +321,13 @@ fn sequence(
     if hit.is_none() {
         let notices = view
             .iter()
-            .filter(|m| m["side"] == "center")
-            .filter_map(|m| recall(s(m, "text")))
+            .filter_map(|m| recall_notice(m))
             .collect::<Vec<_>>();
         let opts = stored
             .iter()
             .enumerate()
             .skip(stored.len().saturating_sub(12))
-            .filter(|(_, (_, r))| {
-                notices.iter().any(|(right, name)| {
-                    if *right {
-                        r["side"] == "right"
-                    } else {
-                        r["side"] == "left"
-                            && name_similarity(&norm_name(s(r, "sender")), name) >= 0.8
-                    }
-                })
-            })
+            .filter(|(_, (_, r))| notices.iter().any(|n| recalled_sender(r, n)))
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
         'drop: for count in 1..=notices.len().min(3) {
@@ -273,9 +347,17 @@ fn sequence(
                     .filter_map(|(i, v)| (!dropped.contains(&i)).then_some(*v))
                     .collect::<Vec<_>>();
                 if let Some(found) = q.find(&rest) {
-                    changes
-                        .recalled
-                        .extend(dropped.iter().filter_map(|&i| stored[i].1["id"].as_i64()));
+                    let slots: Vec<_> = dropped.iter().map(|&i| stored[i].0).collect();
+                    if !recall_slots_match(&history, view, rest.last()?.0, found.2, &slots) {
+                        continue;
+                    }
+                    for i in dropped {
+                        if let Some(id) = stored[i].1["id"].as_i64() {
+                            changes.recalled.push(id);
+                        } else {
+                            changes.recall_without_id = true;
+                        }
+                    }
                     hit = Some(found);
                     break 'drop;
                 }
@@ -391,5 +473,33 @@ pub fn anchor(
     }
     changes.recalled.extend(selected_changes.recalled);
     changes.reloaded.extend(selected_changes.reloaded);
+    changes.recall_without_id |= selected_changes.recall_without_id;
     best.map(|(_, i)| i)
+}
+
+pub fn history_anchor(
+    view: &[Value],
+    screen: Option<&[Value]>,
+    tail: &[Value],
+    at: &str,
+    ack: &str,
+    resynced: bool,
+) -> (Option<usize>, Changes) {
+    let mut changes = Changes::default();
+    if let Some(screen) = screen {
+        if let Some(index) = anchor(view, screen, at, ack, false, true, &mut changes) {
+            if changes.recall_without_id {
+                let mut durable = Changes::default();
+                if anchor(view, tail, at, ack, true, false, &mut durable) == Some(index) {
+                    changes.recalled = durable.recalled;
+                }
+            }
+            return (Some(index), changes);
+        }
+        if resynced {
+            return (None, changes);
+        }
+    }
+    let index = anchor(view, tail, at, ack, true, false, &mut changes);
+    (index, changes)
 }

@@ -54,6 +54,70 @@ fn parse_raw(raw: &str) -> (Value, String) {
     let text = wire_json(&v);
     (v, text)
 }
+
+fn requested_plan(binding: &Value, planned: &Value) -> Value {
+    let source = &binding["source_question_id"];
+    let current = items(&binding["materials"]);
+    let targets = current
+        .iter()
+        .map(|m| s(&m["text"]))
+        .collect::<Vec<_>>()
+        .join("、");
+    let requests = items(&binding["student_requests"])
+        .iter()
+        .map(|p| s(&p["text"]))
+        .collect::<Vec<_>>()
+        .join("；");
+    let goal = if requests.is_empty() {
+        s(&binding["invitation"])
+    } else {
+        &requests
+    };
+    let explicit = route("其他英语问题", goal, None);
+    static WRITE_LETTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:写|撰写|起草|润色|修改)[^，,。；;！？!?\n]{0,12}(?:邮件|书信|演讲稿|邀请信|建议信|感谢信|申请信|道歉信)").unwrap()
+    });
+    let writing_kind = if is_writing(explicit) {
+        Some(explicit)
+    } else if WRITE_LETTER.is_match(goal) {
+        Some("应用文")
+    } else {
+        None
+    };
+    let separately_objective = ["阅读理解", "完形填空", "七选五", "语法填空", "听力", "选择题"]
+        .iter()
+        .any(|name| goal.contains(name));
+    let kind = route(s(&planned["type"]), goal, None);
+    let mut tasks = clean_tasks(&planned["tasks"], kind, &targets, None);
+    let single = tasks.len() == 1;
+    for task in &mut tasks {
+        // The invitation already binds the original question. A model's per-task
+        // label must not turn an explicitly writing-only materials request into reading.
+        if let Some(writing_kind) = writing_kind
+            && !separately_objective
+            && !is_writing(s(&task["type"]))
+        {
+            task["type"] = writing_kind.into();
+            task["writing_sources"] = json!([]);
+        }
+        if single || !current.iter().any(|m| m["text"] == task["targets"]) {
+            task["targets"] = targets.clone().into();
+        }
+        task["focus"] =
+            format!("学生上轮所求：{goal}。结合老师的邀请，将这一要求用于本轮材料。").into();
+        task["images"] = json!([]);
+        task["request_ids"] = current
+            .iter()
+            .map(|m| m["id"].clone())
+            .collect::<Vec<_>>()
+            .into();
+    }
+    let kind = tasks.first().map_or(kind, |t| s(&t["type"]));
+    let missing = truthy(&binding["requires_passage"]) && truthy(&binding["terms_without_source"]);
+    json!({"needs_answer":true,"type":kind,"targets":targets,"tasks":tasks,
+        "reason":"学生补交了上一轮明确邀请的学习材料","context_missing":missing,
+        "context_plan":{"scope":"specific","source_question_ids":[source],"coverage":[]}})
+}
 fn prior_tasks(q: &Value, tasks: &mut [Value]) -> Result<(), String> {
     if items(&q["parts"]).iter().any(|p| p["kind"] == "image") {
         return Ok(());
@@ -157,6 +221,8 @@ impl Planner<'_> {
         q: &Value,
         mut chat: impl FnMut(&[Value], u64, Option<&str>) -> Result<String, String>,
     ) -> Result<Value, String> {
+        let bound = crate::worker::requested_material::scope(q);
+        let q = bound.as_ref().unwrap_or(q);
         if let Some(plan) = local_intent::corrected_choice_plan(q)
             .or_else(|| checked_papers::wrong_batches::plan(q))
             .or_else(|| checked_papers::photo_only_plan(self.verified, q))
@@ -175,8 +241,25 @@ impl Planner<'_> {
             .filter(|p| p["id"].as_i64().is_some_and(|i| current_id.contains(&i)))
             .cloned()
             .collect::<Vec<_>>();
-        let mut material =
-            materials::material(q, Some(self.order), self.verified).map_err(|e| e.to_string())?;
+        let mut material = match crate::worker::requested_material::guidance(q) {
+            Some(context) => format!(
+                "{context}\n本次学生消息（含 ID）：{}",
+                q["intent"]["requested_material"]["materials"]
+            ),
+            None => materials::material(q, Some(self.order), self.verified)
+                .map_err(|e| e.to_string())?,
+        };
+        let scan = if !truthy(&read["writing"])
+            && !truthy(&q["resend"])
+            && photo_pointer::has_pointer(q)
+        {
+            let scan = photo_pointer::read(q, self.ocr);
+            photo_pointer::add_notes(q, &scan, &mut material);
+            scan
+        } else {
+            photo_pointer::Scan::default()
+        };
+        let points = &scan.points;
         let ink = ink_notes(&current_photos, self.cloze, &BTreeSet::new());
         if !ink.is_empty() {
             material.push('\n');
@@ -233,6 +316,11 @@ impl Planner<'_> {
             json!({"role":"user","content":material}),
         ];
         let (mut v, initial) = parse_raw(&chat(&messages, 120, None)?);
+        if let Some(binding) = q["intent"].get("requested_material") {
+            // The student's delivery of the requested material fixes the scope even if the
+            // model returns an empty plan, a batch request or a generic request for photos.
+            return Ok(requested_plan(binding, &v));
+        }
         if !v.is_object() {
             return Err("判型模型的返回内容不是工单对象".into());
         }
@@ -292,6 +380,12 @@ impl Planner<'_> {
         };
         if continuing.is_some() && matches!(scope, "new" | "specific") {
             scope = "all_batch"
+        }
+        let can_scope = continuing.is_none() && !truthy(resend) && !batch(s(&prev["scope"]));
+        let individually_located = can_scope && photo_pointer::individual_requests(q, points);
+        let clarifying = can_scope && scan.needs_number(q);
+        if clarifying || individually_located && batch(scope) {
+            scope = "specific";
         }
         if batch(scope) {
             messages.push(json!({"role":"assistant","content":initial}));
@@ -356,7 +450,9 @@ impl Planner<'_> {
             |q| writing::request_parts(q).into_iter().cloned().collect(),
         );
         for t in &mut tasks {
-            if answer_vision::writing::followup::restore(q,t) && scope=="new" {scope="specific";}
+            if answer_vision::writing::followup::restore(q, t) && scope == "new" {
+                scope = "specific";
+            }
         }
         if tasks.iter().any(|t| t.get("writing_history").is_some()) {
             selected_ids = selected(&tasks);
@@ -477,7 +573,7 @@ impl Planner<'_> {
                     .map(|n| n as i32)
                     .collect()
             });
-            let skipped = skipped.into_iter().map(i64::from).collect();
+            let skipped = skipped.iter().copied().map(i64::from).collect();
             let numbered = photo::numbered_photo_tasks(q, &tasks, &skipped);
             let explicit = numbered.is_some();
             let marked =
@@ -508,15 +604,76 @@ impl Planner<'_> {
                 target = named_targets(&tasks)?;
             }
         }
+        let pointed = !batch(scope)
+            && !truthy(resend)
+            && (individually_located || !truthy(&read["find_wrong"]))
+            && !clarifying
+            && photo_pointer::bind(q, points, &skipped, &mut tasks, kind);
+        if clarifying {
+            scan.clarify(q, &mut tasks, kind, &skipped);
+            sources = associate(&selected(&tasks));
+            v["coverage"] = json!([]);
+        }
+        if pointed || clarifying {
+            target = named_targets(&tasks)?;
+            if target.is_empty() && clarifying {
+                target = "题号待确认".into();
+            }
+            sources.extend(associate(&selected(&tasks)));
+        }
         let kind = tasks.first().map_or(kind, |t| s(&t["type"]));
         let missing = !is_writing(kind)
             && kind != "客观题方法"
+            && !(clarifying && tasks.iter().all(|t| truthy(&t["clarify_photo_number"])))
             && context_missing(q, truthy(&v["context_missing"]));
-        let needs = matches!(q["intent"]["category"].as_u64(), Some(1..=6))
+        let needs = pointed
+            || clarifying
+            || matches!(q["intent"]["category"].as_u64(), Some(1..=6))
             || v.get("needs_answer").is_none_or(truthy);
+        let reason = if clarifying {
+            "照片上有多道题，请学生补充所指题号".to_owned()
+        } else {
+            field(&v["reason"], "")
+        };
         Ok(
-            json!({"needs_answer":needs,"type":kind,"targets":target,"reason":field(&v["reason"],""),"context_missing":missing,"tasks":tasks,
+            json!({"needs_answer":needs,"type":kind,"targets":target,"reason":reason,"context_missing":missing,"tasks":tasks,
             "context_plan":{"scope":scope,"source_question_ids":sources,"coverage":v.get("coverage").cloned().unwrap_or_else(||json!([]))}}),
         )
+    }
+}
+
+#[cfg(test)]
+mod requested_plan_tests {
+    use super::*;
+
+    #[test]
+    fn fs_ticket_022_requested_material_keeps_original_writing_skill_and_targets() {
+        let mut binding = json!({"source_question_id":1,"student_requests":[{"text":"老师请讲这些词怎么用作续写的作文素材"}],
+            "materials":[{"id":20,"text":"retain"},{"id":21,"text":"remain"}],"invitation":"把词发给我。"});
+        let mistaken = json!({"type":"阅读理解","tasks":[{"type":"阅读理解","targets":"31","focus":"讲词义","images":[4]}]});
+        for (goal, expected) in [
+            ("老师请讲这些词怎么用作续写的作文素材", "读后续写"),
+            ("我想用这些词写求职邮件，怎样才礼貌", "应用文"),
+            ("请结合原文阅读理解说说词义", "阅读理解"),
+        ] {
+            binding["student_requests"][0]["text"] = goal.into();
+            let plan = requested_plan(&binding, &mistaken);
+            let task = &plan["tasks"][0];
+            assert_eq!(task["type"], expected);
+            assert_eq!(plan["type"], expected);
+            assert!(s(&task["focus"]).contains(goal));
+            assert_eq!(task["targets"], "retain、remain");
+            assert_eq!(task["images"], json!([]));
+            assert_eq!(task["request_ids"], json!([20,21]));
+            assert_eq!(plan["context_plan"]["source_question_ids"], json!([1]));
+        }
+        binding["student_requests"][0]["text"] = "请解释阅读理解里的这两个词，并给续写素材".into();
+        let mixed = json!({"type":"阅读理解","tasks":[{"type":"阅读理解","targets":"retain","focus":"讲词义"},
+            {"type":"读后续写","targets":"remain","focus":"作文素材"}]});
+        let plan = requested_plan(&binding, &mixed);
+        assert_eq!(plan["tasks"][0]["type"], "阅读理解");
+        assert_eq!(plan["tasks"][0]["targets"], "retain");
+        assert_eq!(plan["tasks"][1]["type"], "读后续写");
+        assert_eq!(plan["tasks"][1]["targets"], "remain");
     }
 }

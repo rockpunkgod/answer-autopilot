@@ -281,6 +281,16 @@ pub fn segments(text: &str, limit: i64) -> Vec<String> {
 pub type WritingBlock = (bool, String);
 
 pub fn writing_blocks(body: &str) -> Vec<WritingBlock> {
+    writing_blocks_with(body, |text| text)
+}
+
+/// Clean a whole feedback section before turning its paragraphs into messages,
+/// so quoted examples spanning multiple lines keep their quotation context.
+pub fn writing_feedback_blocks(body: &str) -> Vec<WritingBlock> {
+    writing_blocks_with(body, |text| humanize_writing(&text))
+}
+
+fn writing_blocks_with(body: &str, feedback: impl Fn(String) -> String) -> Vec<WritingBlock> {
     let mut blocks = Vec::new();
     for (i, mut part) in body.split(ESSAY_START).enumerate() {
         if i > 0 {
@@ -290,8 +300,8 @@ pub fn writing_blocks(body: &str) -> Vec<WritingBlock> {
             }
             part = rest;
         }
-        for line in part
-            .replace(ESSAY_END, "")
+        let prose = feedback(part.replace(ESSAY_END, ""));
+        for line in prose
             .split('\n')
             .map(trim)
             .filter(|p| !p.is_empty())
@@ -373,6 +383,58 @@ static LEFTOVER: LazyLock<Regex> =
     LazyLock::new(|| compile(r"【(?:看不清|汇总|范文开始|范文结束)[^】]*】[^\n]*"));
 static TERMS: LazyLock<Regex> = LazyLock::new(|| compile(r"[A-Za-z]+|\d+"));
 static SYSTEM_TERMS: LazyLock<Regex> = LazyLock::new(|| compile(r"OCR|U2"));
+// Where the printed lead-in stops and the handwriting starts is checked before marking. A
+// sentence that only recites that boundary to the student reads like a machine's notes.
+static SHEET_BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
+    // Match an exact boundary-only construction with English excerpts, not an
+    // arbitrary sentence that happens to mention printing and handwriting.
+    const EXCERPT: &str = r#"[“‘"']?[A-Za-z][A-Za-z0-9 .'’…-]*[”’"']?"#;
+    let clause = format!(r"(?:答题纸上|卷面上)?\s*(?:第[一二12]段的?)?\s*印刷(?:引句|首句|部分|正文|开头|内容)?[ \t]*(?:到|至)[ \t]*{EXCERPT}[ \t]*(?:为止|结束)[，,][ \t]*(?:你|学生)?的?(?:续写)?手写(?:正文|部分|内容)?[ \t]*从[ \t]*{EXCERPT}[ \t]*(?:起笔|开始|起)");
+    compile(&format!(
+        r"^(?:{clause})(?:[；;，,][ \t]*{clause})*[ \t]*。?$"
+    ))
+});
+
+fn without_sheet_boundary(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quotes = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let mut start = 0;
+        for end in sentence_ends(body).chain(std::iter::once(body.len())) {
+            let sentence = &body[start..end];
+            if !quotes.is_empty() || !SHEET_BOUNDARY.is_match(trim(sentence)) {
+                out.push_str(sentence);
+            }
+            // A boundary sentence quoted as part of a longer example is not the
+            // teacher's own recap, even if there is another sentence after it.
+            for ch in sentence.chars() {
+                if quotes.last() == Some(&ch) {
+                    quotes.pop();
+                } else if let Some(close) = match ch {
+                    '“' => Some('”'),
+                    '‘' => Some('’'),
+                    '「' => Some('」'),
+                    '『' => Some('』'),
+                    '"' | '`' => Some(ch),
+                    _ => None,
+                } {
+                    quotes.push(close);
+                }
+            }
+            start = end;
+        }
+        if body.len() != line.len() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Only writing feedback, never a sample essay or an unrelated objective answer.
+pub fn humanize_writing(text: &str) -> String {
+    trim(&without_sheet_boundary(&humanize(text, None))).to_owned()
+}
 
 pub fn machine_sentences(text: &str) -> Vec<&str> {
     text.split_inclusive(|c: char| SENTENCE_ENDS.contains(c))

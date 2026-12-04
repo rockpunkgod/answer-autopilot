@@ -40,7 +40,7 @@ pub fn http_error(status:u16,body:&[u8])->String{
         }
     format!("ZYB_HTTP_{status}")
 }
-fn waiting()->bool{RATE_UNTIL.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|t|Instant::now()<t)}
+pub(super) fn waiting()->bool{RATE_UNTIL.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|t|Instant::now()<t)}
 fn rate_limit(status:u16,error:&str,header:Option<&str>){
     if status!=429 && error!="ZYB_UPSTREAM_HTTP_429"{return}
     let seconds=(status==429).then_some(header).flatten().and_then(|s|{

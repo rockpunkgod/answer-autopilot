@@ -117,6 +117,16 @@ pub fn canonical(db: &Connection, g: &str, sender: &str, uncertain: bool) -> Res
                     .any(|(i, c)| format!("{}{}", &k[..i], &k[i + c.len_utf8()..]) == sender)
         })
         .collect::<Vec<_>>();
+    if !fuller.is_empty()
+        && (clean.contains(&sender) || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM questions WHERE group_name=?1 AND student=?2)
+                OR EXISTS(SELECT 1 FROM messages WHERE group_name=?1 AND sender=?2 AND side='left' AND role IN ('student','old','staff'))",
+            params![g,sender], |r| r.get::<_,bool>(0),
+        )?)
+    {
+        // A complete short name belongs to its known owner. When cropped, either owner fits.
+        return Ok(if uncertain { String::new() } else { sender.into() });
+    }
     if fuller.len() == 1 {
         return Ok((*fuller[0]).to_owned());
     }
@@ -329,6 +339,33 @@ fn pick<'a>(candidates: impl Iterator<Item = &'a Value>) -> Option<&'a Value> {
     }
     done
 }
+pub(crate) fn explicit_teacher_ack(text: &str) -> bool {
+    static ACK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:收到|好的?|稍等(?:一下)?|马上|在的?|嗯+|ok|OK|好)(?:了|哈|啊|呀|哦|喔)*[!！。.~～]*$").unwrap()
+    });
+    ACK.is_match(teacher_body(text))
+}
+
+fn teacher_body(text: &str) -> &str {
+    static MENTIONS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[\s\x1c-\x1f]*(?:[@＠][^\s\x1c-\x1f]+[\s\x1c-\x1f]*)+").unwrap()
+    });
+    let ocr_space = |c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c);
+    // Strip leading recipients, including the compact "＠学生，稍等" form.
+    let rest = MENTIONS
+        .find(text)
+        .map_or(text, |m| &text[m.end()..])
+        .trim_matches(ocr_space);
+    if rest.is_empty() {
+        text.trim_start_matches(ocr_space)
+            .strip_prefix(['@', '＠'])
+            .and_then(|v| v.split_once(['，', ',', '：', ':', '、']))
+            .map_or(rest, |(_, body)| body.trim_matches(ocr_space))
+    } else {
+        rest
+    }
+}
+
 #[derive(Default)]
 pub struct TeacherMemory {
     last: HashMap<String, (i64, f64)>,
@@ -344,24 +381,10 @@ impl TeacherMemory {
         epoch: f64,
         at: &str,
     ) -> Result<Option<i64>> {
-        static MENTIONS: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^\s*(?:[@＠]\S+\s*)+").unwrap());
-        static ACK: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^(?:收到|好的?|稍等(?:一下)?|马上|在的?|嗯+|ok|OK|好)(?:了|哈|啊|呀|哦|喔)*[!！。.~～]*$").unwrap()
-        });
-        let rest = MENTIONS.replace(text, "");
-        let rest = rest.trim();
-        let rest = if rest.is_empty() {
-            text.trim_start()
-                .strip_prefix(['@', '＠'])
-                .and_then(|v| v.split_once(['，', ',', '：', ':', '、']))
-                .map_or(rest, |(_, body)| body.trim())
-        } else {
-            rest
-        };
+        let rest = teacher_body(text);
         if ack == Some(true)
             || text_key(rest).chars().count() <= 2
-            || ack.is_none() && ACK.is_match(rest)
+            || ack.is_none() && explicit_teacher_ack(text)
         {
             teacher_acked(db, g, text, quote, epoch, at)?;
             return Ok(None);

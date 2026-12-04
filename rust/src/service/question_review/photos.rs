@@ -309,6 +309,70 @@ fn joined(numbers: &BTreeSet<i64>) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
+/// Recover pages of an earlier manual answer that has no saved image plan.
+/// Restrict both the printed anchor and passage search to that ticket's original photo burst.
+pub(crate) fn quoted_source_pages(
+    catalog: &[Value],
+    source: &Value,
+    number: u32,
+) -> Option<(String, Vec<i64>)> {
+    let id = source["id"].as_i64()?;
+    let own: HashMap<_, _> = catalog
+        .iter()
+        .filter(|p| p["question_id"] == id && p["kind"] == "image")
+        .filter_map(|p| Some((p["id"].as_i64()?, (p["image_number"].as_i64()?, p))))
+        .collect();
+    let number = i64::from(number);
+    let indexes = own.iter().map(|(&id, &(index, _))| (id, index)).collect();
+    let original_requests = requests(parts(&source["parts"]), &indexes);
+    let mut found = None;
+    for burst in parts(&source["parts"]).split(|p| p["kind"] != "image" || p["question_id"] != id) {
+        let by_image: BTreeMap<_, _> = burst
+            .iter()
+            .filter_map(|p| own.get(&p["id"].as_i64()?).copied())
+            .collect();
+        if by_image.is_empty() {
+            continue;
+        }
+        let group = by_image.keys().copied().collect::<Vec<_>>();
+        let cat = Catalog {
+            prints: by_image
+                .iter()
+                .map(|(&i, p)| (i, printed(s(p, "text"))))
+                .collect(),
+            by_image,
+        };
+        let count = group
+            .iter()
+            .filter(|i| {
+                cat.anchors(**i, number)
+                    .iter()
+                    .any(|(kind, _)| *kind == "阅读理解")
+            })
+            .count();
+        if count == 0 {
+            continue;
+        }
+        if count != 1 || found.is_some() {
+            return None;
+        }
+        let src = cat.source(number, &group)?;
+        if src.kind != "阅读理解" {
+            return None;
+        }
+        // The student's original request can identify a companion page even if its OCR is empty.
+        let identified_burst = original_requests
+            .iter()
+            .any(|r| r.nums.len() == 1 && r.nums.contains(&number) && r.group == group);
+        let photos = if identified_burst {
+            group
+        } else {
+            src.photos.into_iter().collect()
+        };
+        found = Some((src.title, photos));
+    }
+    found
+}
 pub fn bind_photo_requests(
     question: &Value,
     tasks: &[Value],

@@ -145,7 +145,7 @@ pub fn paper_text(rows: &[Row], width: u32) -> String {
 pub fn photo_text(ocr: &mut PageOcr, image: &RgbImage, max_edge: u32) -> PhotoResult<String> {
     let (_, page) = ocr.upright(image)?;
     let small = thumbnail(&page, max_edge);
-    Ok(paper_text(&ocr.rows(&small, true, false)?, small.width()))
+    Ok(paper_text(&ocr.page_rows(&small)?, small.width()))
 }
 
 type TextResult = Result<String, String>;

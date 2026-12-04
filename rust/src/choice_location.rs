@@ -41,6 +41,11 @@ static YES: LazyLock<Regex> = LazyLock::new(|| {
 static RETAKE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A(?:这(?:一)?[道题张]+[。！!]?|重拍的)\z").unwrap());
 
+#[cfg(feature = "native-ocr")]
+pub(crate) fn generic_pointer(words: &str) -> bool {
+    GENERIC.is_match(words)
+}
+
 fn numbers(p: &Value) -> BTreeSet<&str> {
     NUMBER
         .captures_iter(s(&p["text"]))
@@ -193,6 +198,26 @@ pub fn decision(q: &Value) -> Result<Option<Value>, String> {
     if fresh.is_empty() {
         return Ok(None);
     }
+    #[cfg(all(windows, feature = "native-ocr"))]
+    if letters.is_empty()
+        && fresh.iter().all(|photo| {
+            photo["question_id"] == q["id"]
+                && photo["image_path"]
+                    .as_str()
+                    .is_some_and(|path| std::path::Path::new(path).is_file())
+        })
+        && fresh
+            .iter()
+            .flat_map(|photo| {
+                crate::service::question_review::printed(s(&photo["text"])).into_keys()
+            })
+            .collect::<BTreeSet<_>>()
+            .len()
+            >= 2
+    {
+        // The current originals can resolve a circle or ask for the number without a retake.
+        return Ok(None);
+    }
     let proposed = fresh
         .iter()
         .filter_map(|p| single(p))
@@ -210,4 +235,21 @@ pub fn decision(q: &Value) -> Result<Option<Value>, String> {
         ""
     };
     Ok(Some(clarify(&fresh, &letters, candidate)))
+}
+
+#[cfg(all(test, windows, feature = "native-ocr"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readable_multiple_questions_defer_only_generic_photo_requests() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let photo = json!({"id":1,"question_id":1,"kind":"image","image_number":1,
+            "image_path":file.path(),"text":"29. Which point is relevant?\n30. What can we infer?"});
+        let mut q = json!({"id":1,"parts":[photo,{"id":2,"kind":"text","text":"这道题怎么做？"}],"image_catalog":[photo]});
+        assert!(decision(&q).unwrap().is_none());
+        q["parts"][1]["text"] = "这道题为什么不选B？".into();
+        let existing = decision(&q).unwrap().unwrap();
+        assert_eq!(existing["state"]["options"], "B");
+    }
 }

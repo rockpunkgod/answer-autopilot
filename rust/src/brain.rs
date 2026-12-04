@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod turns;
+mod spelling;
 pub mod marking;
 mod cloze_context;
 pub mod blanks;
@@ -24,6 +25,12 @@ pub mod model;
 mod worksheets;
 static SCOPE: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("../resources/course_scope.json")).unwrap());
 pub mod verdict;
+
+/// Names the sender in a model prompt. A bare `学生：昵称` line read as the student saying the
+/// nickname when only photos followed, so the label states that it is only an identifier.
+pub fn student_identity(nickname: &str) -> String {
+    format!("【学生群昵称，只用于区分是谁，不是学生说的话，回复里不要引用或解读】{nickname}")
+}
 
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -186,7 +193,11 @@ pub fn resend_request(
         },
         &system_user(
             &prompt,
-            format!("学生：{student}\n看不清的地方：{where_}").into(),
+            format!(
+                "{}\n看不清的地方：{where_}",
+                student_identity(student)
+            )
+            .into(),
         ),
     )?;
     Ok(clean_reply(&raw)

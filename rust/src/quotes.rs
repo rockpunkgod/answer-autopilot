@@ -379,7 +379,10 @@ pub fn resolve(
             first(text, 2000)
         ));
         part["student_text"] = own.into();
-        part["quoted"] = json!({"sender":who,"text":text,"source":role,"question_id":qid});
+        let key = text_key(excerpt);
+        let exact = role == "answer" && key.chars().count() >= 24 && text_key(text).contains(&key);
+        part["quoted"] =
+            json!({"sender":who,"text":text,"source":role,"question_id":qid,"exact":exact});
         if let Some(id) = qid
             && id != 0
             && Some(id) != row["id"].as_i64()

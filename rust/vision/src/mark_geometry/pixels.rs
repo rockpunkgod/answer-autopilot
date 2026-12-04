@@ -23,6 +23,35 @@ pub(super) fn extent(mask: &GrayImage, [x, y, r, b]: BoxRect) -> Option<BoxRect>
     }
     (a[0] < a[2]).then_some(a)
 }
+/// The extent of a pen loop drawn around something, such as a circled option letter: its ink
+/// reaches the rim in at least 20 of 24 directions from the middle of the extent, while the
+/// middle itself stays nearly empty. Ticks, crosses and slashes all run through the middle.
+pub(super) fn ring(mask: &GrayImage, b: BoxRect) -> Option<BoxRect> {
+    let e @ [x, y, r, end] = extent(mask, b)?;
+    let (w, h) = (f64::from(r - x), f64::from(end - y));
+    if w.min(h) < 20. || w > 2.5 * h || h > 2.5 * w {
+        return None;
+    }
+    let (cx, cy) = (f64::from(x + r) / 2., f64::from(y + end) / 2.);
+    let mut directions = [false; 24];
+    let (mut middle, mut inked) = (0, 0);
+    for yy in y..end {
+        for xx in x..r {
+            let dx = (f64::from(xx) + 0.5 - cx) / (w / 2.);
+            let dy = (f64::from(yy) + 0.5 - cy) / (h / 2.);
+            let ink = mask.get_pixel(xx as u32, yy as u32)[0] != 0;
+            let distance = dx.hypot(dy);
+            if distance < 0.35 {
+                middle += 1;
+                inked += usize::from(ink);
+            } else if ink && distance >= 0.55 {
+                let k = (dy.atan2(dx) + std::f64::consts::PI) / std::f64::consts::TAU * 24.;
+                directions[(k as usize).min(23)] = true;
+            }
+        }
+    }
+    (directions.iter().filter(|d| **d).count() >= 20 && 10 * inked <= middle).then_some(e)
+}
 #[derive(PartialEq, Debug, Clone, Copy)]
 pub enum Shape {
     Other,

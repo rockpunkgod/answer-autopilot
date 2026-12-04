@@ -110,6 +110,8 @@ fn circled(
         .filter_map(|(n, _)| n)
         .collect())
 }
+static LEADING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*[(（]?\s*(\d{1,2})(?:\D|$)").unwrap());
 #[derive(Debug)]
 pub struct Region {
     pub n: i32,
@@ -117,6 +119,61 @@ pub struct Region {
     pub b: BoxRect,
     pub stem_ids: Vec<usize>,
     pub context: BoxRect,
+    /// Where the letter was written: "选项旁" beside option A, "题号旁" beside the question number.
+    pub beside: &'static str,
+}
+/// A tall faint mark written left of (or over) one printed question number of this page, on
+/// that number's line or one line away, is that question's margin letter.
+pub fn beside_number(
+    lines: &[Row],
+    numbers: &HashSet<i32>,
+    boxes: &[BoxRect],
+    id: usize,
+    b: BoxRect,
+    (width, height): (u32, u32),
+) -> Option<Region> {
+    let [x, y, right, bottom] = b;
+    let hits = lines
+        .iter()
+        .filter_map(|(row, t, _)| {
+            let n = LEADING.captures(t)?[1].parse::<i32>().ok()?;
+            let h = row[3] - row[1];
+            (numbers.contains(&n)
+                && y <= row[3] + h
+                && bottom >= row[1] - h
+                && 2 * (row[0] - 4 * h) <= x + right
+                && x + right <= 2 * (row[0] + h))
+                .then_some((n, *row))
+        })
+        .collect::<Vec<_>>();
+    let [(n, [sx, sy, ex, ey])] = hits[..] else {
+        return None;
+    };
+    let h = ey - sy;
+    let stem_ids = boxes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            2 * (sx - h) <= b[0] + b[2]
+                && b[0] + b[2] <= 2 * ex
+                && 2 * sy <= b[1] + b[3]
+                && b[1] + b[3] <= 2 * ey
+        })
+        .map(|(i, _)| i + 1)
+        .collect();
+    Some(Region {
+        n,
+        id,
+        b,
+        stem_ids,
+        context: [
+            (x - h).min(sx - 2 * h).max(0),
+            (sy.min(y) - h / 2).max(0),
+            (sx + 8 * h).min(width as i32),
+            (ey.max(bottom) + h / 2).min(height as i32),
+        ],
+        beside: "题号旁",
+    })
 }
 pub fn regions(
     ocr: &mut PageOcr,
@@ -182,6 +239,8 @@ pub fn regions(
             })
             .collect::<Vec<_>>();
         let &[&[a, ay, c, d]] = near.as_slice() else {
+            let size = (image.width(), image.height());
+            out.extend(beside_number(lines, numbers, boxes, id, b, size));
             continue;
         };
         let h = d - ay;
@@ -230,6 +289,7 @@ pub fn regions(
                 rx,
                 (d.max(bottom + h)).min(image.height() as i32),
             ],
+            beside: "选项旁",
         });
     }
     Ok(out)
@@ -277,7 +337,7 @@ fn apply(v: &mut Value, regions: &[Region], saved: &Value) -> Vec<String> {
             };
             extend(
                 target,
-                &json!({"mark":mark,"correction":l,"ids":[r.id],"margin_letter_verified":true,"evidence":format!("印刷第{n}题选项旁的浅红字母，经局部原图与分色复读为 {l}。")}),
+                &json!({"mark":mark,"correction":l,"ids":[r.id],"margin_letter_verified":true,"evidence":format!("印刷第{n}题{}的浅红字母，经局部原图与分色复读为 {l}。", r.beside)}),
             );
             remove(target, "correction_unclear");
             for &(_, other) in &all {
@@ -493,4 +553,75 @@ pub fn review(
     }
     v["margin_ink_checked"] = (if pending { 0 } else { 2 }).into();
     Ok(!pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply, beside_number};
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    fn line(b: [i32; 4], s: &str) -> crate::detector::Row {
+        (b, s.into(), 0.95)
+    }
+
+    /// Large faint red letters written in the gutter over the printed numbers 28 and 29 of a
+    /// reading page. The stem line of 29 is read without its full stop.
+    #[test]
+    fn fs_vision_014_faint_letters_beside_question_numbers_are_read_as_letters() {
+        let lines = [
+            line(
+                [573, 431, 1050, 480],
+                "28. What does the study mainly focus on?",
+            ),
+            line([622, 517, 835, 545], "A. Two data sets."),
+            line([573, 669, 774, 711], "29The people who"),
+            line([615, 759, 884, 792], "A. read the news"),
+            line([566, 925, 1079, 974], "30, What can be done to help?"),
+            line([40, 1000, 500, 1040], "12 people were asked in the survey"),
+        ];
+        let numbers: HashSet<i32> = [28, 29, 30, 31].into();
+        let boxes = [
+            [553, 411, 584, 527],
+            [547, 602, 628, 797],
+            [900, 760, 930, 860],
+            [20, 990, 40, 1080],
+        ];
+        let size = (1080, 1514);
+        let first = beside_number(&lines, &numbers, &boxes, 1, boxes[0], size).unwrap();
+        let second = beside_number(&lines, &numbers, &boxes, 2, boxes[1], size).unwrap();
+        assert_eq!(
+            (first.n, first.beside, &first.stem_ids[..]),
+            (28, "题号旁", &[1][..])
+        );
+        assert_eq!((second.n, second.stem_ids.as_slice()), (29, &[2][..]));
+        // Ink among the options, or beside a number that is no question of this page, is not.
+        assert!(beside_number(&lines, &numbers, &boxes, 3, boxes[2], size).is_none());
+        assert!(beside_number(&lines, &numbers, &boxes, 4, boxes[3], size).is_none());
+
+        // A single stroke of the 28 letter was read as "1" and the 29 letter as a tick.
+        let mut v = json!({"materials":[{"material":"C","type":"阅读理解","items":[
+            {"number":"28","student":"","mark":"未作答","correction":"","ids":[1]},
+            {"number":"29","student":"","mark":"对","correction":"","ids":[2]},
+            {"number":"30","student":"","mark":"未作答","correction":"","ids":[]}]}]});
+        let saved = json!({
+            "1":{"number":"28","id":1,"views":["D","D"],"letter":"D"},
+            "2":{"number":"29","id":2,"views":["D","D"],"letter":"D"}});
+        apply(&mut v, &[first, second], &saved);
+        let items = v["materials"][0]["items"].as_array().unwrap();
+        for (r, n) in items.iter().zip(["28", "29"]) {
+            assert_eq!(
+                (r["mark"].as_str(), r["correction"].as_str()),
+                (Some("错"), Some("D")),
+                "{n}"
+            );
+            assert!(
+                r["evidence"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("第{n}题题号旁"))
+            );
+        }
+        assert_eq!(items[2]["mark"], "未作答");
+    }
 }

@@ -135,7 +135,7 @@ fn verify_saved(ocr: &mut PageOcr, prior: &mut Value, path: &Path) -> PhotoResul
             .unwrap_or_default(),
     );
     mark_geometry::verify(ocr, prior, &image, &ink.mask, ink.colour, &boxes)?;
-    prior["mark_geometry_checked"] = 3.into();
+    prior["mark_geometry_checked"] = mark_geometry::CHECK_VERSION.into();
     Ok(true)
 }
 fn restore_bottom(ocr: &mut PageOcr, record: &mut Value, path: &Path) -> PhotoResult<bool> {
@@ -282,7 +282,7 @@ impl Grader<'_> {
             prep.marks.colour,
             &boxes,
         ) {
-            Ok(()) => result["mark_geometry_checked"] = 3.into(),
+            Ok(()) => result["mark_geometry_checked"] = mark_geometry::CHECK_VERSION.into(),
             Err(e) => (self.warn)(&format!("本页批改位置暂未完成复核：{e}")),
         }
         bottom::apply(&mut result, prep.bottom.as_ref(), first as i64);

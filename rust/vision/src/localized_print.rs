@@ -13,6 +13,7 @@ use std::{
     sync::LazyLock,
 };
 
+mod circled;
 mod table;
 
 static START: LazyLock<Regex> =

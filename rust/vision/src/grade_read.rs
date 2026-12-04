@@ -66,6 +66,15 @@ fn letters(s: &str) -> String {
         .collect()
 }
 type Read = (String, String);
+/// A close-up "word" with no letter or character in it (for example a lone "1" read off one
+/// stroke of a large handwritten letter) is not a correction.
+fn written(kind: String, answer: String) -> Read {
+    if kind == "字" && !answer.chars().any(char::is_alphabetic) {
+        ("其他".into(), String::new())
+    } else {
+        (kind, answer)
+    }
+}
 fn mark(
     ask: &Ask,
     prep: &Prepared,
@@ -89,7 +98,7 @@ fn mark(
             answer.clear()
         }
     }
-    Ok((kind, answer))
+    Ok(written(kind, answer))
 }
 struct Job {
     kind: &'static str,
@@ -390,6 +399,7 @@ pub fn read_looks(
         (runs.join().expect("half-page reading worker failed"), reads)
     });
     let mut looks = looks?;
+    let mut unprinted = Vec::new();
     if has_red {
         let (student, red) = looks.split_at_mut(2);
         if !prep.frame.is_empty() {
@@ -410,6 +420,7 @@ pub fn read_looks(
             *r = grading::red_items(r);
             grading::apply_marks(r, &reads)
         }
+        unprinted = grading::unprinted_numbers(red, student, &prep.boxes, &prep.lines);
     }
     let pen = if has_red {
         format!("{}笔", prep.marks.colour)
@@ -442,6 +453,9 @@ pub fn read_looks(
             }
         }
         check_corrections(ocr, &mut result, &prep.marks.mask, &prep.student)?;
+        for w in unprinted {
+            crate::grade_page::add_warning(&mut result, &w);
+        }
     }
     result["looks"] = looks.into();
     result["red_marks"] = prep.boxes.len().into();
@@ -450,4 +464,20 @@ pub fn read_looks(
         result["desk_ink"] = desk.to_record()
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::written;
+
+    #[test]
+    fn fs_vision_014_a_lone_digit_off_one_stroke_is_not_a_correction() {
+        let read = |k: &str, t: &str| written(k.into(), t.into());
+        assert_eq!(read("字", "1"), ("其他".into(), String::new()));
+        assert_eq!(read("字", "|"), ("其他".into(), String::new()));
+        assert_eq!(read("字", "D"), ("字".into(), "D".into()));
+        assert_eq!(read("字", "where"), ("字".into(), "where".into()));
+        assert_eq!(read("字", "释义"), ("字".into(), "释义".into()));
+        assert_eq!(read("勾", ""), ("勾".into(), String::new()));
+    }
 }

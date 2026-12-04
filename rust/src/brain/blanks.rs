@@ -112,3 +112,32 @@ pub fn reference_differs(anchor:&Value,passage:&str)->bool{
     if let Some(m)=SLOT.captures(gap){return !m.get(1).map_or("",|m|m.as_str()).eq_ignore_ascii_case(s(&anchor["hint"]))}
     FILLED.is_match(gap)
 }
+/// Numbers the blanks of passages printed without blank numbers, as counted on the photo in
+/// reading order. Without it the model counted only the blanks OCR happened to keep, and "第3空"
+/// landed on another blank. Each page is its label and the words read before and after each blank.
+pub fn ordinal_note(pages:&[(String,Vec<(String,String)>)])->String{
+    let pages=pages.iter().filter(|(_,b)|!b.is_empty()).collect::<Vec<_>>();if pages.is_empty(){return String::new()}
+    let mut lines=vec!["\n\n【卷面未印空号：按原图横线从上到下、从左到右数出的空】".to_owned()];
+    for(label,blanks)in pages{
+        lines.push(format!("{label}这篇共 {} 空，学生说的第几空、第几题都按这个顺序数：",blanks.len()));
+        for(i,(before,after))in blanks.iter().enumerate(){
+            let before=if before.is_empty(){"（行首）".to_owned()}else{format!("…{before}")};let after=if after.is_empty(){"（行末）".to_owned()}else{format!("{after}…")};
+            lines.push(format!("第{}空：{before} ____ {after}",i+1));
+        }
+    }
+    lines.push("空前后的词由原图局部识别，可能夹着学生的手写或缺字。学生说第几空，就讲这里同号的那一空，并引用它所在的原句；识别文字里看得到的空可能不全，不要从识别文字重新数空。".into());
+    lines.join("\n")
+}
+#[cfg(test)]
+mod tests{
+    use super::ordinal_note;
+    #[test]
+    fn ordinal_note_numbers_unnumbered_blanks_in_photo_order(){
+        let blanks=[("eye-catching installation",""),("of woven bamboo,","intangible cultural heritage"),("cultural heritage crafts","over 20 time-honored brands")].map(|(a,b)|(a.to_owned(),b.to_owned())).to_vec();
+        let note=ordinal_note(&[("图片4".into(),blanks)]);
+        assert!(note.contains("图片4这篇共 3 空"),"{note}");
+        assert!(note.contains("第1空：…eye-catching installation ____ （行末）"),"{note}");
+        assert!(note.contains("第3空：…cultural heritage crafts ____ over 20 time-honored brands…"),"{note}");
+        assert!(ordinal_note(&[("图片1".into(),vec![])]).is_empty());
+    }
+}

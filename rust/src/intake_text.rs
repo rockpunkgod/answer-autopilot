@@ -4,6 +4,22 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 static MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[@＠][^\s\x1c-\x1f]+").unwrap());
+static TEACHER_MENTIONS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A(?:[@＠][\p{L}\p{N}_·-]{0,40}(?:老师|助教)[\s\x1c-\x1f]*)+\z").unwrap()
+});
+pub fn teacher_reminder(text: &str) -> bool {
+    let text = text.trim();
+    TEACHER_MENTIONS.is_match(text)
+        && text.split(['@', '＠']).skip(1).all(|name| {
+            let name = name
+                .trim_end_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c));
+            if let Some(stem) = name.strip_suffix("助教") {
+                !stem.contains("老师") && !stem.contains("助教")
+            } else {
+                !name.strip_suffix("老师").unwrap_or(name).contains("老师")
+            }
+        })
+}
 static FILLER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"老师|同学|您|你|呀|啊|啦|呢|哒|哈+|~|～").unwrap());
 static THANKS: LazyLock<Regex> = LazyLock::new(|| {
@@ -35,6 +51,55 @@ pub fn bare_ack(text: &str) -> bool {
     static OTHER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}]+").unwrap());
     let words = OTHER.replace_all(&lower, "");
     THANKS.is_match(&FILLER.replace_all(&words, ""))
+}
+
+pub(crate) fn explicit_request(words: &str, previous: Option<&serde_json::Value>) -> bool {
+    static POINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:老师[，,\s]*)?(?:还有|也看看|再看看)?这(?:一)?(?:道|个)?题[。！!呀呢\s]*$")
+            .unwrap()
+    });
+    let original = || {
+        previous.is_some_and(|p| {
+            p["kind"] == "image"
+                && p["image_path"]
+                    .as_str()
+                    .is_some_and(|path| std::path::Path::new(path).is_file())
+        })
+    };
+    if POINT.is_match(words.trim()) {
+        return original();
+    }
+    static HOW: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"怎么|如何|为何|咋(?:做|选|填|讲)").unwrap());
+    let inquiry = crate::local_intent::direct_question(words) || HOW.is_match(words);
+    if bare_ack(words)
+        || !inquiry
+            && ["不用", "不要", "不需要", "已经懂了"]
+                .iter()
+                .any(|s| words.contains(s))
+    {
+        return false;
+    }
+    let asks = [
+        "讲一下",
+        "请讲",
+        "帮我讲",
+        "帮忙讲",
+        "讲解",
+        "帮我看",
+        "帮忙看",
+        "改一下",
+        "批改",
+        "检查一下",
+    ]
+    .iter()
+    .any(|phrase| words.contains(phrase));
+    let exercise = [
+        "题", "空", "句", "选", "段", "词", "篇", "作文", "翻译", "语法", "讲解", "批改",
+    ]
+    .iter()
+    .any(|term| words.contains(term));
+    (asks || inquiry) && (exercise || asks && original())
 }
 
 fn decimal(ch: char) -> u32 {

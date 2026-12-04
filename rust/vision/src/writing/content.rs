@@ -179,7 +179,11 @@ pub fn guidance(kind: &str, has_draft: bool, draft: &str) -> String {
         }
     }
     if kind == "读后续写" {
-        note += "对照原文和两段首句，分别查明叙述者身份、各人物行动、已发生的事、最后的提议或待解决问题。引用对应原文和学生原句核对人物与先后次序，范文一并改正已证实的偏差。缺原文时只处理可核实的语言，不强加新的冲突，也不判断主线或完整分数。"
+        note += if has_draft {
+            "对照原文和两段首句，分别查明叙述者身份、各人物行动、已发生的事、最后的提议或待解决问题。引用对应原文和学生原句核对人物与先后次序，范文一并改正已证实的偏差。缺原文时只处理可核实的语言，不强加新的冲突，也不判断主线或完整分数。"
+        } else {
+            "依据已有原文和两段首句核对叙述者、人物行动、事件顺序和待解决的问题。围绕学生所问解释如何发展情节。原文有缺口时，说明哪些建议需结合原文核对。"
+        }
     }
     if kind == "作文其他" && !has_draft {
         note += "学生未提供具体习作时，根据其自述给出可执行的练习和自查方法。把可能的错误原因写成可自行核查的例子，不据此诊断学生，更不保证单种练习能消除所有语法错误。"
@@ -194,7 +198,8 @@ pub fn writing_turn(ocr:&mut PageOcr, question:&Value, task:&Value, material_stu
         .chain(rows(&question["parts"])).chain(rows(&question["image_catalog"])){
         if let Some(id)=page["id"].as_i64(){sources.insert(id,page);}
     }
-    let mut lines=vec![format!("学生：{}",text(&question["student"]))];
+    // The caller names the sender; a bare nickname line here read as something the student said.
+    let mut lines=Vec::new();
     let mut drafts=Vec::new();let kind=text(&task["type"]);
     for binding in rows(&task["writing_sources"]){
         let Some(src)=binding["id"].as_i64().and_then(|i|sources.get(&i))else{continue};
@@ -244,6 +249,15 @@ pub fn unit_instructions(task: &Value, index: usize, total: usize) -> String {
         }
     )
 }
+fn unit_rule(kind: &str, has_draft: bool) -> &'static str {
+    if has_draft {
+        "只评以下单元，图号、位置和首尾词限定范围，勿评同页其他习作。照抄原错；批注不是学生原文。读不清的原词写 [?]。答题纸上先按字形逐段区分印刷引句和手写正文，一行内也可能换笔；这是批改前的核对，讲解里不交代印刷到哪里、手写从哪里起，像老师当面批改一样直接讲学生写的内容。清点的首尾词只用来找位置。给定的标题、引句、续写两段首句照原图保留；从每段手写起笔处评改。首句和故事原文分开核对，不当成学生习作，讲解只引用说明问题所需的原句；缺完整要求时只评有依据的内容，不估总分。"
+    } else if kind == "读后续写" {
+        "只有题面。只处理指定单元，图号、位置和首尾词限定范围，勿串入同页其他题面。根据原文和两段首句，直接回答学生本次具体的构思问题，逐项说明理由。例子只写能说明所问的情节或句子。学生明确要求完整范文时再写全文。"
+    } else {
+        "只有题面。只处理指定单元，图号、位置和首尾词限定范围，勿串入同页其他题面。根据已有写作要求和学生具体所问提供指导，不把印刷题面当作学生习作；只讲有依据的内容。学生明确要求完整范文时再写全文。"
+    }
+}
 pub fn unit_content(
     ocr: &mut PageOcr,
     question: &Value,
@@ -282,11 +296,8 @@ pub fn unit_content(
         bounds += "\n【原题称呼核对】";
         bounds += text(&task["salutation_fix"])
     }
-    let mut rule="只评以下单元，图号、位置和首尾词限定范围，勿评同页其他习作。照抄原错；批注不是学生原文。只有题面时按要求指导。读不清的原词写 [?]。".to_owned();
     let draft = rows(&unit["draft"]);
-    if !draft.is_empty() {
-        rule += "答题纸上先按字形逐段区分印刷引句和手写正文，一行内也可能换笔。清点的首尾词只用来找位置。给定的标题、引句、续写两段首句照原图保留；从每段手写起笔处评改。分别说明可见的首句和故事原文，缺完整要求时只评有依据的内容，不估总分。"
-    }
+    let rule = unit_rule(kind, !draft.is_empty());
     let photo = |n: &Value| photos.iter().find(|p| &p["image_number"] == n);
     let draft_text = draft
         .iter()
@@ -424,4 +435,37 @@ pub fn unit_content(
     let final_text = [instructions, note.as_str(), bounds.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
     content.push(json!({"type":"text","text":final_text}));
     Ok(content.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unit_rule;
+
+    #[test]
+    fn fs_ticket_014_prompt_only_guidance_respects_writing_kind_and_unit_scope() {
+        let continuation = unit_rule("读后续写", false);
+        assert!(continuation.contains("两段首句"));
+        for kind in ["应用文", "作文其他"] {
+            let rule = unit_rule(kind, false);
+            assert!(rule.contains("写作要求"));
+            assert!(!rule.contains("两段首句"));
+            assert!(!rule.contains("情节"));
+        }
+        for kind in ["读后续写", "应用文", "作文其他"] {
+            let rule = unit_rule(kind, false);
+            assert!(rule.contains("只处理指定单元"));
+            assert!(rule.contains("学生明确要求完整范文时再写全文"));
+        }
+        assert!(unit_rule("读后续写", true).contains("照抄原错"));
+    }
+
+    #[test]
+    fn fs_delivery_008_draft_marking_checks_the_printed_boundary_without_reciting_it() {
+        for kind in ["读后续写", "应用文"] {
+            let rule = unit_rule(kind, true);
+            assert!(rule.contains("区分印刷引句和手写正文"));
+            assert!(rule.contains("讲解里不交代印刷到哪里、手写从哪里起"));
+            assert!(!rule.contains("分别说明"));
+        }
+    }
 }

@@ -48,6 +48,17 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         return Ok(());
     }
     for j in data["jobs"].as_array().unwrap() {
+        if data["circled_question_numbers"] == true {
+            let page = answer_vision::localized_print::Recheck::open(
+                &mut ocr,
+                Path::new(j[0].as_str().unwrap()),
+            )?;
+            result.push(json!({
+                "dark": page.circled_question_numbers(false, &mut ocr)?,
+                "red": page.circled_question_numbers(true, &mut ocr)?
+            }));
+            continue;
+        }
         let p = load(Path::new(j[0].as_str().unwrap()))?;
         if data["writing"] == true {
             let side = j[1].as_u64().unwrap() as u32;

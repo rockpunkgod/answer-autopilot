@@ -2,6 +2,8 @@
 #[cfg(feature = "native-ocr")]
 pub mod classifier;
 pub mod gap;
+#[cfg(feature = "native-ocr")]
+mod photo_pointer;
 pub mod quoted;
 use crate::{config::truthy, intake_text::question_numbers};
 use regex::Regex;

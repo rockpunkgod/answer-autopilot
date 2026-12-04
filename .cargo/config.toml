@@ -1,2 +1,4 @@
 [alias]
-aa = ["run", "--quiet", "--locked", "--manifest-path", "tools/maintain/Cargo.toml", "--"]
+# The tool builds into this checkout's own target directory, so a checkout never runs a
+# maintenance binary that another checkout left in a shared CARGO_TARGET_DIR.
+aa = ["run", "--quiet", "--locked", "--manifest-path", "tools/maintain/Cargo.toml", "--target-dir", "target/aa-maintain", "--"]

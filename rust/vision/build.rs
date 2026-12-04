@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/ops.cpp");
     println!("cargo:rerun-if-changed=native/chat_ops.cpp");
     println!("cargo:rerun-if-changed=native/choice_ops.cpp");
+    println!("cargo:rerun-if-changed=native/question_oval.cpp");
     cc::Build::new()
         .cpp(true)
         .flag_if_supported("/EHsc")
@@ -17,6 +18,7 @@ fn main() {
         .file("native/ops.cpp")
         .file("native/chat_ops.cpp")
         .file("native/choice_ops.cpp")
+        .file("native/question_oval.cpp")
         .compile("vision_image_ops");
     let sort = std::env::var_os("XSS_INCLUDE")
         .expect("XSS_INCLUDE must point to x86-simd-sort 5adb334 src/");

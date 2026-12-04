@@ -132,7 +132,7 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
             q["search_result"] = result.clone();
             let note = s(&result["note"]);
             context.event(
-                if note.contains("不可用") {
+                if note.contains("不可用") || note.contains("搜题结果不可信") {
                     "WARN"
                 } else {
                     "INFO"

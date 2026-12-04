@@ -181,7 +181,10 @@ pub fn read_request(
     if previous["input_sha256"] == hash {
         let mut answer = previous.clone();
         answer["reused"] = true.into();
-        answer["ack_only"] = (truthy(&previous["ack_only"]) && !direct_question(words)).into();
+        answer["ack_only"] = (truthy(&previous["ack_only"])
+            && !direct_question(words)
+            && !corrects_own_words(words))
+        .into();
         return Ok(answer);
     }
     let mut props = Map::new();
@@ -313,7 +316,7 @@ pub fn read_request(
     }
     let mut out = json!({"explain":explain,"skip":skip,"find_wrong":result["find_wrong"],"writing":result["writing"],
         "knows_result":result["knows_result"],"resend":!pending.is_empty()&&result["resend"]==true,
-        "ack_only":result["ack_only"]==true&&!direct_question(words),"asks_meaning":result["asks_meaning"],
+        "ack_only":result["ack_only"]==true&&!direct_question(words)&&!corrects_own_words(words),"asks_meaning":result["asks_meaning"],
         "confirms":if teacher.is_some()&&matches!(s(&result["confirms"]),"yes"|"no"|"unsure"){&result["confirms"]}else{&Value::Null},
         "material_study_only":truthy(&result["material_study_only"])&&!truthy(&result["draft_requested"])&&explain.is_empty()&&result["find_wrong"]!=true,
         "part_roles":roles,"candidates":candidates,"model":model.model(),"input_sha256":hash,"reused":false});

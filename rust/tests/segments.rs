@@ -74,6 +74,58 @@ fn summary_markers_and_verified_retake_scope_are_preserved() {
 }
 
 #[test]
+fn fs_delivery_008_printed_and_handwritten_boundary_is_not_recited_to_the_student() {
+    let recital = "答题纸上第一段印刷引句到 the meeting 为止，手写从 He took a deep breath 起；第二段印刷引句到 at the gate 为止，手写从 Tom waved at me 起。";
+    let text = format!(
+        "同学，接下来讲这篇续写。\n\n先说做得好的地方。{recital}题面两段首句都接住了。\n\n{recital}\n\n第一段语言上，have 要改。"
+    );
+    let cleaned = humanize_writing(&text);
+    assert_eq!(
+        cleaned,
+        "同学，接下来讲这篇续写。\n\n先说做得好的地方。题面两段首句都接住了。\n\n\n\n第一段语言上，have 要改。"
+    );
+    assert_eq!(
+        segments(&cleaned, 500),
+        [
+            "同学，接下来讲这篇续写。",
+            "先说做得好的地方。题面两段首句都接住了。",
+            "第一段语言上，have 要改。"
+        ]
+    );
+    assert_eq!(
+        humanize_writing(
+            "印刷部分到 the meeting 结束，你的手写从 He took a deep breath 开始。印刷引句到 at the gate 为止，手写从 Tom waved 起笔。好。",
+        ),
+        "好。"
+    );
+    for kept in [
+        "第二段印刷首句到 at the gate 为止，你手写从 Tom waved 起，先交代他已到会更顺。",
+        "开头很好，印刷引句到 the meeting 为止，手写从 He took a deep breath 起。",
+        "这处手写字母挤在一起，我不算拼写错误。",
+        "印刷题面不是你写的，从你手写的第一句起评。",
+    ] {
+        assert_eq!(humanize_writing(kept), kept);
+    }
+}
+
+#[test]
+fn fs_delivery_009_boundary_cleanup_preserves_questions_criticism_and_non_writing_answers() {
+    for kept in [
+        "注意不要误把印刷引句读到 the gate 为止，手写从 Tom waved 起。",
+        "印刷首句到 the gate 为止，手写应该从 Tom waved 起。",
+        "印刷首句到 the gate 为止，手写从 Tom waved 这个错误的过去式起。",
+        "印刷首句到 the gate 为止，手写从 Tom waved 起？",
+        "请看这个例子：“之前说过。印刷首句到 the gate 为止，手写从 Tom waved 起。”这只是格式示例。",
+        "请看这段示例：“之前说过。印刷首句到 the gate 为止，手写从 Tom waved 起。之后再谈衔接。”",
+    ] {
+        assert_eq!(humanize_writing(kept), kept);
+    }
+    let boundary = "印刷首句到 the gate 为止，手写从 Tom waved 起。";
+    assert_eq!(humanize(boundary, None), boundary);
+    assert_eq!(humanize_writing(boundary), "");
+}
+
+#[test]
 fn human_sentence_fallback_preserves_original_english_and_numbers() {
     let text = "图片4的OCR里有cat和12。后面没问题。";
     assert_eq!(

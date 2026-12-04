@@ -1,0 +1,82 @@
+#![cfg(all(windows, feature = "native-ocr"))]
+
+use answer_autopilot::{
+    answer_flow::{
+        Review,
+        prepare::{self, Plan},
+    },
+    config::Settings,
+    store::Store,
+};
+use answer_vision::writing::binding::{missing_draft_request, units_to_tasks};
+use serde_json::{Value, json};
+use std::path::Path;
+
+#[test]
+fn fs_ticket_014_writing_followup_distinguishes_guidance_from_missing_draft() {
+    let settings_dir = tempfile::tempdir().unwrap();
+    let cfg = Settings::load(settings_dir.path());
+    let store = Store::open(Path::new(":memory:")).unwrap();
+
+    let run = |words: &str, draft: Value| {
+        let mut units = vec![json!({"kind":"读后续写","label":"读后续写·社区花园",
+            "status":"pending","prompt":[[1,"整页"]],"draft":draft})];
+        let tasks = units_to_tasks(&mut units, words, &2.into());
+        let missing = if tasks.is_empty() {
+            missing_draft_request(&units, words)
+        } else {
+            String::new()
+        };
+        let row = json!({"id":2,"status":"ANSWERING","kind":"读后续写","plan":tasks});
+        let ctx = Review {
+            cfg: &cfg,
+            db: store.connection(),
+            row: &row,
+            index: 1,
+            total: 1,
+        };
+        let mut q = json!({"id":2,"parts":[{"id":4,"question_id":2,"kind":"text","role":"student","text":words}],
+            "image_catalog":[{"id":3,"question_id":1,"image_number":1,"kind":"image"}],
+            "context_plan":{"catalog_ids":[3],"source_question_ids":[1,2],"scope":"specific",
+                "writing_units":units,"writing_missing":missing}});
+        prepare::bind(&ctx, &mut q).unwrap()
+    };
+
+    for words in [
+        "老师，前面续写里的波折，设计的原则是什么？主角答应借出园艺工具可以当作解决方法吗？那这里的波折又该怎么去设计？",
+        "老师，这篇续写里要怎样安排第二段的转折？",
+        "老师，续写的情节设计有哪些原则？",
+        "老师，前面的读后续写，这里能不能把人物改变主意作为解决办法？",
+        "老师，可以讲一下这篇续写的构思吗？",
+    ] {
+        let Plan::Tasks { tasks, missing } = run(words, json!([])) else {
+            panic!("续写构思应进入正常作答：{words}");
+        };
+        assert!(missing.is_empty());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["type"], "读后续写");
+        assert_eq!(tasks[0]["unit"]["prompt"], json!([[1, "整页"]]));
+        assert_eq!(tasks[0]["unit"]["draft"], json!([]));
+        assert_eq!(tasks[0]["images"], json!([1]));
+        assert_eq!(tasks[0]["focus"], words);
+    }
+
+    let Plan::Reply(reply) = run("老师，请帮我批改这篇读后续写，我写了一个转折。", json!([]))
+    else {
+        panic!("只有题面且明确请求批改时应索要习作");
+    };
+    assert!(reply.contains("你写的那部分也发我一下"));
+
+    let draft = json!([[2, "手写习作"]]);
+    for words in [
+        "老师，请帮我批改这篇读后续写。",
+        "老师，请帮我批改这篇读后续写，看看第二段可以怎样衔接。",
+    ] {
+        let Plan::Tasks { tasks, missing } = run(words, draft.clone()) else {
+            panic!("收到习作时应进入批改");
+        };
+        assert!(missing.is_empty());
+        assert_eq!(tasks[0]["unit"]["draft"], draft);
+        assert_eq!(tasks[0]["images"], json!([1, 2]));
+    }
+}

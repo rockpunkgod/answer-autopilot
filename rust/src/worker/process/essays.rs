@@ -9,6 +9,32 @@ fn source(p: &Value) -> bool {
         .as_str()
         .is_some_and(|path| !path.is_empty() && Path::new(path).is_file())
 }
+fn linked_prompt_followup(q: &Value, ctx: &Value, tasks: &[Value], unit: &Value) -> bool {
+    if q["intent"]["category"] != 2 || ctx["scope"] != "specific" {
+        return false;
+    }
+    let mut writing = tasks.iter().filter(|t| is_writing(s(&t["type"])));
+    let Some(task) = writing.next() else {
+        return false;
+    };
+    if writing.next().is_some() || task["type"] != unit["kind"] || !truthy(&task["focus"]) {
+        return false;
+    }
+    let prompt_ids = items(&unit["source_prompt"]);
+    !prompt_ids.is_empty()
+        && prompt_ids.iter().all(|link| {
+            items(&q["image_catalog"]).iter().any(|p| {
+                p["id"] == link[0]
+                    && p["question_id"] != q["id"]
+                    && items(&ctx["source_question_ids"]).contains(&p["question_id"])
+                    && items(&q["history"]).iter().any(|h| {
+                        h["id"] == p["question_id"]
+                            && matches!(s(&h["status"]), "SENT" | "HUMAN")
+                            && (!truthy(&h["partial"]) || truthy(&h["delivered"]))
+                    })
+            })
+        })
+}
 pub(super) fn plan(
     store: &Store,
     st: &Settings,
@@ -63,6 +89,7 @@ pub(super) fn plan(
     let study = !makeup && !has_pending && writing::material_study_request(q);
     let wants = (asked || !stray.is_empty()) && !study;
     let words = writing::words(q);
+    let review_requested = writing::draft_review_requested(&words);
     let mut units = Vec::new();
     let mut missing = Vec::new();
     let mut unread = false;
@@ -277,6 +304,16 @@ pub(super) fn plan(
         && (units.iter().any(|u| truthy(&u["draft"]))
             || LATIN.find_iter(&words).take(25).count() < 25)
     {
+        if !makeup
+            && !has_pending
+            && !review_requested
+            && !words.trim().is_empty()
+            && units.len() == 1
+            && !truthy(&units[0]["draft"])
+            && linked_prompt_followup(q, &ctx, &ts, &units[0])
+        {
+            units[0]["linked_guidance"] = true.into();
+        }
         let planned = binding::units_to_tasks(&mut units, &words, &id.into());
         let other = ts
             .iter()
@@ -325,7 +362,10 @@ pub(super) fn plan(
         if asked
             && missing.is_empty()
             && !unread
-            && (ts.is_empty() || requested.is_some_and(|n| n > count) || multiple)
+            && (ts.is_empty()
+                || review_requested && count == 0
+                || requested.is_some_and(|n| n > count)
+                || multiple)
         {
             let note = binding::missing_draft_request(&units, &words);
             if !note.is_empty() {
@@ -365,4 +405,78 @@ pub(super) fn plan(
         }
     }
     Ok(Some((ts, ctx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linked_prompt_followup;
+    use serde_json::{Value, json};
+
+    fn case() -> (Value, Value, Vec<Value>, Value) {
+        let q = json!({"id":2,"intent":{"category":2},
+            "image_catalog":[{"id":3,"question_id":1,"image_number":1,"kind":"image"}],
+            "history":[{"id":1,"status":"SENT"}]});
+        let ctx = json!({"scope":"specific","source_question_ids":[1]});
+        let tasks =
+            vec![json!({"type":"读后续写","images":[1],"focus":"人物先反悔一次是不是更自然"})];
+        let unit = json!({"kind":"读后续写","label":"同篇续写","draft":[],
+            "prompt":[[1,"整页"]],"source_prompt":[[3,"整页"]]});
+        (q, ctx, tasks, unit)
+    }
+
+    #[test]
+    fn fs_ticket_014_linked_followup_needs_a_delivered_prompt_from_the_planned_source() {
+        let (q, ctx, tasks, unit) = case();
+        assert!(linked_prompt_followup(&q, &ctx, &tasks, &unit));
+        let mut human = q.clone();
+        human["history"][0]["status"] = "HUMAN".into();
+        assert!(linked_prompt_followup(&human, &ctx, &tasks, &unit));
+
+        let mut undelivered = q.clone();
+        undelivered["history"][0]["status"] = "READY".into();
+        let mut current_photo = q.clone();
+        current_photo["image_catalog"][0]["question_id"] = 2.into();
+        let mut other_intent = q.clone();
+        other_intent["intent"]["category"] = 6.into();
+        for q in [undelivered, current_photo, other_intent] {
+            assert!(!linked_prompt_followup(&q, &ctx, &tasks, &unit), "{q}");
+        }
+
+        let mut unplanned = ctx.clone();
+        unplanned["source_question_ids"] = json!([9]);
+        let mut broad = ctx.clone();
+        broad["scope"] = "all".into();
+        for ctx in [unplanned, broad] {
+            assert!(!linked_prompt_followup(&q, &ctx, &tasks, &unit), "{ctx}");
+        }
+
+        let mut two = tasks.clone();
+        two.push(json!({"type":"应用文","focus":"另一篇"}));
+        let mut blank = tasks.clone();
+        blank[0]["focus"] = "".into();
+        let mut kind = tasks.clone();
+        kind[0]["type"] = "应用文".into();
+        for tasks in [two, blank, kind] {
+            assert!(!linked_prompt_followup(&q, &ctx, &tasks, &unit));
+        }
+
+        let mut unlinked = unit.clone();
+        unlinked["source_prompt"] = json!([]);
+        assert!(!linked_prompt_followup(&q, &ctx, &tasks, &unlinked));
+    }
+
+    #[test]
+    fn fs_ticket_025_linked_guidance_requires_delivery_at_the_time_of_the_followup() {
+        let (mut q, ctx, tasks, unit) = case();
+        // The historical ticket became SENT later; at the time of asking the new
+        // question, no part had been confirmed as delivered yet.
+        q["history"][0]["partial"] = true.into();
+        q["history"][0]["delivered"] = false.into();
+        assert!(!linked_prompt_followup(&q, &ctx, &tasks, &unit));
+        q["history"][0]["delivered"] = true.into();
+        assert!(linked_prompt_followup(&q, &ctx, &tasks, &unit));
+        q["history"][0]["partial"] = false.into();
+        q["history"][0]["delivered"] = false.into();
+        assert!(linked_prompt_followup(&q, &ctx, &tasks, &unit));
+    }
 }

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 pub const PARSER_VERSION: i64 = 5;
 fn obs_default() -> Value {
-    json!({"side":"","kind":"","sender":"","fingerprint":"","text":"","clock":null,"y":0,"cut":false,"page":0,"ledger_id":null,"parser_version":PARSER_VERSION})
+    json!({"side":"","kind":"","sender":"","fingerprint":"","text":"","clock":null,"y":0,"cut":false,"sender_cut":false,"page":0,"ledger_id":null,"parser_version":PARSER_VERSION})
 }
 fn state_default() -> Value {
     json!({"observations":[],"boundary_time":null,"last_ledger_id":null,"saved_at":null,"version":1,"parser_version":PARSER_VERSION})
@@ -32,6 +32,7 @@ fn from_message(v: &Value, page: usize) -> Value {
     o["y"] = json!(v["box"][1].as_i64().unwrap_or_default());
     o["page"] = json!(page);
     o["cut"] = json!(truthy(&v["cut"]));
+    o["sender_cut"] = json!(truthy(&v["sender_cut"]));
     o
 }
 pub fn observations(messages: &[Value], observed: &str, page: usize) -> Vec<Value> {
@@ -114,6 +115,8 @@ pub fn from_legacy(saved: &Value, tail: &[Value]) -> Value {
                 }
             }
             o["clock"] = r["clock"].clone();
+            o["cut"] = json!(truthy(&r["cut"]));
+            o["sender_cut"] = json!(truthy(&r["sender_cut"]));
             o["parser_version"] = json!(
                 r["parser_version"]
                     .as_i64()

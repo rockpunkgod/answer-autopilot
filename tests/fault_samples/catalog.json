@@ -121,6 +121,52 @@
       "historical_ref": "AA-019 启动后首次侧栏扫描早于读取任务创建，导致未读角标未参与排序"
     },
     {
+      "case_id": "FS-READ-013",
+      "domain": "reading",
+      "title": "较早的同名撤回提示不能摘除后来出现的题图",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_013_recall_notice_must_replace_the_matching_bubble",
+      "historical_ref": "第 367 单题图仍在原群，收件端错误套用较早的撤回提示"
+    },
+    {
+      "case_id": "FS-READ-014",
+      "domain": "reading",
+      "title": "旧题昵称与收到的前导一丢字，完整读位优先于较早图片，真正重发仍入库",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_014_leading_one_ocr_loss_keeps_read_boundary",
+      "historical_ref": "AA-036：第 422 单重复第 419 单",
+      "evidence_gap": "00:18 无原始读屏快照；按事后已知行顺序合成重建，较早图片回退是截短尾部的故障模拟，不能唯一确定当时落在图片上的历史分支"
+    },
+    {
+      "case_id": "FS-READ-015",
+      "domain": "reading",
+      "title": "前导一的读位容错限定为确切昵称差异及同分钟相邻问答，不泛化到正文",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_015_leading_one_requires_exact_ack_context",
+      "historical_ref": "AA-036：第 422 单重复第 419 单"
+    },
+    {
+      "case_id": "FS-READ-016",
+      "domain": "reading",
+      "title": "保存及恢复读位尾部时保留消息正文和发送者裁切证据",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_016_persisted_leading_one_evidence_retains_cut_flags",
+      "historical_ref": "AA-036 二次审查：合成读位状态往返"
+    },
+    {
+      "case_id": "FS-READ-017",
+      "domain": "reading",
+      "title": "前导一容错不能跨过裁切的新气泡或与已知不同分钟的旧消息相配",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_017_leading_one_sequence_cannot_bridge_clipped_posts_or_conflicting_minutes",
+      "historical_ref": "AA-036 二次审查：合成读位序列及时间反例"
+    },
+    {
       "case_id": "FS-READ-GAP-001",
       "domain": "reading",
       "title": "动图导致的企业微信画面视觉不稳定与超长图片跨屏拼接",
@@ -185,6 +231,71 @@
       "historical_ref": "第 346、347 单误分新题或无关消息"
     },
     {
+      "case_id": "FS-TICKET-008",
+      "domain": "ticket",
+      "title": "同一回复的两段引用保留各自追问与核对过的题面措辞；审查补中文题号续句不被相邻引用抢占",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "planning::quoted::followup_tests::same_delivery_quotes_keep_distinct_current_words_and_verified_options",
+      "historical_ref": "第 366 单多条引用串入另一题的追问，旧工单未归属原图"
+    },
+    {
+      "case_id": "FS-TICKET-009",
+      "domain": "ticket",
+      "title": "用本人收件证据核对印刷选项，拒绝借用别人的图和举例",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "question_context::quoted_photos::tests::quoted_options_require_recipient_receipt_and_one_independently_matched_page",
+      "historical_ref": "第 366 单引用追问需区分收件人、同题号和选项措辞"
+    },
+    {
+      "case_id": "FS-TICKET-010",
+      "domain": "ticket",
+      "title": "学生照已送达的邀请补充单词时，阅读和意图分流保住原请求；审查补本人确切引用送达邀请、拒绝无关引用和他人邀请",
+      "reproducible_offline": true,
+      "suite": "regression_requested_material",
+      "test_name": "fs_ticket_010_requested_material_survives_both_thanks_decisions",
+      "historical_ref": "第 364 单请学生打出单词，第 370 单补词却被判为致谢"
+    },
+    {
+      "case_id": "FS-TICKET-011",
+      "domain": "ticket",
+      "title": "裸提醒以同群明确昵称归回本人，引用与称呼冲突时保留归属不明",
+      "reproducible_offline": true,
+      "suite": "regression_reminder_recipient",
+      "test_name": "fs_ticket_011_reminder_respects_visible_name_and_conflicting_quote",
+      "historical_ref": "第 359、361 单提醒接回时的同群近似昵称边界"
+    },
+    {
+      "case_id": "FS-TICKET-012",
+      "domain": "ticket",
+      "title": "引用人工已答的阅读题时从原学生原工单恢复同篇原页；审查补未保存计划的非阅读题不得强转阅读",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "planning::quoted::manual_photo_tests::fs_ticket_012_exact_quote_recovers_owned_pages_without_an_old_plan",
+      "historical_ref": "第 366 单原讲解没有持久化的分题图片计划"
+    },
+    {
+      "case_id": "FS-TICKET-013",
+      "domain": "ticket",
+      "title": "多道可读题无法确认学生指的是哪题时只问该组题号",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::photo_pointer::tests::fs_ticket_013_unresolved_singular_pointer_keeps_other_requested_tasks",
+      "historical_ref": "第 361 单多组图片中的单数指代，另用真实无圈号卷面回放"
+    },
+    {
+      "case_id": "FS-TICKET-014",
+      "domain": "ticket",
+      "title": "只有续写题面时，情节设计追问进入作答，真正的缺稿批改才索要习作",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_writing_planning",
+      "test_name": "fs_ticket_014_writing_followup_distinguishes_guidance_from_missing_draft",
+      "historical_ref": "第 377 单追问第 368 单的情节构思，被误发缺稿模板"
+    },
+    {
       "case_id": "FS-VISION-001",
       "domain": "vision_text",
       "title": "内嵌已核实原卷与阅读转录资产完整性",
@@ -247,6 +358,25 @@
       "suite": "regression_vision_text",
       "test_name": "fs_vision_007_separates_cross_page_marks_and_restarted_exam_numbers",
       "historical_ref": "第 356 单把第 56、57 空错绑到 58、60，遗漏续页订正"
+    },
+    {
+      "case_id": "FS-VISION-008",
+      "domain": "vision_text",
+      "title": "圈出的印刷题号归回学生所指的原图组，逐任务保留对应原话与跨页正文",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::photo_pointer::tests::fs_vision_008_bind_circled_request_and_scope_model_material",
+      "historical_ref": "第 361 单指图阅读题漏项，第 323 单红圈题误配"
+    },
+    {
+      "case_id": "FS-TICKET-007",
+      "domain": "ticket",
+      "title": "单独提醒老师接回同群同学生的未答请求，来源不明时保留待定位记录；审查补无问号请求与截断提醒边界",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_007_teacher_mentions_preserve_pending_work_and_isolate_unresolved_reminders",
+      "historical_ref": "第 359、361 单提醒被判作致谢，已确认收到与已经作答混淆"
     },
     {
       "case_id": "FS-VISION-GAP-001",
@@ -358,6 +488,44 @@
       "historical_ref": "第 327、329、332 单多个自然段挤在同个气泡"
     },
     {
+      "case_id": "FS-DELIVERY-008",
+      "domain": "delivery",
+      "title": "作文批改不向学生复述印刷引句与手写正文的分界",
+      "reproducible_offline": true,
+      "suite": "segments",
+      "test_name": "fs_delivery_008_printed_and_handwritten_boundary_is_not_recited_to_the_student",
+      "historical_ref": "第 410 单续写讲解写出“第一段印刷引句到…为止，手写从…起”"
+    },
+    {
+      "case_id": "FS-DELIVERY-009",
+      "domain": "delivery",
+      "title": "作文分界清理仅删纯复述并保留原句疑问、讲评和非作文回答",
+      "reproducible_offline": true,
+      "suite": "segments",
+      "test_name": "fs_delivery_009_boundary_cleanup_preserves_questions_criticism_and_non_writing_answers",
+      "historical_ref": "AA-034 二次审查：合成作文反馈及普通讲解"
+    },
+    {
+      "case_id": "FS-DELIVERY-010",
+      "domain": "delivery",
+      "title": "无显式范文标记的作文反馈也使用已清理正文且保留范文",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "answer_flow::execute::tests::fs_delivery_010_plain_writing_feedback_uses_cleaned_body_and_preserves_sample",
+      "historical_ref": "AA-034 二次审查：合成作文模型输出"
+    },
+    {
+      "case_id": "FS-DELIVERY-011",
+      "domain": "delivery",
+      "title": "作文批改提示保留印刷与手写边界核对而不要求向学生复述",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "writing::content::tests::fs_delivery_008_draft_marking_checks_the_printed_boundary_without_reciting_it",
+      "historical_ref": "AA-034 补登记候选已有的提示词回归"
+    },
+    {
       "case_id": "FS-VERIFY-005",
       "domain": "verification",
       "title": "有独立原文判读时补全阅读追问正文遗漏的最终选项",
@@ -412,6 +580,15 @@
       "suite": "regression_verification",
       "test_name": "reading_review_revises_only_the_scoped_factual_assertion",
       "historical_ref": "第 351、352 单"
+    },
+    {
+      "case_id": "FS-VERIFY-011",
+      "domain": "verification",
+      "title": "词汇比较用学生实际给出的字母和换位位置核对拼写说法",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "brain::spelling::tests::fs_verify_011_compare_spelling_with_the_students_two_words",
+      "historical_ref": "第 370 单将两个字母换了位置说成少差一个字母"
     },
     {
       "case_id": "FS-INFRA-001",
@@ -477,6 +654,462 @@
       "test_name": null,
       "historical_ref": "真实 Windows 桌面句柄失效与混合 DPI 渲染",
       "evidence_gap": "依赖本机真实企业微信桌面进程与物理显示配置，保留在受控本地 L3 实机验证，不进无头 CI"
+    },
+    {
+      "case_id": "FS-VISION-009",
+      "domain": "vision_text",
+      "title": "倾斜或印刷偏淡的整行题面用细检测补读，低置信行改用清晰读法",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "detector::tests::fs_vision_009_faint_printed_lines_fill_only_uncovered_page_gaps",
+      "historical_ref": "第 363 单横拍语法填空漏读首段及第 58 空题号，第 56、58 题被归到另一篇同号题"
+    },
+    {
+      "case_id": "FS-VISION-010",
+      "domain": "vision_text",
+      "title": "金色笔订正计为批改笔迹，台面木纹、荧光笔和渲染页色边不计",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "ink::tests::fs_vision_010_gold_correction_letters_count_as_marking_ink",
+      "historical_ref": "第 394 单金色笔订正未识别，学生被问是否对过参考答案"
+    },
+    {
+      "case_id": "FS-VISION-011",
+      "domain": "vision_text",
+      "title": "偏淡、发暗的红笔按局部纸色计为批改笔迹，偏暖的黑色印刷、褐色纸边和红色印刷提示字不计",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "ink::tests::fs_vision_011_faint_dull_red_pen_counts_as_marking_ink",
+      "historical_ref": "第 394 单另一张原图 29–31 题旁的暗红笔迹浓度不足，判为无批改笔迹"
+    },
+    {
+      "case_id": "FS-VISION-013",
+      "domain": "vision_text",
+      "title": "批改笔迹旁没有印刷题号、学生作答读图也没看到的题号，不新增为题目",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "grading::tests::fs_vision_013_marks_without_printed_numbers_do_not_become_questions",
+      "historical_ref": "第 394 单图 4 的金色笔迹检出后，U2 按框号和位置推出页上不存在的第 1–3 题并记为错"
+    },
+    {
+      "case_id": "FS-VISION-014",
+      "domain": "vision_text",
+      "title": "题号旁的大号浅红手写字母按字母复读",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "margin_ink::tests::fs_vision_014_faint_letters_beside_question_numbers_are_read_as_letters",
+      "historical_ref": "第 394 单图 5 的 28、29 题旁暗红字母被读成竖线：28 订正写成“1”，29 记对"
+    },
+    {
+      "case_id": "FS-VISION-015",
+      "domain": "vision_text",
+      "title": "未印空号的语法填空按原图横线和行序数空，弯曲、倾斜页面和压在横线上的手写不打乱空号",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "blank_order::tests::fs_vision_015_unnumbered_blanks_on_a_curled_page_are_counted_in_reading_order",
+      "historical_ref": "第 400 单把十个未印空号的第 3 空讲成第 1 空 made，第 402 单重答又讲成最后一空 which"
+    },
+    {
+      "case_id": "FS-TICKET-015",
+      "domain": "ticket",
+      "title": "学生已点明题号和正确选项时不再先问是否对过答案；审查补未说出选项/填词与自述原选项不跳过确认",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "worker::marking::tests::fs_ticket_015_stated_answer_skips_the_marking_confirmation",
+      "historical_ref": "第 393 单问为什么第4题选C不选A，只收到确认批改的提问"
+    },
+    {
+      "case_id": "FS-TICKET-016",
+      "domain": "ticket",
+      "title": "只发照片时，作答和规划提示里的群昵称只作身份标识，不像学生说的话",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_016_photo_only_nickname_is_an_identifier_not_student_words",
+      "historical_ref": "第 394 单只发三张照片，讲解首段把群昵称当成学生原话复述"
+    },
+    {
+      "case_id": "FS-TICKET-017",
+      "domain": "ticket",
+      "title": "讲解送达后学生说明自己打错字并给出原意，按追问重答，不当致谢；审查补缓存复用、纯认错与附新题图边界",
+      "reproducible_offline": true,
+      "suite": "regression_followup_correction",
+      "test_name": "fs_ticket_017_typo_correction_after_a_delivered_answer_is_a_follow_up",
+      "historical_ref": "第 402 单引用讲解说明 end 是 and 的笔误，被判为致谢未回复"
+    },
+    {
+      "case_id": "FS-VISION-016",
+      "domain": "vision_text",
+      "title": "红圈题号灰度阈值重复时同一图像不充当多票",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "localized_print::circled::local_digits::tests::fs_vision_008_red_digit_views_do_not_repeat_identical_threshold_crops",
+      "historical_ref": "AA-020 独立审查：合成重复百分位视图"
+    },
+    {
+      "case_id": "FS-VISION-017",
+      "domain": "vision_text",
+      "title": "整页补读覆盖宽度不重复计数相交区间",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "detector::tests::fs_vision_009_overlap_does_not_double_count_covered_width",
+      "historical_ref": "AA-023 独立审查：重叠框覆盖计算"
+    },
+    {
+      "case_id": "FS-VISION-018",
+      "domain": "vision_text",
+      "title": "补读候选被去重剔除后不得误删默认低置信行",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "detector::tests::fs_vision_009_discarded_supplement_cannot_remove_weak_rows",
+      "historical_ref": "AA-023 独立审查：合成框链"
+    },
+    {
+      "case_id": "FS-VISION-019",
+      "domain": "vision_text",
+      "title": "额外整页补读失败保留默认成功行",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "detector::tests::fs_vision_009_failed_supplement_keeps_successful_default_rows",
+      "historical_ref": "AA-023 独立审查：合成补读错误"
+    },
+    {
+      "case_id": "FS-VISION-020",
+      "domain": "vision_text",
+      "title": "排除页边后的小红色印刷不能借页边长笔画通过尺寸门槛",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "ink::tests::fs_vision_011_edge_strokes_cannot_make_small_print_qualify_as_pen",
+      "historical_ref": "AA-028 独立审查：合成掩膜"
+    },
+    {
+      "case_id": "FS-VISION-021",
+      "domain": "vision_text",
+      "title": "正文数字与 OCR 行序交错不解除连续印刷空号门槛",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "blank_order::tests::fs_vision_015_printed_blank_numbers_survive_interleaving_and_ocr_order",
+      "historical_ref": "AA-033 独立审查：合成空号序列"
+    },
+    {
+      "case_id": "FS-VISION-022",
+      "domain": "vision_text",
+      "title": "无图片追问仅使用明确归属或最近一批语法填空原图",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "brain::local_photo_evidence::tests::fs_vision_015_ordinal_pages_respect_the_planned_source",
+      "historical_ref": "AA-033 独立审查：合成多批题面目录"
+    },
+    {
+      "case_id": "FS-VISION-023",
+      "domain": "vision_text",
+      "title": "单笔读成数字不当作订正",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "grade_read::tests::fs_vision_014_a_lone_digit_off_one_stroke_is_not_a_correction",
+      "historical_ref": "AA-030 补登记候选已有的独立数字门槛回归"
+    },
+    {
+      "case_id": "FS-VISION-024",
+      "domain": "vision_text",
+      "title": "红笔圈出印刷选项字母即本题答案，学生另选判错",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::tests::fs_vision_024_red_loops_around_printed_options_mark_the_expected_answer",
+      "historical_ref": "AA-035：第 417 单图 3 第 1、4 题的红圈被读成勾和无批改"
+    },
+    {
+      "case_id": "FS-VISION-025",
+      "domain": "vision_text",
+      "title": "旧看图记录有红笔框但未绑定题目时仍可进行红圈位置复核",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::tests::fs_vision_025_saved_unassigned_red_loops_are_eligible_for_upgrade",
+      "historical_ref": "AA-035 二次审查：合成旧版本看图记录"
+    },
+    {
+      "case_id": "FS-VISION-026",
+      "domain": "vision_text",
+      "title": "同一红圈证据不能同时用于不同题目或篇目",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::tests::fs_vision_026_red_loop_does_not_duplicate_another_items_evidence",
+      "historical_ref": "AA-035 二次审查：合成跨篇目红框归属冲突"
+    },
+    {
+      "case_id": "FS-TICKET-018",
+      "domain": "ticket",
+      "title": "明确批改续写不是请求代写，混合构思仍作答",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "writing::binding::guidance_tests::fs_ticket_014_pure_correction_request_is_not_a_request_to_write",
+      "historical_ref": "AA-022 独立审查：合成纯批改和混合问法"
+    },
+    {
+      "case_id": "FS-TICKET-019",
+      "domain": "ticket",
+      "title": "无习作题面提示按作文类型限制到指定单元",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "writing::content::tests::fs_ticket_014_prompt_only_guidance_respects_writing_kind_and_unit_scope",
+      "historical_ref": "AA-022 独立审查：应用文和续写提示对比"
+    },
+    {
+      "case_id": "FS-TICKET-020",
+      "domain": "ticket",
+      "title": "明确否定批改时不索稿，真正的混合批改仍保留",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "worker::writing::review_request_tests::fs_ticket_014_negated_draft_review_does_not_require_a_draft",
+      "historical_ref": "AA-022 独立审查：合成否定句"
+    },
+    {
+      "case_id": "FS-TICKET-021",
+      "domain": "ticket",
+      "title": "应邀补词仅用文字上下文，不重复批改旧卷面",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "worker::marking::tests::fs_ticket_010_requested_text_does_not_grade_historical_exam_pages",
+      "historical_ref": "AA-021 独立审查：合成历史图"
+    },
+    {
+      "case_id": "FS-TICKET-022",
+      "domain": "ticket",
+      "title": "明确用于写作的应邀补词保留写作技能和实际补交材料范围",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::requested_plan_tests::fs_ticket_022_requested_material_keeps_original_writing_skill_and_targets",
+      "historical_ref": "AA-021 二次审查：合成写作素材和混合请求"
+    },
+    {
+      "case_id": "FS-TICKET-023",
+      "domain": "ticket",
+      "title": "裸提醒不得越过带引用的最近学生请求恢复较旧工单",
+      "reproducible_offline": true,
+      "suite": "regression_reminder_recipient",
+      "test_name": "fs_ticket_023_reminder_does_not_skip_quoted_latest_source",
+      "historical_ref": "AA-020 二次审查：合成带引用的学生消息"
+    },
+    {
+      "case_id": "FS-TICKET-024",
+      "domain": "ticket",
+      "title": "恢复历史引用题面时保留原消息角色及引用字段，不把旧引用误认为整组原图请求",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "question_context::tests::fs_ticket_024_historical_quoted_request_does_not_bind_unrelated_companion_page",
+      "historical_ref": "AA-021 二次审查：合成历史工单与照片目录"
+    },
+    {
+      "case_id": "FS-TICKET-025",
+      "domain": "ticket",
+      "title": "关联无稿构思追问要求在学生追问时已有实际送达证据",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::process::essays::tests::fs_ticket_025_linked_guidance_requires_delivery_at_the_time_of_the_followup",
+      "historical_ref": "AA-022 二次审查：合成历史部分送达状态"
+    },
+    {
+      "case_id": "FS-INFRA-007",
+      "domain": "infrastructure",
+      "title": "仅实际并行缺库诊断触发降并行重建，不能掩盖测试失败",
+      "reproducible_offline": true,
+      "suite": "maintain_bin",
+      "test_name": "verify::checks::tests::only_lost_crates_from_parallel_links_trigger_a_rebuild",
+      "historical_ref": "AA-026 独立审查：合成 rustc 和测试输出"
+    },
+    {
+      "case_id": "FS-INFRA-008",
+      "domain": "infrastructure",
+      "title": "其他检出的维护工具即使原构建目录已删除也必须拒绝",
+      "reproducible_offline": true,
+      "suite": "maintain_bin",
+      "test_name": "tests::a_tool_built_from_another_checkout_refuses_to_run",
+      "historical_ref": "AA-032 独立审查：合成临时检出"
+    },
+    {
+      "case_id": "FS-INFRA-009",
+      "domain": "infrastructure",
+      "title": "维护单测构建目录属于当前检出，原生视觉单测保持 OCR 特性",
+      "reproducible_offline": true,
+      "suite": "maintain_bin",
+      "test_name": "verify::tests::maintenance_tests_build_in_the_current_checkout",
+      "historical_ref": "AA-026/032 独立审查：命令构造断言"
+    },
+    {
+      "case_id": "FS-INFRA-010",
+      "domain": "infrastructure",
+      "title": "搜题可信度降级不关闭兼容服务的在线查询",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::tests::aa_037_degraded_health_keeps_live_search_available",
+      "historical_ref": "AA-037 第394–426单，合成健康状态"
+    },
+    {
+      "case_id": "FS-INFRA-011",
+      "domain": "infrastructure",
+      "title": "已知原题复查遵守间隔及请求冷却并可恢复可信状态",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::trust::tests::aa_037_probe_bounds_cooldown_and_recovers",
+      "historical_ref": "AA-037 合成照片与注入请求"
+    },
+    {
+      "case_id": "FS-INFRA-012",
+      "domain": "infrastructure",
+      "title": "复查恢复要求同一原图及授权范围内的新请求证据",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::trust::tests::aa_037_probe_recovery_requires_fresh_known_original_and_scope",
+      "historical_ref": "AA-037 合成历史结果及授权范围"
+    },
+    {
+      "case_id": "FS-INFRA-013",
+      "domain": "infrastructure",
+      "title": "已判定不可信的搜题结果不作为下一次完成回执复用",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::trust::tests::aa_037_forget_degraded_response_allows_next_normal_request",
+      "historical_ref": "AA-037 合成图片与请求回执"
+    },
+    {
+      "case_id": "FS-DELIVERY-012",
+      "domain": "delivery",
+      "title": "带发送前强锚点的新短确认可经原账本核对而不再发送",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_012_short_ack_reader_exact_new_clock_recovers_without_resend",
+      "historical_ref": "AA-038 第411、419单，合成完整边界及送达观察",
+      "evidence_gap": "真实工单未提供发送前尾锚和连续屏幕，不能确认生产回读时是否满足新证据条件。"
+    },
+    {
+      "case_id": "FS-DELIVERY-013",
+      "domain": "delivery",
+      "title": "未发、旧气泡、错群或收件人不一致的短确认不能判为已发送",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_013_short_ack_ambiguous_or_absent_reader_bubbles_do_not_confirm",
+      "historical_ref": "AA-038 合成未送达及错归属反例"
+    },
+    {
+      "case_id": "FS-READ-018",
+      "domain": "reading",
+      "title": "视觉占位身份与后续真实昵称的同人证据",
+      "reproducible_offline": false,
+      "suite": null,
+      "test_name": null,
+      "historical_ref": "AA-039 第399单",
+      "evidence_gap": "脱敏导出仅有内部标识及文字，未提供原始连续读屏或后续真实昵称；不能安全复现同人绑定。待受控脱敏帧及用户确认无昵称时的交付策略。"
+    },
+    {
+      "case_id": "FS-TICKET-026",
+      "domain": "ticket",
+      "title": "明确非写作请求不从同页印刷标题推断作文补稿",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::writing::intent_tests::fs_ticket_026_objective_request_does_not_turn_printed_writing_prompt_into_missing_draft",
+      "historical_ref": "AA-040 第411单，合成语法题和印刷作文题"
+    },
+    {
+      "case_id": "FS-VISION-027",
+      "domain": "vision_text",
+      "title": "U2 局部结构异常保留其他有效行并记录警告",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "grading::tests::fs_vision_027_u2_partial_rows_keep_valid_readings_and_warn",
+      "historical_ref": "AA-041 第400、421单，合成局部结构异常回包",
+      "evidence_gap": "仅有错误码，没有原始 U2 回包，无法确认真实错误是否属于可保留有效行的情况。"
+    },
+    {
+      "case_id": "FS-VERIFY-012",
+      "domain": "verification",
+      "title": "汇总核对识别中文序数并区分明确排除的另一个填词",
+      "reproducible_offline": true,
+      "suite": "regression_gap_review",
+      "test_name": "fs_verify_gap_chinese_ordinals_and_contrasted_fill_word",
+      "historical_ref": "AA-042 第398、418单，合成序数和填空"
+    },
+    {
+      "case_id": "FS-VERIFY-013",
+      "domain": "verification",
+      "title": "对照原句时被排除的竞争项不成为最终选项",
+      "reproducible_offline": true,
+      "suite": "regression_gap_review",
+      "test_name": "fs_verify_gap_rejected_inference_does_not_become_choice",
+      "historical_ref": "AA-042 第418单，合成排除及明确结论"
+    },
+    {
+      "case_id": "FS-VERIFY-014",
+      "domain": "verification",
+      "title": "显式后置空号及段首问句归属对应结论",
+      "reproducible_offline": true,
+      "suite": "regression_gap_review",
+      "test_name": "fs_verify_gap_late_blank_number_owns_its_conclusion",
+      "historical_ref": "AA-042 第424、416单，合成相邻题"
+    },
+    {
+      "case_id": "FS-VERIFY-015",
+      "domain": "verification",
+      "title": "非谓语动词也区分主动与被动，不改变具体填词",
+      "reproducible_offline": true,
+      "suite": "regression_grammar_scope",
+      "test_name": "fs_verify_015_nonfinite_voice_is_not_absent",
+      "historical_ref": "AA-043 第411单，合成语态讲解"
+    },
+    {
+      "case_id": "FS-READ-GAP-002",
+      "domain": "reading",
+      "title": "长文本气泡重复读入与真实重复消息区分",
+      "reproducible_offline": false,
+      "suite": null,
+      "test_name": null,
+      "historical_ref": "第399单",
+      "evidence_gap": "同次读取长文本出现多行而发送账本一次，缺连续滚动及原始气泡边界，不能辨别同一气泡多读或真实消息重复。"
+    },
+    {
+      "case_id": "FS-READ-GAP-003",
+      "domain": "reading",
+      "title": "语音及转文字残影不应当作题号",
+      "reproducible_offline": false,
+      "suite": null,
+      "test_name": null,
+      "historical_ref": "第411单",
+      "evidence_gap": "短字符出现在候选题号但未进入最终计划，无语音及转文字区域的脱敏读屏，按文字全局过滤可能丢真实题号。"
+    },
+    {
+      "case_id": "FS-VERIFY-GAP-001",
+      "domain": "verification",
+      "title": "复核无有效判定的来源及引文约束",
+      "reproducible_offline": false,
+      "suite": null,
+      "test_name": null,
+      "historical_ref": "第399、414单",
+      "evidence_gap": "仅有回复无判定的事件，没有原始投票回复，无法判定是 JSON、题号、答案、引文还是理由缺失。不得放宽有效原文证据要求。"
     }
   ]
 }

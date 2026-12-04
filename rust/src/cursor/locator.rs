@@ -1,5 +1,7 @@
 //! Compare real message sequences, delivery receipts and time labels to locate the read boundary.
-use super::fingerprint::{ack_name_variant, ledger_covers, same, string};
+use super::fingerprint::{
+    ack_name_variant, ledger_covers, read_address_variant, read_sender_variant, same, string,
+};
 use super::ledger::event_timestamp;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone};
 use regex::Regex;
@@ -146,9 +148,33 @@ pub fn match_sequence(view: &[Value], state: &Value, ack: &str) -> Vec<Value> {
         .enumerate()
         .filter(|(_, o)| o["side"] != "center" && o["cut"] != true)
         .collect();
+    let variant_at = |end: usize, pos: usize| {
+        let (index, o) = current[end];
+        let r = stored[pos];
+        read_sender_variant(o, r)
+            || end > 0
+                && pos > 0
+                // The sequence list omits clipped bubbles, but addressed
+                // variants require the physically adjacent student bubble.
+                && view[current[end - 1].0 + 1..index]
+                    .iter()
+                    .all(|m| m["side"] == "center")
+                && !string(o, "clock").is_empty()
+                && o["clock"] == r["clock"]
+                && read_address_variant(o, r, current[end - 1].1, stored[pos - 1], ack)
+    };
     let mut out = Vec::new();
     for (end, &(index, o)) in current.iter().enumerate() {
-        if !same(o, last, 0.8, 0.88) {
+        let ordinary = same(o, last, 0.8, 0.88);
+        let variant = !ordinary && variant_at(end, stored.len() - 1);
+        if variant
+            && !string(o, "clock").is_empty()
+            && !string(last, "clock").is_empty()
+            && o["clock"] != last["clock"]
+        {
+            continue;
+        }
+        if !ordinary && !variant {
             if end == 0 || stored.len() < 2 {
                 continue;
             }
@@ -174,19 +200,26 @@ pub fn match_sequence(view: &[Value], state: &Value, ack: &str) -> Vec<Value> {
             }
         }
         let mut run = 1;
-        while run <= end
-            && run < stored.len()
-            && same(
-                current[end - run].1,
-                stored[stored.len() - 1 - run],
-                0.8,
-                0.88,
-            )
-        {
+        let mut used_variant = variant;
+        let mut gap = false;
+        while run <= end && run < stored.len() {
+            let previous = end - run;
+            let pos = stored.len() - 1 - run;
+            let ordinary_pair = same(current[previous].1, stored[pos], 0.8, 0.88);
+            if !ordinary_pair && !variant_at(previous, pos) {
+                break;
+            }
+            gap |= view[current[previous].0 + 1..current[previous + 1].0]
+                .iter()
+                .any(|m| m["side"] != "center");
+            if gap && (used_variant || !ordinary_pair) {
+                break;
+            }
+            used_variant |= !ordinary_pair;
             run += 1;
         }
         let chars = string(o, "fingerprint").chars().count();
-        let long_text = o["kind"] == "text" && chars >= 15;
+        let long_text = ordinary && o["kind"] == "text" && chars >= 15;
         if run < 2 && !long_text {
             continue;
         }

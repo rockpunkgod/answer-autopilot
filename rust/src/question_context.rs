@@ -9,8 +9,9 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-const HISTORY_FIELDS: &str =
-    "id, answer, summary, kind, targets, plan, context_plan, status, created_at, sent_at";
+mod quoted_photos;
+
+const HISTORY_FIELDS: &str = "id, student, group_name, answer, answer_messages, sent_segments, summary, kind, targets, plan, context_plan, status, created_at, sent_at";
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
@@ -129,13 +130,19 @@ pub fn before_photo_reviews(
         let qid = old["id"].as_i64().ok_or("invalid historical ticket id")?;
         let mut asked = rows(
             db,
-            "SELECT id,question_id,kind,text,image_path FROM messages WHERE question_id=? ORDER BY id",
+            "SELECT id,question_id,kind,text,role,image_path,quote FROM messages WHERE question_id=? ORDER BY id",
             [qid],
         )?;
         if asked.is_empty()
             && let Some(source) = store.get(&format!("photo_sources:{qid}"))?
         {
             asked = sources(db, &source, false)?;
+        }
+        if old["student"] != row["student"] || old["group_name"] != row["group_name"] {
+            asked.clear();
+        }
+        if linked.contains(&qid) && !asked.iter().any(|p| p["kind"] == "image") {
+            quoted_photos::verify_print(store, row, old, &mut parts)?;
         }
         let status = s(&old["status"]);
         let partial = !matches!(status, "SENT" | "HUMAN")
@@ -210,5 +217,35 @@ impl Evidence {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_ticket_024_historical_quoted_request_does_not_bind_unrelated_companion_page() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = store.connection();
+        db.execute("INSERT INTO questions(id,group_name,student,kind,created_at,sent_at,status) VALUES(1,'Example group','Learner','阅读理解','2026-01-15T09:00:00+09:00','2026-01-15T09:01:00+09:00','SENT')", []).unwrap();
+        for (id, text) in [
+            (10, "The volunteers worked together to restore coastal habitat for the birds."),
+            (11, "17. What can volunteers learn from restoring coastal habitat?"),
+            (12, ""),
+        ] {
+            db.execute("INSERT INTO messages(id,question_id,group_name,sender,side,role,kind,text,seen_at) VALUES(?,1,'Example group','Learner','left','student','image',?,'2026-01-15T09:00:00+09:00')", params![id,text]).unwrap();
+        }
+        let historical_quote = json!({"sender":"Teacher","text":"先前另外一份材料中，第17题有什么疑问？"});
+        db.execute("INSERT INTO messages(id,question_id,group_name,sender,side,role,kind,text,quote,seen_at) VALUES(13,1,'Example group','Learner','left','student','text','第17题怎么做',?,'2026-01-15T09:00:00+09:00')", [historical_quote.to_string()]).unwrap();
+        let row = json!({"id":2,"group_name":"Example group","student":"Learner","created_at":"2026-01-15T10:00:00+09:00"});
+        let evidence = before_photo_reviews(&store, &row, "Teacher", 1500).unwrap();
+        let q = json!({"history":evidence.history,"image_catalog":evidence.catalog,"parts":[{"id":20,"role":"student","kind":"text","student_text":"这一点还是没明白",
+            "quoted":{"source":"answer","exact":true,"question_id":1,"text":"第17题，先看主语再核对原文。"}}]});
+        let t = json!({"type":"阅读理解","targets":"17","images":[]});
+        let resolved = crate::planning::quoted::reading(&q, &t).unwrap();
+        // The OCR-empty third page was part of the upload burst, but the following
+        // quoted question does not establish that this page belongs to question 17.
+        assert_eq!(resolved["images"], json!([1, 2]));
     }
 }

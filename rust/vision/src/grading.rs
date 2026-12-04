@@ -114,14 +114,20 @@ pub fn parse(content: &str) -> Result<Value, &'static str> {
         .as_array()
         .ok_or("U2_INVALID_MATERIALS")?;
     let mut materials = Vec::new();
+    let (mut valid, mut invalid) = (0, 0);
     for group in source {
         let records = group["items"].as_array().ok_or("U2_INVALID_MATERIALS")?;
         let mut normalized = Vec::new();
         for record in records {
-            let map = record.as_object().ok_or("U2_INVALID_ITEMS")?;
+            let Some(map) = record.as_object() else {
+                invalid += 1;
+                continue;
+            };
             if fallback_string(&record["number"]).trim().is_empty() {
-                return Err("U2_INVALID_ITEMS");
+                invalid += 1;
+                continue;
             }
+            valid += 1;
             let mut row = json!({});
             for (k, v) in map {
                 let s = if v.is_null() {
@@ -139,7 +145,16 @@ pub fn parse(content: &str) -> Result<Value, &'static str> {
         }
         materials.push(json!({"material":capped(fallback_string(&group["material"]).trim(),120),"type":capped(fallback_string(&group["type"]).trim(),20),"items":normalized}));
     }
-    Ok(json!({"materials":materials,"note":capped(fallback_string(&value["note"]).trim(),300)}))
+    // A bad row must not erase the other clearly numbered rows of the photo. A response
+    // with only invalid rows is still a failed reading, not evidence of an empty worksheet.
+    if invalid > 0 && valid == 0 {
+        return Err("U2_INVALID_ITEMS");
+    }
+    let mut result = json!({"materials":materials,"note":capped(fallback_string(&value["note"]).trim(),300)});
+    if invalid > 0 {
+        result["mark_warnings"] = json!([format!("看图返回了{invalid}条缺少题号或格式异常的记录，未计入批改；其余题目照常核对，不能据此认定批改已覆盖全图。")]);
+    }
+    Ok(result)
 }
 
 pub fn visible_marks(values: &[Value], ids: &HashSet<usize>) -> Vec<Value> {
@@ -169,7 +184,11 @@ pub fn plain_marks(look: &Value) -> Value {
         let items:Vec<_>=items(m).iter().map(|r|json!({"number":r["number"],"red":if matches!(text(&r["mark"]),"勾"|"叉"){text(&r["mark"])}else{"无"},"correction":"","ids":[]})).collect();
         json!({"material":m["material"],"items":items})
     }).collect();
-    json!({"materials":groups,"note":text(&look["note"])})
+    let mut result = json!({"materials":groups,"note":text(&look["note"])});
+    if let Some(warnings) = look.get("mark_warnings") {
+        result["mark_warnings"] = warnings.clone();
+    }
+    result
 }
 
 pub fn red_items(look: &Value) -> Value {
@@ -358,7 +377,13 @@ pub fn combine(student: &Value, red: &Value, pen: &str) -> Value {
     }
     let taken: HashSet<_> = paired.values().collect();
     let mut output = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = [student, red]
+        .iter()
+        .flat_map(|look| rows(&look["mark_warnings"]))
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    warnings.dedup();
     for (i, g) in students.iter().enumerate() {
         let partner = paired.get(&i).map(|&j| &reds[j]);
         let title = text(&g["material"]);
@@ -672,6 +697,88 @@ pub fn resolve_mark_numbers(
     }
 }
 
+/// Whether OCR printed the number `n` as its own digits on a line beside the mark box.
+/// A line's characters are spread evenly over its width to place the digits horizontally.
+pub fn printed_near(lines: &[([i32; 4], String, f64)], [x, y, r, b]: [i32; 4], n: &str) -> bool {
+    lines.iter().any(|([lx, ly, lr, lb], s, _)| {
+        let h = (lb - ly).max(1);
+        if *ly > b + 2 * h || *lb < y - 2 * h {
+            return false;
+        }
+        let chars: Vec<_> = s.chars().collect();
+        let total = chars.len().max(1) as f64;
+        let mut i = 0;
+        while i < chars.len() {
+            if !chars[i].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let run: String = chars[start..i].iter().collect();
+            let centre = f64::from(*lx) + f64::from(lr - lx) * (start + i) as f64 / 2. / total;
+            if run == n && f64::from(x - 3 * h) <= centre && centre <= f64::from(r + 3 * h) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Drop red readings whose question number neither student reading saw on the photo nor OCR
+/// found printed beside any of the mark's boxes: such a number was inferred from the mark's
+/// position or its R label, and would otherwise become a question that is not on the paper.
+pub fn unprinted_numbers(
+    reds: &mut [Value],
+    students: &[Value],
+    boxes: &[[i32; 4]],
+    lines: &[([i32; 4], String, f64)],
+) -> Vec<String> {
+    let seen: HashSet<String> = students
+        .iter()
+        .flat_map(|s| rows(&s["materials"]))
+        .flat_map(items)
+        .map(|r| rnum(r).to_owned())
+        .collect();
+    let mut warnings = Vec::new();
+    for red in reds {
+        for group in red["materials"].as_array_mut().into_iter().flatten() {
+            let Some(list) = group["items"].as_array_mut() else {
+                continue;
+            };
+            list.retain(|r| {
+                let n = rnum(r);
+                if seen.contains(n) || !matches!(text(&r["red"]), "勾" | "叉" | "订正") {
+                    return true;
+                }
+                let ids: Vec<_> = rows(&r["ids"])
+                    .iter()
+                    .filter_map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()))
+                    .collect();
+                if ids.iter().any(|&i| {
+                    i.checked_sub(1)
+                        .and_then(|k| boxes.get(k))
+                        .is_some_and(|b| printed_near(lines, *b, n))
+                }) {
+                    return true;
+                }
+                let labels: Vec<_> = ids.iter().map(|i| format!("R{i}")).collect();
+                let warning = format!(
+                    "批改笔迹{}旁没有印刷的第{n}题，看图给出的这个题号未计入。",
+                    labels.join("、")
+                );
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+                false
+            });
+        }
+    }
+    warnings
+}
+
 pub fn apply_marks(look: &mut Value, reads: &HashMap<usize, (String, String)>) {
     if let Some(groups) = look["materials"].as_array_mut() {
         for g in groups {
@@ -704,5 +811,104 @@ pub fn apply_marks(look: &mut Value, reads: &HashMap<usize, (String, String)>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{combine, merge, parse, plain_marks, unprinted_numbers};
+    use serde_json::{Value, json};
+
+    type Line = ([i32; 4], String, f64);
+    fn line(b: [i32; 4], s: &str) -> Line {
+        (b, s.into(), 0.95)
+    }
+    fn numbers(v: &Value) -> Vec<String> {
+        v["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["items"].as_array().unwrap())
+            .map(|r| r["number"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn fs_vision_027_u2_partial_rows_keep_valid_readings_and_warn() {
+        // A malformed response may contain both valid rows and unrelated or unnumbered rows.
+        let raw = json!({"materials":[{"material":"Practice A","type":"语法填空","items":[
+            {"number":"2","student":"went","mark":"叉"},
+            "invalid row", {"number":null,"student":"ran"},
+            {"number":"4","student":"by","mark":"勾"}]}],"note":""});
+        let look = parse(&raw.to_string()).unwrap();
+        assert_eq!(numbers(&look), ["2", "4"]);
+        let result = merge(&[combine(&look, &plain_marks(&look), "黑笔")]);
+        assert_eq!(numbers(&result), ["2", "4"]);
+        assert_eq!(result["materials"][0]["items"][0]["mark"], "错");
+        assert_eq!(result["materials"][0]["items"][1]["mark"], "对");
+        assert!(result["mark_warnings"][0].as_str().unwrap().contains("2条"));
+        assert!(parse(r#"{"materials":[{"items":[null,{"number":""}]}]}"#).is_err());
+        let empty = parse(r#"{"materials":[],"note":""}"#).unwrap();
+        assert!(numbers(&empty).is_empty());
+    }
+
+    /// Gold slashes and a letter stroke beside printed questions 32–34 of a reading page.
+    /// The red reading attributes them to another passage and numbers them 1–3 after their
+    /// R labels, while the student reading only sees 32 and 33 in this half.
+    #[test]
+    fn fs_vision_013_marks_without_printed_numbers_do_not_become_questions() {
+        let student = json!({"materials":[{"material":"How does the writer explain the change?","type":"阅读理解","items":[
+            {"number":"32","student":"B","hint":"","before":"","after":""},
+            {"number":"33","student":"A","hint":"","before":"","after":""}]}],"note":""});
+        let red = json!({"materials":[{"material":"续页：left page","items":[
+            {"number":"1","red":"叉","correction":"","ids":[1]},
+            {"number":"2","red":"叉","correction":"","ids":[2]},
+            {"number":"3","red":"叉","correction":"","ids":[3]},
+            {"number":"34","red":"订正","correction":"B","ids":[4]},
+            {"number":"60","red":"订正","correction":"where","ids":[5]}]}],"note":"R1题号按位置推断为1"});
+        let boxes = [
+            [376, 34, 495, 128],
+            [496, 129, 560, 176],
+            [382, 301, 580, 423],
+            [256, 554, 285, 712],
+            [700, 820, 820, 850],
+        ];
+        let lines = [
+            line(
+                [465, 88, 1221, 197],
+                "32. How does the writer explain the change?",
+            ),
+            line([0, 353, 211, 400], "advice for 1"),
+            line(
+                [457, 357, 1154, 432],
+                "33. What is mainly talked about in paragraph 3?",
+            ),
+            line([541, 420, 1090, 473], "A. A test of the model 1."),
+            line(
+                [440, 624, 1500, 690],
+                "34. Which word is closest in meaning in paragraph 4?",
+            ),
+            line([300, 860, 1200, 900], "the town where ___60___ people"),
+        ];
+        // Without the check the guessed numbers become questions of the passage.
+        let unchecked = combine(&student, &red, "金笔");
+        assert_eq!(numbers(&unchecked), ["1", "2", "3", "32", "33", "34", "60"]);
+
+        let mut reds = [red];
+        let warnings = unprinted_numbers(&mut reds, &[student.clone()], &boxes, &lines);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].contains("R1") && warnings[0].contains("第1题"));
+        // "paragraph 3" at the far end of question 33's line is not a printed question 3.
+        assert!(warnings[2].contains("R3") && warnings[2].contains("第3题"));
+        let checked = combine(&student, &reds[0], "金笔");
+        // Question 34 is printed beside its letter and blank 60 is printed inside its line.
+        assert_eq!(numbers(&checked), ["32", "33", "34", "60"]);
+        assert!(
+            checked["materials"][0]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| !matches!(r["number"].as_str(), Some("1" | "2" | "3")))
+        );
     }
 }

@@ -53,16 +53,21 @@ pub(crate) fn search(home: &Path) -> Value {
     let service = match local_get("http://127.0.0.1:8080/healthz") {
         Ok(v) => v,
         Err((kind, _)) => {
-            return json!({"ok":false,"message":"搜题服务未连接，请启动本机作业帮搜题服务","error":kind});
+            return json!({"ok":false,"online":false,"message":"搜题服务未连接，请启动本机作业帮搜题服务","error":kind});
         }
     };
-    if service != json!({"status":"ok","protocolVersion":"14.53.0"}) {
-        return json!({"ok":false,"message":"8080 端口的服务版本不匹配"});
-    }
     let state: Value = fs::read(home.join("zyb-search-check.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null);
+    search_status(&service, &state)
+}
+// Connection availability and result reliability are separate: a degraded result
+// must not disable the very live searches that can demonstrate recovery.
+pub(crate) fn search_status(service: &Value, state: &Value) -> Value {
+    if *service != json!({"status":"ok","protocolVersion":"14.53.0"}) {
+        return json!({"ok":false,"online":false,"message":"8080 端口的服务版本不匹配"});
+    }
     let last = hm(&state["checked_at"]);
     if state["verdict"] == "degraded" {
         let since = if truthy(&state["since"]) {
@@ -70,7 +75,7 @@ pub(crate) fn search(home: &Path) -> Value {
         } else {
             last.clone()
         };
-        return json!({"ok":false,"degraded":true,"message":format!("服务连着，但结果不可信：{since} 起，之前搜到过的原题也搜不到（最近一次复查 {last}，下次搜题时再查）")});
+        return json!({"ok":false,"online":true,"degraded":true,"message":format!("服务连着，但结果不可信：{since} 起，之前搜到过的原题也搜不到（最近一次复查 {last}，下次搜题时再查）")});
     }
     if state["verdict"] == "unknown"
         && let Some(reason) = state["reason"].as_str().filter(|v| !v.is_empty())
@@ -80,9 +85,9 @@ pub(crate) fn search(home: &Path) -> Value {
         } else {
             String::new()
         };
-        return json!({"ok":false,"message":format!("本机服务在线，{prefix}{last} 原题复查失败（{reason}）。搜题时按间隔复查。")});
+        return json!({"ok":false,"online":true,"message":format!("本机服务在线，{prefix}{last} 原题复查失败（{reason}）。搜题时按间隔复查。")});
     }
-    json!({"ok":true,"message":"搜题服务连接正常"})
+    json!({"ok":true,"online":true,"message":"搜题服务连接正常"})
 }
 #[derive(Default)]
 pub(crate) struct Cache {

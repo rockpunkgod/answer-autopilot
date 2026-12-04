@@ -187,6 +187,7 @@ fn chroma(p: Rgb<u8>, colour: &str) -> f64 {
         "绿" => g - r.max(b),
         "蓝" => b - r.max(g),
         "紫" => r.min(b) - g,
+        "金" => r.min(g) - b,
         _ => 0.,
     }
 }

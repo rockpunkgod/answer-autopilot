@@ -41,8 +41,17 @@ pub fn prepare(db: &mut Connection, row: &Value, intent: &Intent<'_>) -> Result<
             return Ok(None);
         }
     }
-    let value = json!({"kind":intent.kind,"index":index(row),"text":intent.text,"before":intent.before,
+    let mut value = json!({"kind":intent.kind,"index":index(row),"text":intent.text,"before":intent.before,
                      "phase":"prepared","composer_posted":intent.posted,"at":intent.epoch});
+    if intent.kind == "ack" {
+        // DB reader observations are eligible only beyond this durable watermark.
+        let last: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id),0) FROM messages WHERE group_name=?",
+            [text(row, "group_name")],
+            |r| r.get(0),
+        )?;
+        value["reader_after_id"] = last.into();
+    }
     put(&tx, &pending_key(q), &value)?;
     tx.commit()?;
     Ok(Some(value))

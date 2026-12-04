@@ -6,6 +6,7 @@ mod supplements;
 
 use fancy_regex::Regex;
 pub use photos::{Printed, bind_photo_requests, printed};
+pub(crate) use photos::quoted_source_pages;
 pub use planning::{
     bind_marked_tasks, followup_batch, named_only_numbers, numbered_photo_tasks,
     respect_numbered_questions, restrict_named_tasks, unpictured_method_question,

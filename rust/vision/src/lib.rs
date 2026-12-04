@@ -1,6 +1,8 @@
 //! Photo decoding and geometry for the Windows worker.
 #[cfg(feature = "ocr")]
 pub mod bottom;
+#[cfg(feature = "ocr")]
+pub mod blank_order;
 pub mod cache;
 pub mod checked_papers;
 pub mod grading;

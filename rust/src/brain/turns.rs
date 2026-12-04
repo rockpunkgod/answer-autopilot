@@ -7,7 +7,7 @@ pub fn turn_text(
     limit: usize,
     selected: &HashMap<i64, &Value>,
 ) -> String {
-    let mut lines = vec![format!("学生：{student}")];
+    let mut lines = vec![super::student_identity(student)];
     let mut images = 0;
     for p in parts {
         let earlier = match s(&p["role"]) {
@@ -50,7 +50,7 @@ pub fn history(
     selected: &[&Value],
     bound_writing: bool,
     use_print: bool,
-    total: usize,
+    _total: usize,
     reconsider_answer: bool,
 ) -> Vec<Value> {
     let mut budget = 40_000;
@@ -61,7 +61,7 @@ pub fn history(
     let empty = HashMap::new();
     let link = &t["quoted_reading"];
     let linked = items(&t["quoted_messages"]);
-    let separate = !linked.is_empty() && total > 1;
+    let separate = !linked.is_empty();
     let mut turns = Vec::new();
     for h in items(&q["history"]).iter().rev() {
         if bound_writing && !items(&t["writing_history"]).contains(&h["id"])
@@ -76,6 +76,11 @@ pub fn history(
             // The current essay turn already includes the selected spans from these photos.
             // Repeating the full historical OCR can insert a second essay printed on the same page.
             .filter(|p| t["_writing_followup_source"] != h["id"] || p["kind"] != "image")
+            .filter(|p| {
+                !separate
+                    || p["kind"] != "text"
+                    || !crate::intake_text::teacher_reminder(s(&p["text"]))
+            })
             .filter(|p| {
                 !truthy(link)
                     || p["kind"] != "image"
@@ -137,7 +142,7 @@ pub fn current_words(
     total: usize,
 ) -> String {
     let linked = items(&t["quoted_messages"]);
-    let separate = !linked.is_empty() && total > 1;
+    let separate = !linked.is_empty();
     let sids: HashMap<_, _> = selected
         .iter()
         .filter_map(|p| Some((p["id"].as_i64()?, *p)))
@@ -146,6 +151,25 @@ pub fn current_words(
     let my = items(&q["parts"])
         .iter()
         .filter(|p| {
+            if p["role"] == "student"
+                && p["kind"] == "text"
+                && !truthy(&p["quoted"])
+                && crate::intake_text::teacher_reminder(s(&p["text"]))
+            {
+                return false;
+            }
+            if total > 1
+                && p["kind"] == "text"
+                && items(&t["other_photo_request_ids"]).contains(&p["id"])
+            {
+                return false;
+            }
+            if p["kind"] == "text"
+                && (items(&t["other_quote_request_ids"]).contains(&p["id"])
+                    || separate && truthy(&p["quoted"]) && !linked.contains(&p["id"]))
+            {
+                return false;
+            }
             if makeup
                 && p["kind"] != "image"
                 && !items(&t["request_ids"]).contains(&p["id"])

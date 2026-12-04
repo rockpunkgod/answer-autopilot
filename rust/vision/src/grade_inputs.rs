@@ -1,7 +1,7 @@
 //! Original-colour, separated-ink and half-page views used in independent U2 readings.
 use crate::{
     bottom, desk,
-    detector::PageOcr,
+    detector::{PageOcr, Row},
     ink::{self, BoxRect, Ink},
     photos::{self, PhotoResult},
     reading_ink::{self, Frame},
@@ -218,6 +218,8 @@ pub struct Prepared {
     pub student: RgbImage,
     pub red: RgbImage,
     pub context: BTreeMap<usize, String>,
+    /// Printed lines of the original-colour page; empty without marking boxes or OCR.
+    pub lines: Vec<Row>,
 }
 pub fn prepare(ocr: &mut PageOcr, image: &RgbImage) -> PhotoResult<Prepared> {
     let mut marks = ink::detect(image)?;
@@ -232,17 +234,15 @@ pub fn prepare(ocr: &mut PageOcr, image: &RgbImage) -> PhotoResult<Prepared> {
         boxes.extend_from_slice(&b.boxes)
     }
     let (student, red) = ink::separate(image, &marks.mask)?;
-    let context = if boxes.is_empty() {
-        BTreeMap::new()
+    let lines = if boxes.is_empty() {
+        Vec::new()
     } else {
-        match ocr.rows(image, true, false) {
-            Ok(lines) => reading_ink::printed_mark_context(&lines, &boxes),
-            Err(e) => {
-                eprintln!("原色题干定位暂不可用，继续按原图看批改笔迹：{e}");
-                BTreeMap::new()
-            }
-        }
+        ocr.rows(image, true, false).unwrap_or_else(|e| {
+            eprintln!("原色题干定位暂不可用，继续按原图看批改笔迹：{e}");
+            Vec::new()
+        })
     };
+    let context = reading_ink::printed_mark_context(&lines, &boxes);
     Ok(Prepared {
         marks,
         desk,
@@ -253,6 +253,7 @@ pub fn prepare(ocr: &mut PageOcr, image: &RgbImage) -> PhotoResult<Prepared> {
         student,
         red,
         context,
+        lines,
     })
 }
 impl Prepared {

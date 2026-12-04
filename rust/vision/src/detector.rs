@@ -193,6 +193,98 @@ fn dimension(size: u32, ratio: f64) -> usize {
     (((f64::from(size) * ratio).trunc() / 32.0).round_ties_even() * 32.0) as usize
 }
 
+/// The default pass rejected these boxes, so a reading must be clearly legible to count.
+const GAP_CONFIDENCE: f64 = 0.8;
+
+fn bounds(q: Quad, rx: f32, ry: f32, top: u32, image: &RgbImage) -> [i32; 4] {
+    let x = q.map(|p| (p[0] * rx).clamp(0.0, (image.width() - 1) as f32) as i32);
+    let y = q.map(|p| ((p[1] - top as f32) * ry).clamp(0.0, image.height() as f32) as i32);
+    [
+        *x.iter().min().unwrap(),
+        *y.iter().min().unwrap(),
+        *x.iter().max().unwrap(),
+        *y.iter().max().unwrap(),
+    ]
+}
+
+/// Whether found boxes cover the target. Only found boxes on the same text line count,
+/// meaning their centres lie within half the shorter height, and they
+/// must span at least half the width. Words split from a found line stay covered, while a
+/// line grazed by the tall boxes of skewed neighbours or by a margin note does not.
+fn covered(found: &[[i32; 4]], b: &[i32; 4]) -> bool {
+    if b[2] <= b[0] || b[3] <= b[1] {
+        return false;
+    }
+    let middle = |b: &[i32; 4]| b[1] + b[3];
+    let mut spans = found
+        .iter()
+        .filter(|f| (middle(b) - middle(f)).abs() < (b[3] - b[1]).min(f[3] - f[1]))
+        .filter_map(|f| {
+            let (l, r) = (b[0].max(f[0]), b[2].min(f[2]));
+            (l < r).then_some((l, r))
+        })
+        .collect::<Vec<_>>();
+    spans.sort_unstable();
+    let mut spanned = 0;
+    let mut end = b[0];
+    for (l, r) in spans {
+        // Overlapping default boxes must not count the same stretch of print twice.
+        spanned += (r - l.max(end)).max(0);
+        end = end.max(r);
+    }
+    2 * spanned >= b[2] - b[0]
+}
+
+/// Indexes of valid boxes not covered by any combination of found boxes.
+fn uncovered(found: &[[i32; 4]], boxes: &[[i32; 4]]) -> Vec<usize> {
+    boxes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b[2] > b[0] && b[3] > b[1] && !covered(found, b))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Merge default rows with tight readings of the boxes clear rows left uncovered. Tight
+/// readings must be clear. A weak default row gives way when clear readings cover it;
+/// otherwise it stays and the readings inside it are dropped, so no text appears twice.
+fn combine(rows: Vec<Row>, extra: Vec<Row>) -> Vec<Row> {
+    let mut extra = extra
+        .into_iter()
+        .filter(|r| !r.1.trim().is_empty() && r.2 >= GAP_CONFIDENCE)
+        .collect::<Vec<_>>();
+    // A supplement discarded as part of a retained weak row cannot also justify deleting
+    // another weak row. Resolve the retained rows against the actual remaining supplements
+    // until no more supplements are removed, independently of the input row order.
+    let read = loop {
+        let read = extra.iter().map(|r| r.0).collect::<Vec<_>>();
+        let retained = rows
+            .iter()
+            .filter(|r| r.2 < GAP_CONFIDENCE && !covered(&read, &r.0))
+            .map(|r| r.0)
+            .collect::<Vec<_>>();
+        let before = extra.len();
+        extra.retain(|e| !retained.iter().any(|b| covered(&[*b], &e.0)));
+        if extra.len() == before {
+            break read;
+        }
+    };
+    let mut kept = rows;
+    kept.retain(|r| r.2 >= GAP_CONFIDENCE || !covered(&read, &r.0));
+    kept.extend(extra);
+    kept
+}
+
+fn finish_page_rows(rows: Vec<Row>, supplement: PhotoResult<Vec<Row>>) -> Vec<Row> {
+    match supplement {
+        Ok(extra) => combine(rows, extra),
+        Err(e) => {
+            eprintln!("整页 OCR 补读失败，保留默认识别结果：{e}");
+            rows
+        }
+    }
+}
+
 #[derive(PartialEq)]
 struct Key(u32, u32, [u8; 16], bool, bool);
 pub struct PageOcr {
@@ -309,20 +401,49 @@ impl PageOcr {
             if text.trim().is_empty() || conf < 0.5 {
                 continue;
             }
-            let x = q.map(|p| (p[0] * rx).clamp(0.0, (image.width() - 1) as f32) as i32);
-            let y = q.map(|p| ((p[1] - top as f32) * ry).clamp(0.0, image.height() as f32) as i32);
-            result.push((
-                [
-                    *x.iter().min().unwrap(),
-                    *y.iter().min().unwrap(),
-                    *x.iter().max().unwrap(),
-                    *y.iter().max().unwrap(),
-                ],
-                text,
-                conf,
-            ));
+            result.push((bounds(q, rx, ry, top, image), text, conf));
         }
         Ok(result)
+    }
+
+    /// Rows of an upright worksheet page. Light or skewed print can score between the
+    /// tight and default box thresholds, so printed lines vanish from the default pass or
+    /// come back as weak readings that lose blank numbers. Clearly read default rows stay;
+    /// the tight boxes they do not cover are read and fill the gaps.
+    pub fn page_rows(&mut self, image: &RgbImage) -> PhotoResult<Vec<Row>> {
+        let rows = self.rows(image, true, false)?;
+        let extra = self.page_supplement(image, &rows);
+        Ok(finish_page_rows(rows, extra))
+    }
+
+    fn page_supplement(&mut self, image: &RgbImage, rows: &[Row]) -> PhotoResult<Vec<Row>> {
+        let (page, rx, ry, top) = padded_page(image)?;
+        let quads = self.detect(&page, true)?;
+        let clear = rows
+            .iter()
+            .filter(|r| r.2 >= GAP_CONFIDENCE)
+            .map(|r| r.0)
+            .collect::<Vec<_>>();
+        let boxes = quads
+            .iter()
+            .map(|&q| bounds(q, rx, ry, top, image))
+            .collect::<Vec<_>>();
+        let missing = uncovered(&clear, &boxes);
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Only rectify the gaps; cropping all the already covered regions is wasted work.
+        let mut picked = missing
+            .iter()
+            .map(|&i| rectified(&page, quads[i]))
+            .collect::<PhotoResult<Vec<_>>>()?;
+        let readings = self.recognizer.recognize(&mut picked, false)?;
+        let extra = missing
+            .into_iter()
+            .zip(readings)
+            .map(|(i, (text, conf))| (boxes[i], text, conf))
+            .collect();
+        Ok(extra)
     }
 
     pub(crate) fn isolated_text(&mut self, image: RgbImage) -> PhotoResult<Option<String>> {
@@ -333,6 +454,13 @@ impl PageOcr {
             .next()
             .filter(|(_, confidence)| *confidence >= 0.60)
             .map(|(text, _)| text))
+    }
+
+    pub(crate) fn isolated_readings(
+        &mut self,
+        crops: &mut [RgbImage],
+    ) -> PhotoResult<Vec<(String, f64)>> {
+        self.recognizer.recognize(crops, false)
     }
 
     pub fn rows(&mut self, image: &RgbImage, upright: bool, tight: bool) -> PhotoResult<Vec<Row>> {
@@ -384,5 +512,108 @@ impl PageOcr {
             }
         }
         Ok((selected, turn(image, selected)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uncovered;
+
+    #[test]
+    fn fs_vision_009_faint_printed_lines_fill_only_uncovered_page_gaps() {
+        // Default rows of a sideways, skewed worksheet photo: heading, margin answers and
+        // the lines below a faint paragraph. The paragraph itself produced no default box.
+        let found = [
+            [329, 20, 969, 80],
+            [1000, 30, 1131, 73],
+            [1002, 87, 1084, 123],
+            [1028, 106, 1106, 132],
+            [201, 211, 453, 255],
+            [233, 231, 1112, 291],
+            [183, 340, 1046, 408],
+            // Tilted neighbours whose tall boxes surround the line holding blank 58.
+            [168, 275, 286, 306],
+            [191, 315, 668, 364],
+            [696, 301, 756, 330],
+            [660, 313, 1078, 350],
+        ];
+        let tight = [
+            [340, 31, 957, 69],
+            [255, 62, 1089, 111],
+            [216, 96, 1009, 148],
+            [212, 131, 1037, 180],
+            [209, 167, 1053, 216],
+            [208, 217, 447, 249],
+            [243, 242, 1103, 281],
+            [1008, 94, 1078, 117],
+            [194, 351, 600, 397],
+            [610, 351, 1035, 397],
+            [0, 0, 0, 0],
+            [199, 277, 1005, 322],
+        ];
+        assert_eq!(uncovered(&found, &tight), [1, 2, 3, 4, 11]);
+        assert_eq!(uncovered(&[], &tight[..2]), [0, 1]);
+        assert!(uncovered(&found, &[]).is_empty());
+    }
+
+    #[test]
+    fn fs_vision_009_clear_tight_readings_replace_weak_rows_without_duplicates() {
+        let row = |b: [i32; 4], t: &str, c: f64| (b, t.to_owned(), c);
+        let rows = vec![
+            row([329, 20, 969, 80], "heading", 0.99),
+            row([187, 265, 1017, 334], "esh (fresh) of the meat", 0.69),
+            row([1021, 316, 1179, 371], "aer are added", 0.69),
+            row([600, 600, 900, 640], "faint line", 0.6),
+        ];
+        let extra = vec![
+            row([255, 62, 1089, 111], "one of the 56", 0.98),
+            row([199, 277, 1005, 322], "58 (fresh) of the meat", 0.99),
+            row([1030, 325, 1170, 361], "er are added", 0.97),
+            row([210, 700, 500, 730], "noise", 0.6),
+            row([620, 605, 700, 630], "part", 0.95),
+            row([210, 760, 500, 790], " ", 0.99),
+        ];
+        let texts = super::combine(rows, extra)
+            .into_iter()
+            .map(|r| r.1)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            [
+                "heading",
+                "faint line",
+                "one of the 56",
+                "58 (fresh) of the meat",
+                "er are added"
+            ]
+        );
+    }
+
+    #[test]
+    fn fs_vision_009_overlap_does_not_double_count_covered_width() {
+        let found = [[5, 0, 35, 20], [10, 0, 40, 20]];
+        assert_eq!(uncovered(&found, &[[0, 0, 100, 20]]), [0]);
+    }
+
+    #[test]
+    fn fs_vision_009_discarded_supplement_cannot_remove_weak_rows() {
+        let long = ([0, 0, 100, 20], "long weak row".into(), 0.6);
+        let short = ([10, 0, 40, 20], "short weak row".into(), 0.7);
+        let supplement = ([10, 0, 40, 20], "partial reading".into(), 0.9);
+        for rows in [vec![long.clone(), short.clone()], vec![short, long]] {
+            assert_eq!(
+                super::combine(rows.clone(), vec![supplement.clone()]),
+                rows
+            );
+        }
+    }
+
+    #[test]
+    fn fs_vision_009_failed_supplement_keeps_successful_default_rows() {
+        let rows = vec![([0, 0, 100, 20], "default line".into(), 0.98)];
+        assert_eq!(
+            super::finish_page_rows(rows.clone(), Err("synthetic detector failure".into())),
+            rows
+        );
     }
 }

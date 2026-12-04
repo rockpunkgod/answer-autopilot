@@ -43,6 +43,41 @@ static CLARIFIES_MEANING: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+/// The student owns up to a typo or slip and names what they meant ("我打错字了，是and"), so
+/// the delivered answer explained the wrong word and the question stands again.
+static CORRECTS_OWN_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:(?:打|输|写|说|拼)错|(?:打|输|写)成|笔误|口误)[^。！？!?]{0,8}?",
+        r"(?:[，,：:\s]是|[了的]是|应该是|其实是)",
+        r"\s*([^，,。！？!?；;\n]+)"
+    ))
+    .unwrap()
+});
+pub fn corrects_own_words(words: &str) -> bool {
+    static REASSERTS_QUESTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"我(?:想|要)?问的(?:是|其实是)\s*[^\s，,。！？!?]").unwrap());
+    REASSERTS_QUESTION.is_match(words)
+        || CORRECTS_OWN_WORDS.captures_iter(words).any(|m| {
+            let correction = m[1].trim();
+            // Acknowledging a mistake or explaining its cause is not a replacement for
+            // the words in the question (e.g. "我写错了，是因为没看清").
+            !correction.is_empty()
+                && ![
+                    "因为",
+                    "由于",
+                    "自己",
+                    "我",
+                    "你",
+                    "他",
+                    "她",
+                    "没看清",
+                    "没注意",
+                ]
+                .iter()
+                .any(|prefix| correction.starts_with(prefix))
+                && !matches!(correction, "的" | "这样" | "对的" | "好的" | "谢谢老师")
+        })
+}
 static LOCATES_MATERIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:作文|续写|习作|原文|题面|题目|选项|答题框|答案)(?:正文|部分)?[\s，,]*(?:就|是)?在",
@@ -252,15 +287,41 @@ fn quoted_override(category: usize, data: &Value) -> Option<usize> {
             if words.iter().any(|w| LOCATES_MATERIAL.is_match(w)) {
                 return Some(3);
             }
-            if words.iter().any(|w| CLARIFIES_MEANING.is_match(w) || direct_question(w)) {
+            if words.iter().any(|w| {
+                CLARIFIES_MEANING.is_match(w) || direct_question(w) || corrects_own_words(w)
+            }) {
                 return Some(if asks_uncovered(data) { 5 } else { 2 });
             }
         }
     }
     None
 }
+fn typo_followup(category: usize, data: &Value, history: &[Value]) -> Option<usize> {
+    if category == 7
+        && history
+            .iter()
+            .any(|h| h["status"] != "IGNORED" && delivered(h))
+        && items(&data["student_messages"])
+            .iter()
+            .any(|m| corrects_own_words(s(&m["text"])))
+    {
+        // New photos or a different explicit number keep the same scope rules as
+        // a regular follow-up; the typo only overturns the thanks decision.
+        Some(if truthy(&data["image_count"]) {
+            1
+        } else if asks_uncovered(data) {
+            5
+        } else {
+            2
+        })
+    } else {
+        None
+    }
+}
 pub fn settle(category: usize, data: &Value, history: &[Value]) -> usize {
-    if let Some(category) = quoted_override(category, data) {
+    if let Some(category) =
+        quoted_override(category, data).or_else(|| typo_followup(category, data, history))
+    {
         return category;
     }
     let prior: Vec<_> = history
@@ -449,6 +510,9 @@ pub fn classify(q: &Value, model: &impl LocalModel, previous: &Value) -> Result<
        "quoted_answer":current.iter().filter(|p|p["quoted"]["source"]=="answer").map(|p|json!({"question_id":p["quoted"]["question_id"],"text":brief(s(&p["quoted"]["text"]),400)})).collect::<Vec<_>>(),
        "image_count":n,"recovered_context":{"image_count":n_images(&recovered),"words":summary(&recovered,300)},
        "history":recent.iter().map(|h|{let parts:Vec<_>=items(&h["parts"]).iter().collect();json!({"id":h["id"],"kind":h["kind"],"targets":h["targets"],"status":h["status"],"image_count":n_images(&parts),"words":summary(&parts,200)})}).collect::<Vec<_>>()});
+    if let Some(binding) = q["intent"].get("requested_material") {
+        data["requested_material"] = binding.clone();
+    }
     if n == 0 && direct_question(&own_words) {
         data["direct_question"] = true.into();
         if let Some(h) = history
@@ -471,7 +535,10 @@ pub fn classify(q: &Value, model: &impl LocalModel, previous: &Value) -> Result<
         && matches!(previous["category"].as_u64(), Some(1..=9))
     {
         let mut prev = previous.clone();
-        if let Some(category) = quoted_override(prev["category"].as_u64().unwrap() as usize, &data) {
+        let previous_category = prev["category"].as_u64().unwrap() as usize;
+        if let Some(category) = quoted_override(previous_category, &data)
+            .or_else(|| typo_followup(previous_category, &data, history))
+        {
             prev["category"] = category.into();
             prev["label"] = LABELS[category].into();
             prev["action"] = if category <= 6 { "PLAN" } else { "IGNORE" }.into();

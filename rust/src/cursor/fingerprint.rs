@@ -275,3 +275,106 @@ pub fn ack_name_variant(first: &str, second: &str, sender: &str, ack: &str) -> b
     full.char_indices()
         .any(|(i, c)| short.strip_prefix(&full[..i]) == Some(&full[i + c.len_utf8()..]))
 }
+
+fn leading_one_pair<'a>(a: &'a str, b: &'a str) -> Option<(&'a str, &'a str)> {
+    if !b.is_empty() && a.strip_prefix('一') == Some(b) {
+        Some((a, b))
+    } else if !a.is_empty() && b.strip_prefix('一') == Some(a) {
+        Some((b, a))
+    } else {
+        None
+    }
+}
+
+fn read_name_pair<'a>(a: &'a str, b: &'a str) -> Option<(&'a str, &'a str)> {
+    // Preserve the exact-identity rule for other Unicode names.
+    leading_one_pair(a, b).filter(|(_, short)| short.chars().all(legacy_name_char))
+}
+
+// Read-position evidence only: an exact body (or photo fingerprint) with the
+// single missing leading stroke in a visible nickname. Not a sender alias.
+pub(crate) fn read_sender_variant(a: &Value, b: &Value) -> bool {
+    a["side"] == "left"
+        && b["side"] == "left"
+        && a["kind"] == b["kind"]
+        && a["cut"] != true
+        && b["cut"] != true
+        && a["sender_cut"] != true
+        && b["sender_cut"] != true
+        && !string(a, "fingerprint").is_empty()
+        && a["fingerprint"] == b["fingerprint"]
+        && read_name_pair(
+            &text_key(string(a, "sender")),
+            &text_key(string(b, "sender")),
+        )
+        .is_some()
+}
+
+// Call only at the same known minute with the immediately preceding paired
+// student bubbles. Never use the variant to confirm a delivery or rewrite text.
+pub(crate) fn read_address_variant(
+    a: &Value,
+    b: &Value,
+    prev_a: &Value,
+    prev_b: &Value,
+    ack: &str,
+) -> bool {
+    if [a, b]
+        .iter()
+        .any(|r| r["side"] != "right" || r["kind"] != "text" || r["cut"] == true)
+        || [prev_a, prev_b].iter().any(|r| {
+            r["side"] != "left"
+                || r["kind"] != "text"
+                || r["cut"] == true
+                || r["sender_cut"] == true
+        })
+        || string(prev_a, "fingerprint").is_empty()
+        || prev_a["fingerprint"] != prev_b["fingerprint"]
+    {
+        return false;
+    }
+    let Some((full, short)) = leading_one_pair(string(a, "fingerprint"), string(b, "fingerprint"))
+    else {
+        return false;
+    };
+    let names = [
+        text_key(string(prev_a, "sender")),
+        text_key(string(prev_b, "sender")),
+    ];
+    let ack = text_key(ack);
+    if !ack.is_empty()
+        && let (Some(full_name), Some(short_name)) =
+            (full.strip_suffix(&ack), short.strip_suffix(&ack))
+        && short_name.chars().count() >= 2
+        && read_name_pair(full_name, short_name).is_some()
+        && names.iter().all(|n| n == full_name || n == short_name)
+    {
+        return true;
+    }
+    // Other addressed bubbles require an actual @ mention and the two name
+    // observations themselves to corroborate the variant; all remaining text
+    // must still be exactly equal. Ordinary sentences may not lose a numeral.
+    let Some((full_name, short_name)) = read_name_pair(&names[0], &names[1]) else {
+        return false;
+    };
+    let addressed = |row: &Value| {
+        string(row, "text")
+            .trim_start()
+            .strip_prefix(['@', '＠'])
+            .and_then(|s| {
+                s.trim_start_matches(|c: char| c.is_whitespace() || c == '-')
+                    .split_whitespace()
+                    .next()
+            })
+            .is_some_and(|name| {
+                let key = text_key(name);
+                (key == full_name || key == short_name)
+                    && string(row, "fingerprint").starts_with(&key)
+            })
+    };
+    short_name.chars().count() >= 2
+        && full
+            .strip_prefix(full_name)
+            .is_some_and(|body| !body.is_empty() && short.strip_prefix(short_name) == Some(body))
+        && (addressed(a) || addressed(b))
+}

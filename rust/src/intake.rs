@@ -2,7 +2,7 @@
 use crate::{
     config::truthy,
     cursor::ledger::{kv, put},
-    intake_text::bare_ack,
+    intake_text::{bare_ack, teacher_reminder},
     store::rows,
 };
 use regex::Regex;
@@ -10,11 +10,14 @@ use rusqlite::{Connection, OptionalExtension, Result, Transaction, TransactionBe
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
+mod reminder;
+
 static CONFIRMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)对|是的|是滴|没错|正确|改好了|改对了|确认|\A嗯+\n?\z|\Aok\n?\z").unwrap()
 });
 static DOUBTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"不|还没|没改|没对|没有|吗|？|\?").unwrap());
+pub(crate) const UNRESOLVED_REMINDER: &str = "仅提醒老师，未定位到该学生的未答题";
 
 pub struct StudentMessage<'a> {
     pub group: &'a str,
@@ -57,10 +60,27 @@ pub fn attach(
 ) -> Result<i64> {
     let group = msg.group;
     let student = msg.sender;
-    let open=tx.query_row("SELECT id,status FROM questions WHERE group_name=? AND student=? AND status IN
-        ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED') ORDER BY id DESC LIMIT 1",
-        params![group,student],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
+    if msg.kind == "text" && msg.quoted_json.is_none() && teacher_reminder(msg.text) {
+        return reminder::attach(tx, group, student, now, at);
+    }
+    let open = tx.query_row(
+        "SELECT id,status FROM questions q WHERE group_name=?1 AND student=?2 AND (
+           status IN ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED')
+           OR (status='IGNORED' AND reason=?3 AND updated_at BETWEEN ?4 AND ?5 AND
+             NOT EXISTS (SELECT 1 FROM questions later WHERE later.group_name=?1 AND later.student=?2 AND later.id>q.id)))
+         ORDER BY id DESC LIMIT 1",
+        params![group, student, UNRESOLVED_REMINDER, now - 86400., now],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    ).optional()?;
     if let Some((id, status)) = open {
+        if status == "IGNORED" {
+            if !(msg.kind == "text" && bare_ack(msg.text)) {
+                // The first actual material starts the settlement and answer clocks.
+                tx.execute("UPDATE questions SET status='COLLECTING',reason=NULL,intent_result=NULL,created_at=?,updated_at=? WHERE id=?",
+                    params![at, now, id])?;
+            }
+            return Ok(id);
+        }
         if msg.kind == "text" && status != "COLLECTING" && local_intent {
             let key = format!("review:{id}");
             let mut previous = kv(tx, &key)?
@@ -129,10 +149,18 @@ pub fn attach(
             return Ok(id);
         }
     }
+    new_ticket(tx, group, student, now, at)
+}
+
+fn new_ticket(tx: &Transaction<'_>, group: &str, student: &str, now: f64, at: &str) -> Result<i64> {
     tx.execute("INSERT INTO questions(group_name,student,status,created_at,updated_at) VALUES(?,?,'COLLECTING',?,?)",params![group,student,at,now])?;
     let id = tx.last_insert_rowid();
     event(tx, at, group, id, &format!("{group}：{student} 发来新消息"))?;
     Ok(id)
+}
+
+pub(crate) fn unresolved_reminder_intent() -> Value {
+    json!({"action":"WAIT_FOR_REQUEST","label":"提醒待定位","model":"rule"})
 }
 
 pub fn record_student(

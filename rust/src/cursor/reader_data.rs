@@ -183,6 +183,9 @@ pub fn ingest(
             }
             tx.execute("INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,image_path,role,question_id,seen_at,quote) VALUES(?,?,?,?,?,?,?,?,NULL,?,?)",params![g,side,sender,kind,fp,text,path,role,at,quoted])?;
             let mid = tx.last_insert_rowid();
+            if !first && role == "self" && kind == "text" && quoted.is_none() {
+                delivery::remember_ack_readback(&tx, g, view, i, mid, at)?;
+            }
             tx.commit()?;
             mid
         };
@@ -383,7 +386,7 @@ pub fn save_boundary(
     let Some(last) = messages.iter().rev().find(|m| m["side"] != "center") else {
         return Ok(());
     };
-    let tail=messages.iter().rev().take(32).map(|m|json!({"side":m["side"],"kind":m["kind"],"fingerprint":m["fingerprint"],"sender":m["sender"],"text":if m["side"]=="center"{s(m,"text")}else{""},"seen_at":at})).collect::<Vec<_>>();
+    let tail=messages.iter().rev().take(32).map(|m|json!({"side":m["side"],"kind":m["kind"],"fingerprint":m["fingerprint"],"sender":m["sender"],"text":if m["side"]=="center"{s(m,"text")}else{""},"seen_at":at,"cut":m["cut"]==true,"sender_cut":m["sender_cut"]==true})).collect::<Vec<_>>();
     let state = super::state::captured(messages, at, &ledger::recent(db, g, 60)?);
     let preview = s(last, "text").chars().take(40).collect::<String>();
     let tx = db.transaction()?;

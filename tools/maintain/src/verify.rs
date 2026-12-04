@@ -255,10 +255,73 @@ impl Runner {
         if self.offline {
             command.arg("--offline");
         }
-        if !maintenance && self.options.features == Features::NativeOcr {
+        if maintenance {
+            // Apply the same checkout-local target directory as the `cargo aa` alias.
+            command
+                .arg("--target-dir")
+                .arg(self.root.join("target/aa-maintain"));
+        } else if self.options.features == Features::NativeOcr {
             command.args(["--features", "native-ocr"]);
         }
         command
+    }
+
+    /// The native vision crate is a separate package; its unit tests need the OCR feature.
+    fn vision_cargo(&self, task: &str) -> Command {
+        let mut command = self.command("cargo");
+        command
+            .arg(task)
+            .arg("--manifest-path")
+            .arg(self.root.join("rust/vision/Cargo.toml"))
+            .arg("--locked");
+        if self.offline {
+            command.arg("--offline");
+        }
+        command.args(["--features", "ocr"]);
+        command
+    }
+
+    /// Like `run_check`, but a build with missing-crate diagnostics before tests start
+    /// can be retried once with fewer jobs. Retain the first failure for diagnosis.
+    fn run_cargo_check(
+        &mut self,
+        name: &str,
+        make: impl Fn(&Self) -> Command,
+        accept: impl FnOnce(&mut Self, Capture, f64) -> Step,
+    ) {
+        let start = Instant::now();
+        let mut retry = None;
+        let captured = Capture::read(&mut make(self)).and_then(|first| {
+            if first.code.success() || !checks::starved_link(&first.stderr, &first.stdout) {
+                return Ok(first);
+            }
+            let Some(jobs) = checks::retry_jobs(
+                self.env.get("CARGO_BUILD_JOBS").map(String::as_str),
+                std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+            ) else {
+                return Ok(first);
+            };
+            retry = Some((jobs, first.summary(800)));
+            let mut again = make(self);
+            again.env("CARGO_BUILD_JOBS", jobs.to_string());
+            Capture::read(&mut again)
+        });
+        let step = match captured {
+            Ok(capture) => accept(self, capture, elapsed(start)),
+            Err(err) => Step::new(name, Status::EnvLimited, elapsed(start), 0, "")
+                .failure(format!("cannot start cargo: {err}")),
+        };
+        self.push(if let Some((jobs, first_failure)) = retry {
+            let details = format!(
+                "{}; rebuilt with {jobs} jobs after missing-crate diagnostics",
+                step.details
+            );
+            Step { details, ..step }
+                .extra("build_retry_jobs", jobs.into())
+                .extra("build_first_failure", first_failure.into())
+        } else {
+            step
+        });
     }
 
     fn own_command(&self, subcommand: &str) -> Result<Command> {
@@ -347,4 +410,36 @@ fn command_status(ok: bool) -> Status {
 
 fn path_or_cwd(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_tests_build_in_the_current_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner {
+            root: dir.path().join("current"),
+            env: BTreeMap::from([(
+                "CARGO_TARGET_DIR".into(),
+                dir.path().join("shared").to_string_lossy().into_owned(),
+            )]),
+            offline: true,
+            options: Options::try_parse_from(["verify", "--features", "native-ocr"]).unwrap(),
+            steps: vec![],
+            executed: HashSet::new(),
+        };
+        let command = runner.cargo("test", true);
+        let args: Vec<_> = command.get_args().collect();
+        let position = args.iter().position(|arg| *arg == "--target-dir").unwrap();
+        assert_eq!(
+            args[position + 1],
+            runner.root.join("target/aa-maintain").as_os_str()
+        );
+        let vision = runner.vision_cargo("test");
+        let args: Vec<_> = vision.get_args().collect();
+        assert!(args.windows(2).any(|args| args == ["--features", "ocr"]));
+        assert!(args.contains(&OsStr::new("--offline")));
+    }
 }

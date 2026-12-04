@@ -16,10 +16,17 @@ use std::{
 mod pixels;
 pub(crate) use pixels::percentile;
 pub use pixels::{Shape, shape};
+pub(crate) const CHECK_VERSION: u32 = 4;
 static OPTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]\s*\S").unwrap());
 static OPTION_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]").unwrap());
 static SCORE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[+＋]\s*\d+(?:[.．]\d*)?\s*$").unwrap());
+/// An option row's leading letter. A pen loop around it can hide the full stop, so the letter
+/// may also run straight into the option's capitalised first word ("BValuable").
+static ROW_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-D](?:[.．、,，]|\s*[A-Z])").unwrap());
+static STEM_ROW: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*[(（]?\s*\d{1,2}\s*[.．、)）]\s*[A-Za-z]").unwrap());
 type Pos = (usize, usize);
 fn at(v: &Value, (m, i): Pos) -> &Value {
     &v["materials"][m]["items"][i]
@@ -116,19 +123,13 @@ fn independent_ticks(v: &Value) -> BTreeMap<(String, usize), String> {
     out
 }
 pub fn needs_saved_check(v: &Value) -> bool {
-    if v["mark_geometry_checked"] == 3 || !truthy(&v["red_marks"]) {
-        return false;
-    }
-    let all = reading_rows(v);
-    all.iter().any(|(_, p)| {
-        let r = at(v, *p);
-        truthy(&r["ids"])
-            && ((v["mark_geometry_checked"] != 2
-                && (!truthy(&v["mark_geometry_checked"])
-                    || rows(&r["ids"]).len() >= 2 && !truthy(&r["correction"])))
-                || annotated(r))
-    }) || !stem_letters(v, &all).is_empty()
-        || !independent_ticks(v).is_empty()
+    // Earlier versions did not look for red loops around printed option letters. A loop
+    // may have gone completely unassigned by the older reader; requiring any row's ids
+    // would skip exactly those records. Independently verified original reviews stay intact.
+    v["mark_geometry_checked"] != CHECK_VERSION
+        && truthy(&v["red_marks"])
+        && !truthy(&v["original_review"])
+        && !reading_rows(v).is_empty()
 }
 fn annotations(
     boxes: &[BoxRect],
@@ -251,6 +252,132 @@ fn move_letters(
     }
     warnings
 }
+/// Printed option letters with a red loop drawn around them, by question. The loop must hold the
+/// leading letter of exactly one option row and be centred on that row; the row must sit below
+/// the question's stem with no other printed stem in between in the same column. A question is
+/// left out when any other red mark lies between its stem and the next stem, at any width: a
+/// loop next to a cross or a written letter may only ring the student's own wrong choice.
+fn circled_options(
+    rings: &[(usize, BoxRect)],
+    boxes: &[BoxRect],
+    readings: &[Row],
+    anchors: &BTreeMap<i32, BoxRect>,
+) -> BTreeMap<i32, BTreeMap<char, Vec<usize>>> {
+    let labels = readings
+        .iter()
+        .filter(|(_, t, score)| *score >= 0.6 && ROW_LABEL.is_match(t.trim_start()))
+        .filter_map(|(b, t, _)| Some((t.trim_start().chars().next()?, *b)))
+        .collect::<Vec<_>>();
+    let stems = readings
+        .iter()
+        .filter(|(_, t, _)| STEM_ROW.is_match(t))
+        .map(|(b, _, _)| *b)
+        .collect::<Vec<_>>();
+    let mut out: BTreeMap<i32, BTreeMap<char, Vec<usize>>> = BTreeMap::new();
+    for &(id, [l, t, r, b]) in rings {
+        let middle = (t + b) / 2;
+        let held = labels
+            .iter()
+            .filter(|(_, row)| {
+                let h = row[3] - row[1];
+                let (x, y) = (row[0] + 3 * h / 10, (row[1] + row[3]) / 2);
+                l <= x && x <= r && t <= y && y <= b && 20 * (middle - y).abs() <= 7 * h
+            })
+            .collect::<Vec<_>>();
+        let [&(letter, row)] = held[..] else {
+            continue;
+        };
+        let column = |a: &BoxRect| a[0] < row[2] && row[0] < a[2];
+        let Some((&n, stem)) = anchors
+            .iter()
+            .filter(|(_, a)| column(a) && a[1] < row[1])
+            .max_by_key(|(_, a)| a[1])
+        else {
+            continue;
+        };
+        if stems
+            .iter()
+            .any(|s| column(s) && stem[1] < s[1] && s[1] < row[1])
+        {
+            continue;
+        }
+        out.entry(n)
+            .or_default()
+            .entry(letter)
+            .or_default()
+            .push(id);
+    }
+    out.retain(|n, letters| {
+        let stem = anchors[n];
+        let below = stems
+            .iter()
+            .filter(|s| s[0] < stem[2] && stem[0] < s[2] && s[1] > stem[1])
+            .map(|s| s[1])
+            .min()
+            .unwrap_or(i32::MAX);
+        let own = letters.values().flatten().collect::<HashSet<_>>();
+        !boxes.iter().enumerate().any(|(i, b)| {
+            let middle = (b[1] + b[3]) / 2;
+            !own.contains(&(i + 1)) && stem[1] <= middle && middle < below
+        })
+    });
+    out
+}
+/// A red loop around one printed option, as the only red mark of its question, marks the answer
+/// the teacher expected, so a different choice by the student is wrong. Questions whose reading
+/// already tied other red marks to them are left as they are. Returns the questions settled.
+fn mark_circled(
+    v: &mut Value,
+    circled: &BTreeMap<i32, BTreeMap<char, Vec<usize>>>,
+    unique: &BTreeMap<i32, Pos>,
+    warnings: &mut Vec<String>,
+) -> HashSet<Pos> {
+    let mut settled = HashSet::new();
+    for (n, letters) in circled {
+        let Some(&p) = unique.get(n) else { continue };
+        let [(&option, loops)] = letters.iter().collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        // One red box must not support verdicts for two different questions, including
+        // across material types. Leave an already disputed assignment to other checks.
+        if rows(&v["materials"]).iter().enumerate().any(|(m, g)| {
+            rows(&g["items"]).iter().enumerate().any(|(i, r)| {
+                (m, i) != p && ids(r).iter().any(|id| loops.contains(id))
+            })
+        }) {
+            continue;
+        }
+        let chosen = option.to_string();
+        let item = at_mut(v, p);
+        let student = text(&item["student"]).to_owned();
+        if student == chosen || letter(&item["correction"]) {
+            continue;
+        }
+        let mut used = ids(item);
+        if used.iter().any(|k| !loops.contains(k)) {
+            continue;
+        }
+        used.extend(loops);
+        used.sort_unstable();
+        used.dedup();
+        let who = if matches!(student.as_str(), "" | "?") {
+            extend(item, &json!({"student":"?","original_uncertain":true}));
+            "学生原选没读清".to_owned()
+        } else {
+            format!("学生选 {student}")
+        };
+        extend(
+            item,
+            &json!({"mark":"错","correction":chosen,"ids":used,"paired_mark_verified":true,"evidence":format!("红笔圈出本题印刷 {chosen} 选项，{who}。")}),
+        );
+        remove(item, "correction_unclear");
+        warnings.push(format!(
+            "第{n}题的红圈圈在印刷 {chosen} 选项上，按订正为 {chosen} 处理。"
+        ));
+        settled.insert(p);
+    }
+    settled
+}
 pub fn verify(
     ocr: &mut PageOcr,
     v: &mut Value,
@@ -260,11 +387,15 @@ pub fn verify(
     boxes: &[BoxRect],
 ) -> PhotoResult<()> {
     let all = reading_rows(v);
-    if boxes.is_empty()
-        || colour != "红"
-        || v["red_marks"] != boxes.len()
-        || !all.iter().any(|(_, p)| truthy(&at(v, *p)["ids"]))
-    {
+    if boxes.is_empty() || colour != "红" || v["red_marks"] != boxes.len() || all.is_empty() {
+        return Ok(());
+    }
+    let rings = boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| pixels::ring(mask, *b).map(|e| (i + 1, e)))
+        .collect::<Vec<_>>();
+    if rings.is_empty() && !all.iter().any(|(_, p)| truthy(&at(v, *p)["ids"])) {
         return Ok(());
     }
     let shapes = boxes.iter().map(|b| shape(mask, *b)).collect::<Vec<_>>();
@@ -283,6 +414,7 @@ pub fn verify(
     if letters.is_empty()
         && independent.is_empty()
         && notes.is_empty()
+        && rings.is_empty()
         && !shapes
             .iter()
             .any(|s| matches!(s, Shape::Tick(_, _) | Shape::Patch))
@@ -320,13 +452,15 @@ pub fn verify(
         }
     }
     let mut warnings = move_letters(v, &letters, &unique, &anchors, &readings, mask, boxes);
+    let circled = circled_options(&rings, boxes, &readings, &anchors);
+    let settled = mark_circled(v, &circled, &unique, &mut warnings);
     let (scores, highlights) = if notes.is_empty() {
         Default::default()
     } else {
         annotations(boxes, &shapes, &readings, &anchors)
     };
     for &(n, p) in &all {
-        if unique.get(&n) != Some(&p) {
+        if unique.get(&n) != Some(&p) || settled.contains(&p) {
             continue;
         }
         let source = at(v, p).clone();
@@ -515,4 +649,234 @@ pub fn verify(
         v["mark_warnings"] = existing.into();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Luma;
+
+    fn paint(mask: &mut GrayImage, inside: impl Fn(f64, f64) -> bool) -> BoxRect {
+        let mut found = [i32::MAX, i32::MAX, 0, 0];
+        for y in 0..mask.height() {
+            for x in 0..mask.width() {
+                if inside(f64::from(x), f64::from(y)) {
+                    mask.put_pixel(x, y, Luma([255]));
+                    let (x, y) = (x as i32, y as i32);
+                    found = [
+                        found[0].min(x),
+                        found[1].min(y),
+                        found[2].max(x + 1),
+                        found[3].max(y + 1),
+                    ];
+                }
+            }
+        }
+        [found[0] - 4, found[1] - 4, found[2] + 4, found[3] + 4]
+    }
+    fn ellipse(mask: &mut GrayImage, (cx, cy): (f64, f64), (rx, ry): (f64, f64)) -> BoxRect {
+        paint(mask, |x, y| {
+            let d = ((x - cx) / rx).hypot((y - cy) / ry);
+            ((d - 1.) * rx.min(ry)).abs() <= 2.5
+        })
+    }
+    fn strokes(mask: &mut GrayImage, points: &[(f64, f64)]) -> BoxRect {
+        let near = |x: f64, y: f64, (ax, ay): (f64, f64), (bx, by): (f64, f64)| {
+            let (dx, dy) = (bx - ax, by - ay);
+            let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+            (x - ax - t * dx).hypot(y - ay - t * dy) <= 3.
+        };
+        paint(mask, |x, y| {
+            points.windows(2).any(|p| near(x, y, p[0], p[1]))
+        })
+    }
+    fn row(b: BoxRect, s: &str) -> Row {
+        (b, s.into(), 0.97)
+    }
+    fn page() -> Vec<Row> {
+        let mut rows = Vec::new();
+        let stems = [
+            "1. What does paragraph 2 mainly talk about concerning the circuit?",
+            "2. Why did researchers conduct the data comparison in paragraph 3?",
+            "3. What effect might decreased activity in the frontal pole have?",
+            "4. Which best describes the study's findings in the last paragraph?",
+            "5. What did the class think of the woman's waiting in line?",
+        ];
+        let options = [
+            [
+                "A. How it is identified.",
+                "B. How it influences tasks.",
+                "C. What it consists of.",
+                "D. What methods are used.",
+            ],
+            [
+                "A. To map the damage.",
+                "B. To track the process.",
+                "C. To develop treatments.",
+                "D. To confirm its role.",
+            ],
+            [
+                "A. Increasing criticism.",
+                "B. Improving logic.",
+                "C. Facilitating ideas.",
+                "D. Strengthening control.",
+            ],
+            [
+                "A. Innovative and conclusive.",
+                "BValuable but incomplete.",
+                "C. Definitive and applicable.",
+                "D. Technical but insignificant.",
+            ],
+            [
+                "A. They considered it fun.",
+                "B. They saw it as pointless.",
+                "C. They regarded it as controversial.",
+                "D. They found it eye-opening.",
+            ],
+        ];
+        for (i, (stem, choices)) in stems.iter().zip(options).enumerate() {
+            let top = 100 + 180 * i as i32;
+            rows.push(row([40, top, 1100, top + 50], stem));
+            for (k, choice) in choices.iter().enumerate() {
+                let (x, y) = (
+                    if k % 2 == 0 { 62 } else { 720 },
+                    top + 55 * (1 + k as i32 / 2),
+                );
+                rows.push(row([x, y, x + 400, y + 50], choice));
+            }
+        }
+        rows
+    }
+
+    /// Reading page 3 of ticket #417 (synthetic layout): the teacher ticked right answers in the
+    /// margin and drew red loops around the printed letter of the right option for wrong ones.
+    /// The loops were read as a tick (question 1) and as no mark (question 4). Question 5 follows
+    /// ticket #369, where the red loop rings the student's own choice C beside a red cross and a
+    /// written B, so the loop alone says nothing about the answer.
+    #[test]
+    fn fs_vision_024_red_loops_around_printed_options_mark_the_expected_answer() {
+        let mut mask = GrayImage::new(1200, 1060);
+        let boxes = [
+            // Around option A of question 1, on its row centre (y = 180).
+            ellipse(&mut mask, (80., 180.), (30., 36.)),
+            // A margin tick for question 2.
+            strokes(&mut mask, &[(1120., 330.), (1135., 352.), (1170., 300.)]),
+            // Around option C of question 3, the student's own choice.
+            ellipse(&mut mask, (80., 595.), (30., 36.)),
+            // Around option B of question 4 (right column, OCR lost its full stop).
+            ellipse(&mut mask, (738., 720.), (34., 36.)),
+            // Around a keyword inside option A of question 2, not its letter.
+            ellipse(&mut mask, (330., 360.), (60., 26.)),
+            // Around option C of question 5, with a margin cross in the same question.
+            ellipse(&mut mask, (80., 955.), (30., 36.)),
+            strokes(&mut mask, &[(1120., 830.), (1160., 880.)]),
+        ];
+        strokes(&mut mask, &[(1160., 830.), (1120., 880.)]);
+        let loops = boxes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| pixels::ring(&mask, *b).map(|e| (i + 1, e)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            loops.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [1, 3, 4, 5, 6],
+            "ticks and crosses run through their middle"
+        );
+
+        let rows = page();
+        let mut v = json!({"materials":[{"material":"阅读理解","type":"阅读理解","items":[
+            {"number":"1","student":"D","mark":"对","correction":"","evidence":"红笔打勾","ids":[1]},
+            {"number":"2","student":"D","mark":"对","correction":"","evidence":"红笔打勾","ids":[2]},
+            {"number":"3","student":"C","mark":"未批改","correction":"","evidence":"附近没有红笔批改","ids":[3]},
+            {"number":"4","student":"A","mark":"未批改","correction":"","evidence":"附近没有红笔批改","ids":[4]},
+            {"number":"5","student":"A","mark":"看不清","correction":"","evidence":"未读到本题的手写订正选项","ids":[6,7]}]}],
+            "red_marks":7,"mark_geometry_checked":3});
+        assert!(needs_saved_check(&v), "version 3 never looked for loops");
+        let unique = reading_rows(&v).into_iter().collect::<BTreeMap<_, _>>();
+        let anchors = locations(&rows, 1200, &unique.keys().copied().collect());
+        assert_eq!(anchors.len(), 5);
+        let circled = circled_options(&loops, &boxes, &rows, &anchors);
+        assert_eq!(
+            circled,
+            BTreeMap::from([
+                (1, BTreeMap::from([('A', vec![1])])),
+                (3, BTreeMap::from([('C', vec![3])])),
+                (4, BTreeMap::from([('B', vec![4])])),
+            ]),
+            "the keyword loop holds no option letter; question 5 has another red mark"
+        );
+
+        let mut warnings = Vec::new();
+        let settled = mark_circled(&mut v, &circled, &unique, &mut warnings);
+        let item = |n: usize| &v["materials"][0]["items"][n - 1];
+        assert_eq!(
+            (item(1)["mark"].as_str(), item(1)["correction"].as_str()),
+            (Some("错"), Some("A"))
+        );
+        assert_eq!(item(1)["student"], "D");
+        assert_eq!(
+            (item(4)["mark"].as_str(), item(4)["correction"].as_str()),
+            (Some("错"), Some("B"))
+        );
+        assert_eq!(item(2)["mark"], "对", "a margin tick stays a tick");
+        assert_eq!(
+            item(3)["mark"],
+            "未批改",
+            "a loop around the student's own choice says nothing"
+        );
+        assert_eq!(item(5)["mark"], "看不清");
+        assert_eq!(settled.len(), 2);
+        assert_eq!(warnings.len(), 2);
+
+        // A reading that also ties another red mark to the question keeps its verdict.
+        let mut both = v.clone();
+        let other = BTreeMap::from([(2, BTreeMap::from([('B', vec![8])]))]);
+        mark_circled(&mut both, &other, &unique, &mut Vec::new());
+        assert_eq!(both["materials"][0]["items"][1]["mark"], "对");
+
+        v["mark_geometry_checked"] = 4.into();
+        assert!(!needs_saved_check(&v));
+    }
+
+    #[test]
+    fn fs_vision_025_saved_unassigned_red_loops_are_eligible_for_upgrade() {
+        let mut v = json!({"materials":[{"material":"Reading","type":"阅读理解","items":[
+            {"number":"1","student":"B","mark":"未批改","correction":"","ids":[]}
+        ]}],"red_marks":1,"mark_geometry_checked":3});
+        for old_version in [Value::Null, json!(2), json!(3)] {
+            v["mark_geometry_checked"] = old_version;
+            assert!(needs_saved_check(&v));
+        }
+        v["original_review"] = true.into();
+        assert!(!needs_saved_check(&v));
+        remove(&mut v, "original_review");
+        v["mark_geometry_checked"] = CHECK_VERSION.into();
+        assert!(!needs_saved_check(&v));
+        v["mark_geometry_checked"] = 3.into();
+        v["red_marks"] = 0.into();
+        assert!(!needs_saved_check(&v));
+    }
+
+    #[test]
+    fn fs_vision_026_red_loop_does_not_duplicate_another_items_evidence() {
+        let mut v = json!({"materials":[
+            {"material":"Reading","type":"阅读理解","items":[
+                {"number":"1","student":"B","mark":"未批改","correction":"","ids":[]}
+            ]},
+            {"material":"Another passage","type":"完形填空","items":[
+                {"number":"2","student":"D","mark":"错","correction":"C","ids":[1]}
+            ]}
+        ],"red_marks":1});
+        let unique = reading_rows(&v).into_iter().collect::<BTreeMap<_, _>>();
+        let circled = BTreeMap::from([(1, BTreeMap::from([('A', vec![1])]))]);
+        let before = v.clone();
+        let mut warnings = Vec::new();
+        assert!(mark_circled(&mut v, &circled, &unique, &mut warnings).is_empty());
+        assert_eq!(v, before);
+        assert!(warnings.is_empty());
+        // Without another owner's conflicting evidence, an unassigned loop can settle its row.
+        v["materials"][1]["items"][0]["ids"] = json!([]);
+        assert_eq!(mark_circled(&mut v, &circled, &unique, &mut warnings).len(), 1);
+        assert_eq!(v["materials"][0]["items"][0]["correction"], "A");
+    }
 }

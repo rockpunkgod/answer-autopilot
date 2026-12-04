@@ -112,6 +112,9 @@ fn late_work_resumes_original_worker_without_stopping_it() -> Result<()> {
                 }
                 Err(e) => return Err(e.into()),
             };
+            // On Windows an accepted socket inherits the listener's non-blocking mode, so a
+            // request that has not arrived yet failed the read with os error 10035 under load.
+            stream.set_nonblocking(false)?;
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;
             let mut input = BufReader::new(&mut stream);
             let mut line = String::new();

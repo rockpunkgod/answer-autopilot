@@ -18,6 +18,7 @@ pub mod lookup;
 pub mod matching;
 pub mod bank;
 pub mod enrich;
+mod trust;
 
 static SCHOOL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([\u4e00-\u9fff]{2,16}(?:协作体|联合体|联盟|中学|附中|联考))").unwrap());
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z]+(?:['’][A-Za-z]+)?").unwrap());

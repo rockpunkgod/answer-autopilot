@@ -52,7 +52,7 @@ pub(crate) fn conclusions(parts: &[String], keys: &[&str]) -> Vec<String> {
                 let span = m.get(0).unwrap();
                 if affirmed(p, span.start(), span.end())
                     && !(*k == "INFERRED"
-                        && yes(r"^\s*(?:项)?(?:问|讨论的是|对不上)", &p[span.end()..]))
+                        && yes(r"^\s*(?:项)?(?:问|讨论的是|对不上|却说|却把|反而说)", &p[span.end()..]))
                 {
                     out.push(m[1].into())
                 }
@@ -105,9 +105,21 @@ pub(crate) fn answer_words(part: &str, w: &str) -> bool {
             r"(?:所以(?:应为|是)?|选(?:择)?|填(?:入|的是)?|答案(?:是|为)?|应(?:该)?用|用(?:[\u4e00-\u9fff]{1,8}(?:式|形|词|时|级))?[，,]?|只有|就是|是|变成?|加\s*[A-Za-z-]+\s*成)\s*$",
         );
         if let Ok(Some(g)) = cue.find(before)
-            && affirmed(part, start + g.start(), m.end())
         {
-            return true;
+            // A rejected *different* fill word after a comma does not
+            // withdraw the answer immediately before the comma.
+            let contrast = rx(r"^\s*[，,]\s*不能(?:再|只)?填\s+([a-zA-Z]+)\b")
+                .captures(&part[m.end()..]).ok().flatten();
+            let clause = if w.bytes().all(|b| b.is_ascii_alphabetic())
+                && contrast.as_ref().is_some_and(|c| c[1].to_lowercase() != w.to_lowercase())
+            {
+                &part[..m.end()]
+            } else {
+                part
+            };
+            if affirmed(clause, start + g.start(), m.end()) {
+                return true;
+            }
         }
     }
     false
@@ -173,6 +185,12 @@ pub(crate) fn sections(body: &str, keys: &HashSet<String>) -> HashMap<String, Ve
         let p = m.get(1).unwrap();
         marks.push((p.start(), p.end(), p.as_str().into()))
     }
+    // Explicitly named blank in a conclusion ("这一空是 12，选…")
+    // or a paragraph that starts by addressing the student's numbered question.
+    for m in rx(r"(?m)(?:这(?:一|个)空是\s*|^\s*)(\d{1,3})(?!\d)(?=\s*(?:[，,]\s*(?:选|填)|你(?:抓|说|问|提)))").captures_iter(body).flatten() {
+        let p = m.get(1).unwrap();
+        marks.push((p.start(),p.end(),p.as_str().into()));
+    }
     marks.sort();
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     if marks.is_empty() && keys.len() == 1 {
@@ -204,6 +222,24 @@ pub(crate) fn sections(body: &str, keys: &HashSet<String>) -> HashMap<String, Ve
         }
     }
     out
+}
+
+fn numbered_ordinals(body: &str) -> String {
+    // Only ordinals explicitly naming a question/blank; never turn English
+    // text, paragraph numbers or arbitrary quantities into question markers.
+    let ordinals = rx(r"第([一二三四五六七八九十]{1,3})(?=\s*[空题])");
+    let digit = |c: char| "一二三四五六七八九".chars().position(|x| x == c).map(|i| i + 1);
+    ordinals.replace_all(body, |c: &fancy_regex::Captures<'_>| {
+        let n = &c[1];
+        let parsed = if let Some((a,b)) = n.split_once('十') {
+            let tens = if a.is_empty() { Some(1) } else if a.chars().count() == 1 { a.chars().next().and_then(digit) } else { None };
+            let ones = if b.is_empty() { Some(0) } else if b.chars().count() == 1 { b.chars().next().and_then(digit) } else { None };
+            tens.zip(ones).map(|(t,o)| t*10+o)
+        } else if n.chars().count() == 1 {
+            n.chars().next().and_then(digit)
+        } else { None };
+        parsed.map_or_else(|| c[0].to_owned(), |n| format!("第{n}"))
+    }).into_owned()
 }
 fn blocks(body: &str, summary: &str) -> Vec<(String, String)> {
     let head = rx("【([^】]+)】");
@@ -289,7 +325,9 @@ pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
     for (exp, subtotal) in blocks(body, sum) {
         let items =
             crate::segments::summary_items(&subtotal, true, false, true).unwrap_or_default();
-        let pairs=rx(r"(?<![A-Za-z])([A-G])\s*归\s*(?:第\s*)?(\d{1,3})(?!\d)(?:\s*题)?(?=\s*[，,。；;！？?!\n]|\s*$)").replace_all(&exp,"第${2}题选${1}");
+        let numbered = numbered_ordinals(&exp);
+        let pairs=rx(r"(?<![A-Za-z])([A-G])\s*归\s*(?:第\s*)?(\d{1,3})(?!\d)(?:\s*题)?(?=\s*[，,。；;！？?!\n]|\s*$)").replace_all(&numbered,"第${2}题选${1}");
+        let pairs = rx(r"这(?:一)?题落在\s*([A-G])(?![A-Za-z])").replace_all(&pairs, "选${1}");
         let sections = sections(&pairs, &items.iter().map(|(n, _, _)| n.clone()).collect());
         for (n, l, w) in &items {
             count += 1;

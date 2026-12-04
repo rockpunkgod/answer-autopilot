@@ -1,5 +1,5 @@
 //! Fetch and bind reference editions to the originals associated with the current plan.
-use super::{bank, journal, matching, provider};
+use super::{bank, journal, matching, provider, trust};
 use crate::{
     answer_flow::{evidence::align, keys},
     config::{Settings, truthy},
@@ -215,6 +215,10 @@ pub fn run(
 ) -> Result<Option<Value>, String> {
     collect_sources(ocr, st, q, tasks, verified, db, false)
 }
+fn allows_live_search(health: &Value) -> bool {
+    health["online"] == true
+}
+
 pub fn collect_sources(
     ocr: &mut PageOcr,
     st: &Settings,
@@ -249,13 +253,18 @@ pub fn collect_sources(
     } else {
         Some(bank::open(&st.home, verified).map_err(|e| e.to_string())?)
     };
-    let online = !cache_only && crate::service::health::search(&st.home)["ok"] == true;
+    let online = !cache_only && allows_live_search(&crate::service::health::search(&st.home));
     let cfg = provider::ZybConfig {
         enabled: true,
         allow_image_upload: true,
         max_images: 1,
         timeout_seconds: st.values["zyb_timeout_seconds"].as_f64().unwrap_or(30.),
         ..Default::default()
+    };
+    let recheck = trust::Recheck {
+        home: &st.home,
+        db,
+        config: &cfg,
     };
     let mut records = Vec::new();
     let mut out = Evidence::default();
@@ -292,6 +301,32 @@ pub fn collect_sources(
                 .unwrap_or_default();
             record["candidates"] = json!(candidates);
             let (mut matches, mut longest) = matching::confirm(raw, &candidates);
+            if !cache_only
+                && let Some(candidate) = matches.first().and_then(|m| {
+                    candidates.iter().find(|c| c["hint_id"] == m["candidate_id"])
+                })
+            {
+                // A cached match can serve as a future reference, but only a
+                // fresh provider response proves the present service recovered.
+                recheck.remember(
+                    json!({"path":path,"sha256":hash,"text":candidate["text"],
+                           "question":q["id"],"image":number}),
+                    (data["persistent_search"]["reused"] == false).then_some(longest),
+                );
+            }
+            if online
+                && !candidates.is_empty()
+                && matches.is_empty()
+                && longest < 40
+                && record["error"].is_null()
+            {
+                let check = recheck.check();
+                record["search_check"] = check.clone();
+                if check["verdict"] == "degraded" {
+                    record["search_degraded"] = true.into();
+                    trust::forget(&st.home, data, &hash);
+                }
+            }
             let mut second = String::new();
             let mut layer = None;
             if matches.is_empty() {
@@ -372,6 +407,9 @@ pub fn collect_sources(
                             analyses.extend(values.clone());
                         }
                     }
+                    if record["search_degraded"] == true && matches.is_empty() {
+                        trust::forget(&st.home, info, clean_hash);
+                    }
                 }
             }
             record["longest_run"] = longest.into();
@@ -425,6 +463,8 @@ pub fn collect_sources(
                 "MATCHED"
             } else if truthy(&record["error"]) {
                 "UNAVAILABLE"
+            } else if record["search_degraded"] == true {
+                "DEGRADED"
             } else {
                 "NO_MATCH"
             }
@@ -532,6 +572,10 @@ pub fn collect_sources(
     if unavailable > 0 {
         note.push_str(&format!("，{unavailable} 张搜题服务不可用，按原图继续"));
     }
+    let degraded = records.iter().filter(|r| r["status"] == "DEGRADED").count();
+    if degraded > 0 {
+        note.push_str(&format!("，{degraded} 张搜题结果不可信（之前搜到过的原题复查也搜不到；已继续按原图核对）"));
+    }
     let erase_failures = records
         .iter()
         .filter(|r| {
@@ -561,6 +605,25 @@ pub fn collect_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aa_037_degraded_health_keeps_live_search_available() {
+        let service = json!({"status":"ok","protocolVersion":"14.53.0"});
+        let degraded = crate::service::health::search_status(
+            &service, &json!({"verdict":"degraded","checked_at":1000,"since":900}),
+        );
+        assert_eq!(degraded["ok"], false);
+        assert!(allows_live_search(&degraded));
+        let unknown = crate::service::health::search_status(
+            &service, &json!({"verdict":"unknown","checked_at":1000,"reason":"ZYB_RATE_LIMIT_WAIT"}),
+        );
+        assert_eq!(unknown["ok"], false);
+        assert!(allows_live_search(&unknown));
+        let incompatible = crate::service::health::search_status(
+            &json!({"status":"ok","protocolVersion":"wrong"}), &Value::Null,
+        );
+        assert!(!allows_live_search(&incompatible));
+    }
 
     #[test]
     fn fs_infra_006_erase_failure_keeps_local_reread_and_candidates() {

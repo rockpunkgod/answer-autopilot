@@ -17,6 +17,7 @@ struct MockWindow {
     views: VecDeque<Result<Composer, Error>>,
     recovered: VecDeque<Option<bool>>,
     find: Found,
+    before: Value,
     fail_on: Option<&'static str>,
     withdraw_on_type: Option<(std::path::PathBuf, i64)>,
     typed: Vec<String>,
@@ -35,6 +36,7 @@ impl MockWindow {
                 receipt: None,
                 after_anchor: false,
             },
+            before: json!({"version": 4, "tail": [], "observed_edge": {}, "confirmed_edge": ""}),
             fail_on: None,
             withdraw_on_type: None,
             typed: vec![],
@@ -59,7 +61,7 @@ impl WindowDelivery for MockWindow {
         _: &str,
         _: &rusqlite::Connection,
     ) -> delivery::Result<Value> {
-        Ok(json!({"version": 4, "tail": [], "observed_edge": {}, "confirmed_edge": ""}))
+        Ok(self.before.clone())
     }
     fn recover(&mut self, _: &str, _: &str, _: &Value) -> delivery::Result<Option<bool>> {
         Ok(self.recovered.pop_front().flatten())
@@ -419,4 +421,292 @@ fn fs_delivery_006_two_strike_absent_resends_and_mid_typing_withdrawal_aborts() 
         withdraw_note.contains("已跳过") && withdraw_note.contains("已停止提交"),
         "expected withdrawal event, got: {withdraw_note}"
     );
+}
+
+const ACK_BODY: &str = "\u{6536}\u{5230}";
+const ACK_GROUP: &str = "fixture-ack-readback";
+const ACK_STUDENT: &str = "FixtureOne";
+const ACK_START: &str = "2026-01-10T10:10:13+09:00";
+const ACK_SEEN: &str = "2026-01-10T10:10:30+09:00";
+
+fn ack_checkpoint(store: &mut Store) -> (i64, f64) {
+    let qid = seed_answered(store, ACK_GROUP, ACK_STUDENT, "READY", "DUE", "");
+    store.connection().execute(
+        "INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,question_id,seen_at) VALUES(?,'left',?,'text','fixturecontext','fixture context','student',?,?)",
+        params![ACK_GROUP, ACK_STUDENT, qid, ACK_START],
+    ).unwrap();
+    store.connection().execute(
+        "INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,question_id,seen_at) VALUES(?,'left',?,'text','fixturequestion','fixture question','student',?,?)",
+        params![ACK_GROUP, ACK_STUDENT, qid, ACK_START],
+    ).unwrap();
+    let at = ledger::event_timestamp(ACK_START).unwrap();
+    let mut ui = MockWindow::new(at);
+    ui.iso = ACK_START.into();
+    ui.before["tail"] = json!([
+        {"side":"left","kind":"text","sender":ACK_STUDENT,"fingerprint":"fixturecontext"},
+        {"side":"left","kind":"text","sender":ACK_STUDENT,"fingerprint":"fixturequestion"}
+    ]);
+    ui.views.extend([
+        Ok(Composer {
+            blank: true,
+            enabled: false,
+        }),
+        Ok(Composer {
+            blank: true,
+            enabled: false,
+        }),
+        Ok(Composer {
+            blank: false,
+            enabled: true,
+        }),
+    ]);
+    ui.fail_on = Some("click_send");
+    let mut settings = cfg();
+    settings.ack_text = ACK_BODY;
+    assert!(
+        delivery::send_due(store.connection_mut(), &mut ui, ACK_GROUP, &settings, None)
+            .unwrap_err()
+            .to_string()
+            .contains("crash right after")
+    );
+    assert_eq!(ui.sent_clicks, 1);
+    let pending = store
+        .get(&format!("delivery_pending:{qid}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending["phase"], "submitting");
+    (qid, at)
+}
+
+fn read_ack(
+    store: &mut Store,
+    group: &str,
+    clock: &str,
+    text: &str,
+    first: bool,
+    cut: bool,
+    multiple: bool,
+) {
+    use answer_autopilot::cursor::fingerprint::text_key;
+    let mut view = vec![];
+    if !clock.is_empty() {
+        view.push(json!({"side":"center","kind":"text","text":clock,"fingerprint":text_key(clock),"cut":false}));
+    }
+    let bubble =
+        json!({"side":"right","kind":"text","text":text,"fingerprint":text_key(text),"cut":cut});
+    view.push(bubble.clone());
+    if multiple {
+        view.push(bubble);
+    }
+    ingest_ack_view(store, group, &view, first);
+}
+
+fn ingest_ack_view(store: &mut Store, group: &str, view: &[Value], first: bool) {
+    use answer_autopilot::cursor::{
+        read_anchor::Changes, reader_data, reader_roles::TeacherMemory,
+    };
+    struct NoMaterial;
+    impl reader_data::Material for NoMaterial {
+        fn photo(
+            &mut self,
+            _: &rusqlite::Connection,
+            _: usize,
+        ) -> delivery::Result<(String, Option<String>)> {
+            panic!("no photo")
+        }
+        fn save_thumb(&mut self, _: usize, _: i64) {
+            panic!("no photo")
+        }
+        fn teacher_ack(&mut self, _: &str) -> Option<bool> {
+            panic!("local intent disabled")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = answer_autopilot::config::Settings::load(dir.path());
+    settings.values["local_intent_enabled"] = json!(false);
+    settings.values["ack_text"] = ACK_BODY.into();
+    settings.values["reply_prefix"] = cfg().reply_prefix.into();
+    reader_data::ingest(
+        store.connection_mut(),
+        &mut TeacherMemory::default(),
+        &settings,
+        group,
+        view,
+        first,
+        ACK_SEEN,
+        ledger::event_timestamp(ACK_SEEN).unwrap(),
+        &mut NoMaterial,
+        &mut Changes::default(),
+    )
+    .unwrap();
+}
+fn recover_ack(store: &mut Store, qid: i64, now: f64, confirmed: bool) {
+    let mut ui = MockWindow::new(now);
+    ui.iso = ACK_SEEN.into();
+    let mut settings = cfg();
+    settings.ack_text = ACK_BODY;
+    let result = delivery::send_due(store.connection_mut(), &mut ui, ACK_GROUP, &settings, None);
+    assert_eq!(
+        ui.sent_clicks, 0,
+        "never submit a second time while settling unknown"
+    );
+    assert_eq!(result.is_ok(), confirmed, "unexpected recovery: {result:?}");
+    let ack: String = store
+        .connection()
+        .query_row("SELECT ack_state FROM questions WHERE id=?", [qid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(ack, if confirmed { "SENT" } else { "DUE" });
+    let receipts = ledger::recent(store.connection(), ACK_GROUP, 10).unwrap();
+    assert_eq!(receipts.len(), usize::from(confirmed));
+    if confirmed {
+        assert_eq!(
+            receipts[0]["text"],
+            format!("\u{ff20}{ACK_STUDENT} {ACK_BODY}")
+        );
+        assert!(
+            store
+                .get(&format!("delivery_pending:{qid}"))
+                .unwrap()
+                .is_none()
+        );
+    } else {
+        assert!(
+            store
+                .get(&format!("delivery_pending:{qid}"))
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn fs_delivery_012_short_ack_reader_exact_new_clock_recovers_without_resend() {
+    // These are new right bubbles, not fuzzy nickname aliases or old receipts.
+    for prefix in ["@", "\u{ff20}"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
+        let (qid, at) = ack_checkpoint(&mut store);
+        read_ack(
+            &mut store,
+            ACK_GROUP,
+            "10:10",
+            &format!("{prefix}{ACK_STUDENT}{ACK_BODY}"),
+            false,
+            false,
+            false,
+        );
+        recover_ack(&mut store, qid, at + 30.0, true);
+    }
+
+    // Without an OCR-visible @, require the entire pre-send capture in the
+    // same selected sequence before the new receipt, not just a DB boundary.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
+    let (qid, at) = ack_checkpoint(&mut store);
+    let key = format!("delivery_pending:{qid}");
+    let mut pending = store.get(&key).unwrap().unwrap();
+    let a = json!({"side":"right","kind":"text","text":"example context first","fingerprint":"examplecontextfirst"});
+    let b = json!({"side":"right","kind":"text","text":"example context second","fingerprint":"examplecontextsecond"});
+    pending["before"]["tail"] = json!([a.clone(), b.clone()]);
+    store.put(&key, &pending).unwrap();
+    ingest_ack_view(
+        &mut store,
+        ACK_GROUP,
+        &[
+            a,
+            b,
+            json!({"side":"center","kind":"text","text":"10:10","fingerprint":"1010"}),
+            json!({"side":"right","kind":"text","text":format!("{ACK_STUDENT}{ACK_BODY}"),"fingerprint":format!("fixtureone{ACK_BODY}")}),
+        ],
+        false,
+    );
+    recover_ack(&mut store, qid, at + 30.0, true);
+}
+
+#[test]
+fn fs_delivery_013_short_ack_ambiguous_or_absent_reader_bubbles_do_not_confirm() {
+    let exact = format!("@{ACK_STUDENT}{ACK_BODY}");
+    let wrong_name = format!("@FixtureOn{ACK_BODY}");
+    let no_at = format!("{ACK_STUDENT}{ACK_BODY}");
+    for (group, clock, text, first, cut, duplicate) in [
+        (ACK_GROUP, "10:10", wrong_name.as_str(), false, false, false),
+        (ACK_GROUP, "10:10", ACK_BODY, false, false, false),
+        (ACK_GROUP, "10:10", no_at.as_str(), false, false, false),
+        (
+            "fixture-other-group",
+            "10:10",
+            exact.as_str(),
+            false,
+            false,
+            false,
+        ),
+        (ACK_GROUP, "10:09", exact.as_str(), false, false, false),
+        (ACK_GROUP, "10:11", exact.as_str(), false, false, false),
+        (ACK_GROUP, "", exact.as_str(), false, false, false),
+        (ACK_GROUP, "10:10", exact.as_str(), true, false, false),
+        (ACK_GROUP, "10:10", exact.as_str(), false, true, false),
+        (ACK_GROUP, "10:10", exact.as_str(), false, false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
+        let (qid, at) = ack_checkpoint(&mut store);
+        read_ack(&mut store, group, clock, text, first, cut, duplicate);
+        recover_ack(&mut store, qid, at + 30.0, false);
+    }
+    // A fresh read of a receipt already in the group's DB during the same minute
+    // is not proof of this attempt: duplicates may be re-read old bubbles.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
+    let (qid, at) = ack_checkpoint(&mut store);
+    store.connection().execute(
+        "INSERT INTO messages(group_name,side,kind,text,role,seen_at) VALUES(?,'right','text',?,'self',?)",
+        params![ACK_GROUP, exact, ACK_START],
+    ).unwrap();
+    read_ack(&mut store, ACK_GROUP, "10:10", &exact, false, false, false);
+    recover_ack(&mut store, qid, at + 30.0, false);
+
+    // The reader's previous boundary must cover the actual pre-send capture.
+    // A late reader may replay an old ACK in the same minute, even if it has
+    // never been recorded in the DB. Mere new insertion and time are not proof.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
+    let (qid, at) = ack_checkpoint(&mut store);
+    let key = format!("delivery_pending:{qid}");
+    let mut pending = store.get(&key).unwrap().unwrap();
+    pending["before"]["tail"][0]["fingerprint"] = json!("laterunreadanchor");
+    store.put(&key, &pending).unwrap();
+    read_ack(&mut store, ACK_GROUP, "10:10", &exact, false, false, false);
+    recover_ack(&mut store, qid, at + 30.0, false);
+
+    // Even if the old capture is identifiable, an ACK that occurs before
+    // the actual pre-send boundary is not evidence of the new submission.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
+    let (qid, at) = ack_checkpoint(&mut store);
+    let key = format!("delivery_pending:{qid}");
+    let mut pending = store.get(&key).unwrap().unwrap();
+    let a = json!({"side":"right","kind":"text","text":"example context first","fingerprint":"examplecontextfirst"});
+    let b = json!({"side":"right","kind":"text","text":"example context second","fingerprint":"examplecontextsecond"});
+    pending["before"]["tail"] = json!([a.clone(), b.clone()]);
+    store.put(&key, &pending).unwrap();
+    ingest_ack_view(
+        &mut store,
+        ACK_GROUP,
+        &[
+            json!({"side":"center","kind":"text","text":"10:10","fingerprint":"1010"}),
+            json!({"side":"right","kind":"text","text":exact,"fingerprint":format!("fixtureone{ACK_BODY}")}),
+            a,
+            b,
+        ],
+        false,
+    );
+    recover_ack(&mut store, qid, at + 30.0, false);
+
+    // No observation at all remains unknown rather than marking an unsent ACK.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
+    let (qid, at) = ack_checkpoint(&mut store);
+    recover_ack(&mut store, qid, at + 30.0, false);
 }

@@ -12,17 +12,17 @@ fn paragraphs(s:&Value)->String{items(s).iter().map(super::s).collect::<Vec<_>>(
 fn missing(target:&str)->BTreeSet<String>{e::missing_targets(target,"").into_iter().collect()}
 fn numeric(target:&str)->BTreeSet<u32>{crate::intake_text::question_numbers(target).unwrap_or_default()}
 fn write_early(ocr:&mut PageOcr,q:&Value,t:&Value,kind:&str,system:&str,index:usize,total:usize,side:u32)->Result<Option<Vec<Value>>,String>{
-    let student=s(&q["student"]);let targets=s(&t["targets"]);
+    let student=s(&q["student"]);let identity=super::student_identity(student);let targets=s(&t["targets"]);
     let content=if unpictured_method_question(q,t){
         let own=items(&q["parts"]).iter().filter(|p|p["kind"]=="text"&&(p["role"]=="student"||p["role"].is_null())).collect::<Vec<_>>();
         let mut text=turns::turn_text(student,&own,6000,&HashMap::new());
         text.push_str("\n这次只收到这些提问，尚未定位到这篇的原文和选项。先回答学生明确问到的课程方法。本篇的主题词或正确选项需要结合原文核实；若学生还想核对这篇，请他发这篇的原文和该题选项。");text.into()
     }else if let text=paper::checked_source(q,t)&&!text.is_empty(){
-        let mut p=format!("学生：{student}。本次第 {index}/{total} 部分，只讲{}这篇的第 {targets} 题。{}\n按课程方法逐题从下面的印刷证据推理，不推测学生为什么选错。每题讲清依据，再单列本篇【汇总】。\n\n{text}",s(&t["material"]),if index==1{"开头称呼同学。"}else{"开头介绍接下来讲的这篇。"});
+        let mut p=format!("{identity}\n本次第 {index}/{total} 部分，只讲{}这篇的第 {targets} 题。{}\n按课程方法逐题从下面的印刷证据推理，不推测学生为什么选错。每题讲清依据，再单列本篇【汇总】。\n\n{text}",s(&t["material"]),if index==1{"开头称呼同学。"}else{"开头介绍接下来讲的这篇。"});
         add(&mut p,"\n请复查上一稿涉及的位置：",s(&t["paper_review"]),"");
         let fixed=pairs(&t["fixed_answers"]).map(|(n,v)|format!("{n} {} {}",s(&v[0]),s(&v[1]))).collect::<Vec<_>>().join("；");add(&mut p,"\n同题复核意见；按本篇印刷内容核实后重写：",&fixed,"");p.into()
     }else if truthy(&t["quoted_rule"])&&let Some(words)=items(&q["parts"]).iter().find(|p|p["id"]==t["quoted_rule"]).and_then(|p|p["student_text"].as_str()).filter(|s|!s.is_empty()){
-        format!("学生：{student}\n学生这次的问题：{words}\n解释这条一般语法规则，并举一个能看出句子结构的独立例子。汇总写“无”。{}", crate::answer_flow::grammar_review::explanation_guidance(kind)).into()
+        format!("{identity}\n学生这次的问题：{words}\n解释这条一般语法规则，并举一个能看出句子结构的独立例子。汇总写“无”。{}", crate::answer_flow::grammar_review::explanation_guidance(kind)).into()
     }else if truthy(&t["unit"]){
         content::unit_content(ocr,q,t,&content::unit_instructions(t,index,total),side,&references(q,t)).map_err(|e|e.to_string())?
     }else{return Ok(None)};
@@ -86,6 +86,17 @@ fn recovered(current:&mut String,t:&Value,kind:&str,use_print:bool,sheet:&Value,
     let _=(use_print,sheet,verified);
 }
 pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prompts::AnswerPrompts,q:&Value,t:&mut Value,index:usize,total:usize)->Result<Vec<Value>,String>{
+    let requested=crate::worker::requested_material::scope(q);
+    let q=requested.as_ref().unwrap_or(q);
+    let mut messages=build(ocr,st,prompts,q,t,index,total)?;
+    if let Some(context)=crate::worker::requested_material::guidance(q)
+        && let Some(last)=messages.last_mut() {
+        if let Some(content)=last["content"].as_array_mut() { content.push(json!({"type":"text","text":context})); }
+        else {last["content"]=format!("{}\n\n{context}",s(&last["content"])).into();}
+    }
+    Ok(messages)
+}
+fn build(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prompts::AnswerPrompts,q:&Value,t:&mut Value,index:usize,total:usize)->Result<Vec<Value>,String>{
     answer_vision::writing::followup::restore(q,t);
     let kind=s(&t["type"]).to_owned();let targets=s(&t["targets"]).to_owned();
     // bind_gap_options returns a per-call copy for seven-choice tasks.
@@ -103,8 +114,12 @@ pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prom
     let use_print=!wanted.is_empty()&&wanted.iter().all(|n|printed.get(n).is_some())&&(truthy(&sheet["requires_question_scope"])||pairs(printed).any(|(_,i)|truthy(&i["visible_options"])))&&!title.is_empty()&&title.intersection(&material).take(2).count()>=2.min(title.len());
     let dispute = q["intent"]["category"] == 6 && is_objective(&subject);
     let turns = turns::history(q, t, &selected, writing, use_print, total, dispute);
-    let mut current=if writing{content::writing_turn(ocr,q,t,intent::material_study_request(q),&intent::words(q))}else{turns::current_words(q,t,&selected,use_print,total)};
+    let mut current=if writing{format!("{}\n\n{}",super::student_identity(s(&q["student"])),content::writing_turn(ocr,q,t,intent::material_study_request(q),&intent::words(q)))}else{turns::current_words(q,t,&selected,use_print,total)};
     current.push_str(crate::answer_flow::grammar_review::explanation_guidance(&kind));
+    if super::spelling::asked_about_spelling(q) && let Some(pair)=super::spelling::pair(q,t) {
+        current.push_str("\n学生所给两词逐字核对的结果：");current.push_str(&pair.fact());
+        current.push_str("分别用真实搭配解释含义，不把字母的位置编成词源。");
+    }
     if dispute {
         current.push_str("\n\n学生在质疑先前讲解。依据当前题干、原句和选项重新求解，把学生提的选项放回原句核对句法、意思和上下文。句法可成立时，直接承认这一点，再说明语境如何区分。旧讲解和学生转述的答案都属于待核说法。发现旧讲解的结论或理由有误，明确更正具体一句。证据不足时说明缺哪处材料。");
     }
@@ -123,7 +138,14 @@ pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prom
     if subject == "阅读理解" {
         current.push_str("\n遇到问文章可能摘自何处的题，先核对题干所问的是哪种来源或载体，再比较文章的栏目形态、读者和用途。原文出现和选项相同的词时，核对它在原句中是文章介绍的对象，还是文章的出处。");
     }
-    if truthy(&t["quoted_reading"]){current.push_str("\n学生正在引用前面已发的讲解追问。本任务已关联被引用题目的原图。先回答学生质疑的那句话，按本篇原文说明当时哪一步成立、哪一步需要纠正，再讲本题。仅在已提供的题面确实缺少决定性内容时指出具体缺口。");}
+    if truthy(&t["quoted_reading"]){
+        if selected.is_empty(){
+            current.push_str("\n学生正在引用前面已发的讲解追问。当前未取得对应的原卷，可以解释已有文字支持的解题思路。缺少原卷才能核对的原句、段落或选项时，说明具体缺口，并请学生补对应页。");
+            let options=items(&t["quoted_verified_options"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+            add(&mut current,"\n按印刷题号交叉核得的部分选项措辞（字母沿用旧讲解记录）：\n",&options,"\n可用这些选项的措辞解释学生的问题。其余选项、原文和字母顺序需要原卷才能复核。");
+        }
+        else{current.push_str("\n学生正在引用前面已发的讲解追问。本任务已关联被引用题目的原图。先回答学生质疑的那句话，按本篇原文说明当时哪一步成立、哪一步需要纠正，再讲本题。仅在已提供的题面确实缺少决定性内容时指出具体缺口。");}
+    }
     let whole=e::whole_material_name(t);
     if !selected.is_empty()&&(!wanted.is_empty()||!whole.is_empty())&&is_objective(&kind){let ink=e::reviewed_ink_for(&selected,&kind,&wanted,whole,&q["grading"],&q["search_result"]);add(&mut current,"\n\n【已核卷面笔迹】\n",&ink,if kind=="语法填空"{"\n讲解时把拟填词放回印刷原句核对。"}else{"\n讲解时依据题干和原文核对选项。"});}
     if !selected.is_empty()&&kind=="七选五"{worksheets::gap(ocr,&mut current,q,t,&selected,&wanted)?;}
@@ -140,6 +162,11 @@ pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prom
         }
     }
     let anchors=blank_context(&mut current,q,t,&selected,&kind,&targets);
+    if kind=="语法填空"&&!truthy(&anchors){
+        // No printed blank numbers were found. A follow-up without its own photo uses the grammar-fill page already in the conversation.
+        let pages=super::local_photo_evidence::ordinal_pages(q,&selected);
+        current.push_str(&blanks::ordinal_note(&super::local_photo_evidence::unnumbered(ocr,&pages)));
+    }
     let mut local_targets=numeric(targets.split(['（','(']).next().unwrap_or(""));
     if kind=="语法填空"{local_targets.retain(|n|anchors.get(n.to_string()).is_none());}
     let localized=super::local_photo_evidence::notes(ocr,&kind,&selected,&local_targets);

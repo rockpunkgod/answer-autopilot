@@ -5,7 +5,7 @@ use crate::{
         delivery::event,
         ledger::{kv, put},
     },
-    intake_text::bare_ack,
+    intake_text::{bare_ack, teacher_reminder},
     local_intent::{self, LocalModel},
     store::{Store, rows},
 };
@@ -28,6 +28,7 @@ pub mod process;
 #[cfg(all(windows, feature = "native-ocr"))]
 pub mod routed;
 pub mod reading;
+pub(crate) mod requested_material;
 pub mod review;
 #[cfg(all(windows, feature = "native-ocr"))]
 pub mod search_native;
@@ -180,6 +181,33 @@ pub fn begin(
     let id = qid(row)?;
     let revision = row["updated_at"].as_f64();
     let db = store.connection();
+    // Retain the original messages in SQLite. Only the actual request goes to the readers.
+    let mut had_reminder = false;
+    if let Some(parts) = q["parts"].as_array_mut() {
+        parts.retain(|p| {
+            let reminder = p["role"] == "student" && p["question_id"] == id && p["kind"] == "text"
+                && !truthy(&p["quote"]) && !truthy(&p["quoted"]) && teacher_reminder(s(&p["text"]));
+            had_reminder |= reminder;
+            !reminder
+        });
+    }
+    let mut protected_request = false;
+    if had_reminder && row["status"] == "READY" {
+        let own = items(&q["parts"]).iter().filter(|p| p["role"] == "student" && p["question_id"] == id);
+        if own.clone().next().is_none() && !truthy(&q["writing_recheck_photos"]) {
+            let reason = crate::intake::UNRESOLVED_REMINDER;
+            let intent = crate::intake::unresolved_reminder_intent();
+            if db.execute("UPDATE questions SET status='IGNORED',reason=?,intent_result=? WHERE id=? AND status='READY' AND updated_at IS ? AND NOT EXISTS(SELECT 1 FROM kv WHERE key='review:'||questions.id)",params![reason,intent.to_string(),id,revision])? != 0 {
+                event(db, &iso(), "INFO", reason, row)?;
+            }
+            return Ok(IntakeOutcome::Stop);
+        }
+        let mut recent = own.rev();
+        protected_request = recent.next().is_some_and(|p| p["kind"] == "image" || p["kind"] == "text" && {
+            let words = p["student_text"].as_str().unwrap_or_else(|| s(&p["text"]));
+            crate::intake_text::explicit_request(words, recent.next())
+        });
+    }
     if let Some(unchecked) = q["writing_recheck_photos"].as_array() {
         let added = items(&q["parts"]).iter().any(|p| p["question_id"] == id);
         if unchecked.is_empty() && !added {
@@ -224,8 +252,16 @@ pub fn begin(
         return Ok(IntakeOutcome::Classified);
     }
     if row["status"]!="READY" || db.execute("UPDATE questions SET status='CLASSIFYING' WHERE id=? AND status='READY' AND updated_at IS ?",params![id,revision])?==0 {return Ok(IntakeOutcome::Stop)}
+    let supplied_material = requested_material::supplied(db, row, q)?;
+    protected_request |= supplied_material.is_some();
+    if let Some(binding) = &supplied_material {
+        q["intent"] = json!({"requested_material":binding});
+    }
     if reading::read_words(store, st, row, q, model, time)? {
         return Ok(IntakeOutcome::Stop);
+    }
+    if protected_request && q["reading"].is_object() {
+        q["reading"]["ack_only"] = false.into();
     }
     let own = items(&q["parts"])
         .iter()
@@ -234,7 +270,7 @@ pub fn begin(
     let reading = &q["reading"];
     let words_only = !own.is_empty() && own.iter().all(|p| p["kind"] == "text");
     let db = store.connection();
-    if words_only
+    if words_only && !protected_request
         && (if truthy(reading) {
             truthy(&reading["ack_only"])
         } else {
@@ -264,6 +300,16 @@ pub fn begin(
             }
             Err(e) => return Err(e.into()),
         };
+        if let Some(binding) = supplied_material {
+            intent["requested_material"] = binding;
+            intent["category"] = 3.into();
+            intent["label"] = "补充".into();
+            intent["action"] = "PLAN".into();
+        } else if protected_request && intent["category"] == 7 {
+            intent["category"] = 1.into();
+            intent["label"] = "新题".into();
+            intent["action"] = "PLAN".into();
+        }
         if truthy(reading) {
             intent["reading"] = reading.clone()
         }
@@ -295,6 +341,10 @@ pub fn begin(
             db.execute("UPDATE questions SET status='IGNORED',reason=? WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",params![label,id,revision])?;
             return Ok(IntakeOutcome::Stop);
         }
+        q["intent"] = intent;
+    } else if let Some(binding) = supplied_material {
+        let intent = json!({"category":3,"label":"补充","action":"PLAN","model":"rule","requested_material":binding});
+        if db.execute("UPDATE questions SET intent_result=? WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",params![intent.to_string(),id,revision])?==0{return Ok(IntakeOutcome::Stop)}
         q["intent"] = intent;
     }
     Ok(IntakeOutcome::Plan)

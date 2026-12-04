@@ -19,6 +19,34 @@ use serde_json::json;
 
 mod draft;
 
+pub fn photo_number_request(task: &Value) -> Option<String> {
+    if task["clarify_photo_number"] != true {
+        return None;
+    }
+    let photos = list(&task["images"])
+        .iter()
+        .filter_map(Value::as_u64)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join("、");
+    (!photos.is_empty()).then(|| format!("图片 {photos} 里有几道题。你指的是第几题？"))
+}
+
+fn writing_delivery(body: &str) -> (String, Vec<WritingBlock>) {
+    if !(body.contains(segments::ESSAY_START) || body.contains(segments::ESSAY_END)) {
+        let body = segments::humanize_writing(body);
+        let parts = segments::writing_blocks(&body);
+        return (body, parts);
+    }
+    let parts = segments::writing_feedback_blocks(body);
+    let body = parts
+        .iter()
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (body, parts)
+}
+
 fn current(ctx: &Review) -> Result<bool> {
     ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM questions WHERE id=? AND updated_at IS ? AND status='ANSWERING')",
         params![ctx.row["id"].as_i64(),ctx.row["updated_at"].as_f64()], |r|r.get(0))
@@ -50,6 +78,7 @@ pub fn run<T: Transport>(
     let mut blocks = Vec::<WritingBlock>::new();
     let mut unclear = Vec::<UnclearPart>::new();
     let mut checks = Vec::new();
+    let mut asking_photo_number = false;
     let max = ctx.cfg.values["max_message_chars"].as_i64().unwrap_or(500);
     let prefix = delivery::prefix(
         ctx.cfg.values["reply_prefix"].as_str().unwrap_or_default(),
@@ -66,6 +95,12 @@ pub fn run<T: Transport>(
         };
         if !current(ctx)? {
             return Ok(None);
+        }
+        if let Some(question) = photo_number_request(t) {
+            asking_photo_number = true;
+            blocks.push((false, question.clone()));
+            bodies.push(question);
+            continue;
         }
         t["_multipart"] = (total > 1).into();
         part.activity(&format!(
@@ -88,23 +123,11 @@ pub fn run<T: Transport>(
         if !body.is_empty() {
             if is_writing(s(t, "type")) {
                 let start = segments::freeze_messages(&blocks, &prefix, max)?.len();
-                let mut parts = segments::writing_blocks(&body);
-                for (essay, text) in &mut parts {
-                    if !*essay {
-                        *text = segments::humanize(text, None);
-                    }
+                let (body, parts) = writing_delivery(&body);
+                if body.is_empty() {
+                    return Err("EMPTY_COMPLETION".into());
                 }
-                let has_delimiters =
-                    body.contains(segments::ESSAY_START) || body.contains(segments::ESSAY_END);
-                bodies.push(if has_delimiters {
-                    parts
-                        .iter()
-                        .map(|(_, v)| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
-                } else {
-                    body
-                });
+                bodies.push(body);
                 blocks.extend(parts);
                 if truthy(&t["unit"]) {
                     let end = segments::freeze_messages(&blocks, &prefix, max)?.len();
@@ -163,6 +186,7 @@ pub fn run<T: Transport>(
         ("看不清", !request.is_empty()),
         ("待定", summary.contains("待定")),
         ("题面", truthy(&q["context_plan"]["question_text_missing"])),
+        ("题号", asking_photo_number),
     ]
     .into_iter()
     .filter_map(|(n, b)| b.then_some(n))
@@ -194,4 +218,33 @@ pub fn run<T: Transport>(
 
 fn meaningful(summary: &str) -> bool {
     !matches!(summary.trim_matches([' ', '.', '。']), "" | "无" | "無")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_delivery_010_plain_writing_feedback_uses_cleaned_body_and_preserves_sample() {
+        let boundary = "印刷首句到 the gate 为止，手写从 Tom waved 开始。";
+        let plain = format!("先看结构。{boundary}\n\n结尾很好。");
+        let (body, blocks) = writing_delivery(&plain);
+        assert_eq!(body, "先看结构。\n\n结尾很好。");
+        assert_eq!(
+            segments::freeze_messages(&blocks, "", 500).unwrap(),
+            ["先看结构。", "结尾很好。"]
+        );
+        let sample = format!("{boundary}\n【范文开始】Dear Amy,\n{boundary}\nLi Hua【范文结束】\n结尾很好。");
+        let (body, blocks) = writing_delivery(&sample);
+        assert_eq!(body, format!("Dear Amy,\n{boundary}\nLi Hua\n\n结尾很好。"));
+        assert_eq!(
+            segments::freeze_messages(&blocks, "", 500).unwrap(),
+            [format!("Dear Amy,\n{boundary}\nLi Hua"), "结尾很好。".into()]
+        );
+        let multiline = format!("请看这个示例：“前面一句。\n{boundary}\n后面一句。”\n【范文开始】Dear Amy,\nLi Hua【范文结束】");
+        let (body, blocks) = writing_delivery(&multiline);
+        assert!(body.contains(boundary));
+        assert_eq!(blocks[1], (false, boundary.to_owned()));
+        assert_eq!(blocks[3], (true, "Dear Amy,\nLi Hua".into()));
+    }
 }
