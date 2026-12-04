@@ -4,6 +4,7 @@ use super::{
     parse_record, pending_photo, photo_regions,
 };
 use crate::cursor::{
+    cases::CaseRecorder,
     chat::{ChatMessage, frame_crop},
     desktop::DesktopWindow,
     ledger,
@@ -12,17 +13,72 @@ use crate::cursor::{
     wecom::{self, Frame, Window, WindowId},
 };
 use answer_vision::detector::PageOcr;
-use image::RgbImage;
+use image::{ImageEncoder, RgbImage};
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
+    io,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
+
+/// A screenshot the record reader looked at, with what it measured there, so a failed read can be
+/// examined offline (AA-045).
+pub struct Trace {
+    pub image: RgbImage,
+    pub detail: Value,
+}
+const TRACE_LIMIT: usize = 32;
+fn keep(trace: &mut Vec<Trace>, image: &RgbImage, detail: Value) {
+    if trace.len() >= TRACE_LIMIT {
+        // Keep the opening pages and the latest ones.
+        trace.remove(4);
+    }
+    trace.push(Trace {
+        image: image.clone(),
+        detail,
+    });
+}
+/// Write the screenshots of a failed record read to the local case folder, never to the repository.
+pub fn save_failure(
+    data: &Path,
+    g: &str,
+    step: i32,
+    error: &str,
+    trace: &[Trace],
+) -> io::Result<Option<PathBuf>> {
+    if trace.is_empty() {
+        return Ok(None);
+    }
+    let mut cases = CaseRecorder::open(data)?;
+    for t in trace {
+        let mut png = vec![];
+        let ok = image::codecs::png::PngEncoder::new_with_quality(
+            &mut png,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        )
+        .write_image(
+            t.image.as_raw(),
+            t.image.width(),
+            t.image.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .is_ok();
+        cases.remember_page(ok.then_some(&png))?;
+    }
+    let pages = trace.iter().map(|t| t.detail.clone()).collect::<Vec<_>>();
+    cases.record(
+        g,
+        "record_window_failed",
+        &json!({"note":error,"pages":pages,"decision":{"step":step}}),
+    )
+}
 
 pub type ScrollPosition = ((i32, i32, u32), i32);
 /// The captured popup, its visible scrollbar and its own scroll wheel. Replay can leave the real desktop untouched.
@@ -37,6 +93,14 @@ pub trait RecordWindow {
 }
 
 pub fn read_pages(window: &mut impl RecordWindow, step: i32) -> Result<Vec<Entry>> {
+    read_pages_traced(window, step, &mut vec![])
+}
+/// Same as `read_pages`, keeping every accepted screenshot and its measurements in `trace`.
+pub fn read_pages_traced(
+    window: &mut impl RecordWindow,
+    step: i32,
+    trace: &mut Vec<Trace>,
+) -> Result<Vec<Entry>> {
     let end = window.elapsed() + Duration::from_secs(180);
     let mut pages: Vec<Page> = vec![];
     let mut header = None;
@@ -46,6 +110,7 @@ pub fn read_pages(window: &mut impl RecordWindow, step: i32) -> Result<Vec<Entry
     let mut scale: Option<f64> = None;
     while pages.len() < 96 && window.elapsed() < end {
         let mut found = None;
+        let mut latest: Option<RgbImage> = None;
         for _ in 0..if pages.is_empty() { 20 } else { 8 } {
             window.heartbeat();
             if !window.alive() {
@@ -74,14 +139,19 @@ pub fn read_pages(window: &mut impl RecordWindow, step: i32) -> Result<Vec<Entry
                     && b < view.height() as i32 - 2
                     && pending_photo(&crop(&view, [x + 1, y + 1, r - 1, b - 1]))
             });
+            latest = Some(shot);
             if !loading {
                 found = Some((view, rows));
                 break;
             }
         }
         let Some((view, rows)) = found else {
+            if let Some(shot) = &latest {
+                keep(trace, shot, json!({"page":pages.len(),"loading":true}));
+            }
             return Err(err("转发记录图片加载超时，未保存不完整记录"));
         };
+        let shot = latest.expect("an accepted page has its screenshot");
         let top = header.unwrap();
         let point = (
             (view.width() / 2) as f64,
@@ -89,6 +159,11 @@ pub fn read_pages(window: &mut impl RecordWindow, step: i32) -> Result<Vec<Entry
         );
         let pos = window.position();
         if pages.is_empty() && pos.is_some_and(|(range, p)| p > range.0) {
+            keep(
+                trace,
+                &shot,
+                json!({"page":0,"header":top,"position":pos,"rewind":true}),
+            );
             if !window.scroll(point, 6)? {
                 return Err(err("转发记录向开头翻页超时"));
             }
@@ -102,12 +177,16 @@ pub fn read_pages(window: &mut impl RecordWindow, step: i32) -> Result<Vec<Entry
         }
         let expected = delta.zip(scale).map(|(v, s)| v as f64 * s);
         let mut shift = None;
+        let mut measured = Value::Null;
         if let Some(last) = pages.last() {
             shift = page_shift(&last.image, &view, None)?;
+            let plain = shift;
+            let mut with_expected = Value::Null;
             if (shift.is_none() || shift == Some(0) && delta.is_some_and(|d| d != 0))
                 && expected.is_some()
             {
                 shift = page_shift(&last.image, &view, expected)?;
+                with_expected = json!({ "shift": shift });
             }
             if let Some(p) = shift.filter(|&p| p > 0) {
                 if let Some(d) = delta {
@@ -117,9 +196,16 @@ pub fn read_pages(window: &mut impl RecordWindow, step: i32) -> Result<Vec<Entry
             if shift == Some(0) && delta.is_some_and(|d| d != 0) {
                 shift = None;
             }
-            if shift.is_none() {
-                return Err(err("转发记录翻页无法唯一衔接，保留卡片按较小步长重读"));
-            }
+            measured = json!({"plain":plain,"with_expected":with_expected,"chosen":shift});
+        }
+        keep(
+            trace,
+            &shot,
+            json!({"page":pages.len(),"header":top,"position":pos,"delta":delta,"expected":expected,
+                "scale":scale,"shift":measured,"stationary":stationary}),
+        );
+        if !pages.is_empty() && shift.is_none() {
+            return Err(err("转发记录翻页无法唯一衔接，保留卡片按较小步长重读"));
         }
         prev = pos;
         if shift == Some(0) {
@@ -230,6 +316,7 @@ fn save_handles(db: &mut Connection, handles: &[WindowId]) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
 pub fn read_record(
     db: &mut Connection,
     d: &mut DesktopWindow,
@@ -238,6 +325,8 @@ pub fn read_record(
     step: i32,
     stop: &AtomicBool,
     beat: &mut dyn FnMut(),
+    g: &str,
+    data: &Path,
 ) -> Result<Vec<Entry>> {
     let owned = ledger::kv(db, "record_windows:ours")?
         .and_then(|v| serde_json::from_value::<BTreeSet<isize>>(v).ok())
@@ -282,7 +371,8 @@ pub fn read_record(
         start: Instant::now(),
         beat,
     };
-    let result = read_pages(&mut window, step);
+    let mut trace = vec![];
+    let result = read_pages_traced(&mut window, step, &mut trace);
     let still = wecom::record_windows();
     for h in appeared {
         if still.contains(&h) {
@@ -291,5 +381,96 @@ pub fn read_record(
     }
     std::thread::sleep(Duration::from_millis(400));
     save_handles(db, &[])?;
+    let failure = match &result {
+        Err(e) => Some(e.to_string()),
+        Ok(entries) if entries.is_empty() => Some("聊天记录窗口里没读出内容".into()),
+        Ok(_) => None,
+    };
+    if let Some(reason) = failure {
+        // Evidence only: a failed save must not change how the card itself is handled.
+        let _ = save_failure(data, g, step, &reason, &trace);
+    }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record window whose pages share nothing, so no scroll offset joins one to the next.
+    struct Unjoinable {
+        pages: Vec<RgbImage>,
+        shown: usize,
+    }
+    impl RecordWindow for Unjoinable {
+        fn alive(&mut self) -> bool {
+            true
+        }
+        fn heartbeat(&mut self) {}
+        fn elapsed(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn wait(&mut self, _: u64) {}
+        fn capture(&mut self) -> Result<(RgbImage, Vec<Row>)> {
+            let image = self.pages[self.shown.min(self.pages.len() - 1)].clone();
+            Ok((image, vec![([20, 10, 200, 30], "记录标题".into(), 0.9)]))
+        }
+        fn position(&mut self) -> Option<ScrollPosition> {
+            None
+        }
+        fn scroll(&mut self, _: (f64, f64), _: i32) -> Result<bool> {
+            self.shown += 1;
+            Ok(true)
+        }
+    }
+
+    fn noise(seed: u32) -> RgbImage {
+        let mut state = seed;
+        RgbImage::from_fn(400, 500, |_, _| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (state >> 24) as u8;
+            image::Rgb([v, v, v])
+        })
+    }
+
+    #[test]
+    fn aa_045_failed_record_read_keeps_its_screenshots_locally() {
+        let mut window = Unjoinable {
+            pages: vec![noise(1), noise(2)],
+            shown: 0,
+        };
+        let mut trace = vec![];
+        let Err(error) = read_pages_traced(&mut window, 3, &mut trace) else {
+            panic!("unrelated pages must not be joined");
+        };
+        let error = error.to_string();
+        assert!(error.contains("无法唯一衔接"), "{error}");
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[1].detail["page"], 1);
+        assert!(trace[1].detail["shift"]["plain"].is_null());
+        assert!(trace[1].detail["shift"]["chosen"].is_null());
+
+        let data = tempfile::tempdir().unwrap();
+        let folder = save_failure(data.path(), "测试", 3, &error, &trace)
+            .unwrap()
+            .expect("case folder");
+        assert!(folder.starts_with(data.path().join("cursor-cases")));
+        let case = CaseRecorder::load(&folder).unwrap();
+        assert_eq!(case["kind"], "record_window_failed");
+        assert_eq!(case["group"], "测试");
+        assert_eq!(case["note"], error.as_str());
+        assert_eq!(case["pages"].as_array().unwrap().len(), 2);
+        assert_eq!(case["decision"]["step"], 3);
+        for (i, t) in trace.iter().enumerate() {
+            let saved = image::open(folder.join("frames").join(format!("{i:02}.png")))
+                .unwrap()
+                .to_rgb8();
+            assert_eq!(saved, t.image);
+        }
+        // Nothing seen means nothing written.
+        assert_eq!(
+            save_failure(data.path(), "测试", 3, &error, &[]).unwrap(),
+            None
+        );
+    }
 }

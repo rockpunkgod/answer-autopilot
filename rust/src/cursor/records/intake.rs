@@ -271,6 +271,8 @@ pub fn open_records(
                     f();
                 }
             },
+            g,
+            data,
         );
         let tag = json!({"id":row.question,"group_name":g});
         match result {

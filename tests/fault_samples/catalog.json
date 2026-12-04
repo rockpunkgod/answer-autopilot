@@ -1065,6 +1065,16 @@
       "historical_ref": "AA-044 测试群第449单，合成卡片图；真实读屏截图只在本机核对，不入库"
     },
     {
+      "case_id": "FS-READ-023",
+      "domain": "reading",
+      "title": "转发记录窗口读取失败时，把看过的截图及滚动、位移测量存入本机读屏案例目录",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::records::window::tests::aa_045_failed_record_read_keeps_its_screenshots_locally",
+      "historical_ref": "AA-045 测试群第450单失败时未留截图，合成噪声页"
+    },
+    {
       "case_id": "FS-TICKET-026",
       "domain": "ticket",
       "title": "明确非写作请求不从同页印刷标题推断作文补稿",
@@ -1140,6 +1150,16 @@
       "test_name": null,
       "historical_ref": "第411单",
       "evidence_gap": "短字符出现在候选题号但未进入最终计划，无语音及转文字区域的脱敏读屏，按文字全局过滤可能丢真实题号。"
+    },
+    {
+      "case_id": "FS-READ-GAP-004",
+      "domain": "reading",
+      "title": "转发聊天记录窗口逐页读取能唯一衔接各页并读出全部图片",
+      "reproducible_offline": false,
+      "suite": null,
+      "test_name": null,
+      "historical_ref": "AA-045 测试群第450单",
+      "evidence_gap": "1.1.5 实机两次报“翻页无法唯一衔接”；读取失败时不保存记录窗口截图，没有可离线复现的页面帧，禁止按猜测虚构修复或测试。"
     },
     {
       "case_id": "FS-VERIFY-GAP-001",
