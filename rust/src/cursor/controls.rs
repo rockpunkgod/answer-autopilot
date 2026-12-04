@@ -1,5 +1,8 @@
 //! Pixel and OCR geometry used to verify the target conversation and inspect the send button.
-use super::{fingerprint::norm_name, pixels::Pixels};
+use super::{
+    fingerprint::{norm_name, read_name},
+    pixels::Pixels,
+};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -102,7 +105,7 @@ fn suffix(text: &str) -> Option<&str> {
 
 pub fn strip_tag(text: &str) -> &str {
     suffix(text)
-        .filter(|v| norm_name(v).chars().count() >= 2)
+        .filter(|v| read_name(v) && norm_name(v).chars().count() >= 2)
         .unwrap_or(text)
 }
 

@@ -1,5 +1,6 @@
 //! Parse a single immutable chat frame. Pixel coordinates in messages refer to the whole window.
 mod bands;
+mod emoji_names;
 pub fn dhash(image: &image::RgbImage, size: usize) -> String {
     bands::dhash(image, size)
 }

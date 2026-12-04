@@ -3,7 +3,7 @@ use super::{
     chat::{Row, frame_crop, region::components},
     controls::{Point, Rect, name_matches, strip_tag, title_matches},
     delivery::{Error, Result},
-    fingerprint::norm_name,
+    fingerprint::{norm_name, read_name},
     pixels::Pixels,
 };
 use answer_vision::{detector::PageOcr, photos::resize_pixels};
@@ -41,7 +41,7 @@ fn entries(p: &Pixels, sidebar: Rect, ocr: &mut PageOcr) -> Result<Vec<Entry>> {
         ocr_rows(p, rect(l, 70, sidebar.right, sidebar.bottom), ocr)?
             .into_iter()
             .filter_map(|(b, s, v)| {
-                if v < 0.4 || norm_name(&s).chars().count() < 2 {
+                if v < 0.4 || !read_name(&s) || norm_name(&s).chars().count() < 2 {
                     return None;
                 }
                 let c = center(b);

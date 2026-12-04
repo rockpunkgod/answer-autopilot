@@ -1017,12 +1017,42 @@
     {
       "case_id": "FS-READ-018",
       "domain": "reading",
-      "title": "视觉占位身份与后续真实昵称的同人证据",
-      "reproducible_offline": false,
-      "suite": null,
-      "test_name": null,
-      "historical_ref": "AA-039 第399单",
-      "evidence_gap": "脱敏导出仅有内部标识及文字，未提供原始连续读屏或后续真实昵称；不能安全复现同人绑定。待受控脱敏帧及用户确认无昵称时的交付策略。"
+      "title": "表情昵称按企微实际画法读成可发送的称呼",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::emoji_names::tests::aa_039_emoji_nickname_is_read_despite_sub_pixel_differences",
+      "historical_ref": "AA-039 第399单，合成表情图；真实昵称裁图只在本机核对，不入库"
+    },
+    {
+      "case_id": "FS-READ-019",
+      "domain": "reading",
+      "title": "表情昵称未知、相近难分、截断、旁有读不出的小记号或无图源时整体退回内部标识",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::emoji_names::tests::aa_039_unknown_close_cut_or_missing_symbols_fall_back",
+      "historical_ref": "AA-039 第399单，合成表情图；真实昵称裁图只在本机核对，不入库"
+    },
+    {
+      "case_id": "FS-READ-020",
+      "domain": "reading",
+      "title": "表情昵称是精确身份键，不与未读出的空昵称混同",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::emoji_names::tests::aa_039_emoji_names_are_exact_keys_not_unread_names",
+      "historical_ref": "AA-039 第399单，合成表情图；真实昵称裁图只在本机核对，不入库"
+    },
+    {
+      "case_id": "FS-READ-021",
+      "domain": "reading",
+      "title": "昵称行只读出绿色微信标签或猜出的符号时，标签前的表情成为发送者，普通昵称不加载表情图",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::bands::tests::aa_039_emoji_nickname_before_the_wechat_label_becomes_the_sender",
+      "historical_ref": "AA-039 第399单，合成表情图；真实昵称裁图只在本机核对，不入库"
     },
     {
       "case_id": "FS-TICKET-026",

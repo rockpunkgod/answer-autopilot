@@ -1,7 +1,7 @@
 //! Sender identity and teacher replies observed in a verified group.
 use super::{
     delivery::{self, Result},
-    fingerprint::{exact_unicode_name_key, name_similarity, norm_name, text_key},
+    fingerprint::{exact_unicode_name_key, name_similarity, norm_name, read_name, text_key},
     ledger,
 };
 use crate::{config::Settings, store::rows};
@@ -247,7 +247,8 @@ fn unicode_mentions<'a>(text: &str, questions: &'a [Value]) -> Option<BTreeSet<&
         let Some(first) = token.chars().next() else {
             continue;
         };
-        if !exact_unicode_name_key(&norm_name(&first.to_string())) {
+        let first = first.to_string();
+        if !read_name(&first) || !exact_unicode_name_key(&norm_name(&first)) {
             continue;
         }
         addressed = true;

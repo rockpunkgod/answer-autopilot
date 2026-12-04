@@ -8,6 +8,8 @@ use unicode_normalization::UnicodeNormalization;
 
 static ALNUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\p{L}\p{N}]$").unwrap());
 static LETTERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{L}+$").unwrap());
+static SYMBOL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{So}\p{Extended_Pictographic}\x{20E3}]").unwrap());
 
 fn legacy_name_char(c: char) -> bool {
     c.is_ascii() || ('一'..='鿿').contains(&c)
@@ -30,7 +32,7 @@ pub fn text_key(input: &str) -> String {
         .collect()
 }
 
-pub fn norm_name(input: &str) -> String {
+fn read_key(input: &str) -> String {
     let legacy: String = text_key(input)
         .chars()
         .filter(|&c| legacy_name_char(c))
@@ -45,6 +47,30 @@ pub fn norm_name(input: &str) -> String {
         return name;
     }
     legacy
+}
+
+/// Whether OCR text is a nickname at all. Symbols alone are not: OCR guesses
+/// at emoji, and those lines go to the emoji and visual readers instead.
+pub fn read_name(input: &str) -> bool {
+    !read_key(input).is_empty()
+}
+
+pub fn norm_name(input: &str) -> String {
+    let key = read_key(input);
+    if !key.is_empty() {
+        return key;
+    }
+    // Emoji or symbol nicknames (🌨️, read from WeCom's own emoji images) have
+    // nothing to fold; keep them exact so they never collapse to the empty key
+    // of an unread name. Only spacing and presentation selectors are ignored.
+    let name: String = input.trim().nfc().collect();
+    if SYMBOL.is_match(&name) {
+        return name
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '\u{FE0E}' | '\u{FE0F}'))
+            .collect();
+    }
+    key
 }
 
 // A normalized key is either the established ASCII/Han projection or a complete Unicode name.

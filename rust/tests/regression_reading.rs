@@ -2,7 +2,7 @@ use answer_autopilot::{
     config::Settings,
     cursor::{
         controls::Rect,
-        fingerprint::{norm_name, same as same_cursor_observation},
+        fingerprint::{norm_name, read_name, same as same_cursor_observation},
         read_anchor::{minute, recall},
         reader_roles::{TeacherMemory, canonical},
         receipts::{ChatPage, capture_boundary, same},
@@ -121,9 +121,15 @@ fn fs_read_006_unicode_letter_names_keep_distinct_senders() {
     }
     assert_eq!(norm_name(" α\u{301} "), "ά");
     assert_eq!(norm_name(" W张 λ "), "w张");
-    for missing in ["", "  ", "@", "☀️", "λ!", "α-β", "α β", "٣", "\u{345}"] {
+    for missing in ["", "  ", "@", "λ!", "α-β", "α β", "٣", "\u{345}"] {
         assert!(norm_name(missing).is_empty(), "{missing:?}");
+        assert!(!read_name(missing), "{missing:?}");
     }
+    // OCR output of symbols alone is still not a read nickname (AA-017), but an
+    // emoji nickname read from WeCom's own emoji images is an exact key (AA-039).
+    assert!(!read_name("☀️") && read_name("λ") && read_name("川"));
+    assert_eq!(norm_name("☀️"), "☀");
+    assert_ne!(norm_name("☀️"), norm_name("🌨️"));
 
     let bubble = |sender: &str| json!({"side":"left","kind":"text","fingerprint":"same observed words","sender":sender});
     let observed = bubble("λ");

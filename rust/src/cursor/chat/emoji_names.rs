@@ -1,0 +1,555 @@
+//! Emoji-only WeChat nicknames. OCR reads the green "@微信" label but nothing
+//! before it, so the symbols are compared with the images WeCom itself draws:
+//! its bundled Apple-style emoji, and the Windows emoji font for newer ones.
+//! A nickname is returned only when every symbol has one clearly closest match.
+use answer_vision::photos::resize_pixels;
+use image::{RgbImage, RgbaImage};
+use regex::Regex;
+use std::sync::{LazyLock, OnceLock};
+
+const INK: u8 = 18;
+const COARSE: usize = 16;
+const SHORTLIST: usize = 16;
+const MAX_DISTANCE: f32 = 9.0;
+const LEAD_RATIO: f32 = 1.5;
+const LEAD_GAP: f32 = 2.0;
+const MAX_RUNS: usize = 6;
+const MAX_ASPECT_CHANGE: f32 = 1.25;
+const MIN_RUN_INK: u32 = 6;
+
+pub(crate) struct Template {
+    text: String,
+    image: RgbaImage,
+    // Whether the whole image is the emoji cell (bundled images), or only its
+    // inked part is meaningful (font renders with arbitrary margins).
+    cell: bool,
+    content: [u32; 4],
+    coarse: Vec<u8>,
+}
+
+impl Template {
+    pub(crate) fn new(text: String, image: RgbaImage, cell: bool) -> Option<Self> {
+        let mut content = alpha_box(&image)?;
+        let mut image = image;
+        if !cell {
+            // Only the inked part of a font render is meaningful.
+            image = crop_rgba(&image, content);
+            content = [0, 0, image.width() - 1, image.height() - 1];
+        }
+        let coarse = premultiplied(&crop_rgba(&image, content), COARSE, COARSE);
+        Some(Self {
+            text,
+            image,
+            cell,
+            content,
+            coarse,
+        })
+    }
+}
+
+pub(super) fn templates() -> &'static [Template] {
+    static ALL: OnceLock<Vec<Template>> = OnceLock::new();
+    ALL.get_or_init(sources::load)
+}
+
+/// `glyphs` is the part of the nickname line left of the green label.
+pub(super) fn read(
+    glyphs: &RgbImage,
+    background: [u8; 3],
+    templates: &[Template],
+) -> Option<String> {
+    if templates.is_empty() {
+        return None;
+    }
+    let runs = runs(glyphs, background);
+    // A small mark beside the symbols ("🌨️." or "。🌨️") is part of the name but
+    // cannot be read; dropping it would give two students one identity.
+    if runs.is_empty() || runs.len() > MAX_RUNS || runs.iter().any(|r| r.2 < MIN_RUN_INK) {
+        return None;
+    }
+    let runs: Vec<(u32, u32)> = runs.into_iter().map(|r| (r.0, r.1)).collect();
+    // A symbol may contain blank columns (two eyes), and two symbols may touch
+    // only through anti-aliasing. Try every grouping of the column runs and
+    // accept the nickname only if all confident groupings spell the same text.
+    let n = runs.len();
+    let mut memo: Vec<Vec<Option<Option<String>>>> = vec![vec![None; n]; n];
+    let mut found = Vec::new();
+    spell(
+        glyphs,
+        background,
+        templates,
+        &runs,
+        0,
+        String::new(),
+        &mut memo,
+        &mut found,
+    );
+    found.sort();
+    found.dedup();
+    match found.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spell(
+    view: &RgbImage,
+    bg: [u8; 3],
+    templates: &[Template],
+    runs: &[(u32, u32)],
+    start: usize,
+    text: String,
+    memo: &mut Vec<Vec<Option<Option<String>>>>,
+    found: &mut Vec<String>,
+) {
+    if start == runs.len() {
+        found.push(text);
+        return;
+    }
+    for end in start..runs.len() {
+        let symbol = memo[start][end]
+            .get_or_insert_with(|| {
+                ink_box(view, bg, runs[start].0, runs[end].1)
+                    .and_then(|b| identify(view, bg, b, templates))
+            })
+            .clone();
+        if let Some(symbol) = symbol {
+            spell(
+                view,
+                bg,
+                templates,
+                runs,
+                end + 1,
+                format!("{text}{symbol}"),
+                memo,
+                found,
+            );
+        }
+    }
+}
+
+fn contrast(p: [u8; 3], bg: [u8; 3]) -> u8 {
+    (0..3).map(|i| p[i].abs_diff(bg[i])).max().unwrap()
+}
+
+// Column runs of ink separated by blank columns, with their ink pixel counts.
+fn runs(view: &RgbImage, bg: [u8; 3]) -> Vec<(u32, u32, u32)> {
+    let counts: Vec<u32> = (0..view.width())
+        .map(|x| {
+            (0..view.height())
+                .filter(|&y| contrast(view.get_pixel(x, y).0, bg) >= INK)
+                .count() as u32
+        })
+        .collect();
+    let mut out: Vec<(u32, u32, u32)> = vec![];
+    for (x, &c) in counts.iter().enumerate() {
+        let x = x as u32;
+        if c == 0 {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.1 + 1 == x => {
+                last.1 = x;
+                last.2 += c;
+            }
+            _ => out.push((x, x, c)),
+        }
+    }
+    out
+}
+
+fn ink_box(view: &RgbImage, bg: [u8; 3], left: u32, right: u32) -> Option<[u32; 4]> {
+    let mut b = [right, view.height(), left, 0];
+    let mut any = false;
+    for x in left..=right {
+        for y in 0..view.height() {
+            if contrast(view.get_pixel(x, y).0, bg) >= INK {
+                any = true;
+                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            }
+        }
+    }
+    (any && b[3] - b[1] >= 7 && b[2] - b[0] >= 3).then_some(b)
+}
+
+fn alpha_box(im: &RgbaImage) -> Option<[u32; 4]> {
+    let mut b = [im.width(), im.height(), 0, 0];
+    let mut any = false;
+    for (x, y, p) in im.enumerate_pixels() {
+        if p[3] >= 10 {
+            any = true;
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+    }
+    any.then_some(b)
+}
+
+fn crop_rgba(im: &RgbaImage, [l, t, r, b]: [u32; 4]) -> RgbaImage {
+    image::imageops::crop_imm(im, l, t, r - l + 1, b - t + 1).to_image()
+}
+
+// Resize in premultiplied space so transparent edges do not bleed colour.
+fn premultiplied(im: &RgbaImage, w: usize, h: usize) -> Vec<u8> {
+    let mut data = im.as_raw().clone();
+    for p in data.as_chunks_mut::<4>().0 {
+        for c in 0..3 {
+            p[c] = (u16::from(p[c]) * u16::from(p[3]) / 255) as u8;
+        }
+    }
+    resize_pixels(&data, im.width() as usize, im.height() as usize, 4, w, h)
+}
+
+fn over(prem: &[u8], bg: [u8; 3]) -> [f32; 3] {
+    let a = f32::from(prem[3]) / 255.0;
+    [0, 1, 2].map(|c| (f32::from(prem[c]) + (1.0 - a) * f32::from(bg[c])).min(255.0))
+}
+
+// Returns the symbol text when one template is clearly closest.
+fn identify(view: &RgbImage, bg: [u8; 3], b: [u32; 4], templates: &[Template]) -> Option<String> {
+    let fine = ranked(view, bg, b, templates);
+    let (d1, best) = *fine.first()?;
+    let d2 = fine
+        .iter()
+        .find(|(_, i)| templates[*i].text != templates[best].text)
+        .map_or(f32::INFINITY, |r| r.0);
+    (d1 <= MAX_DISTANCE && d2 >= d1 * LEAD_RATIO && d2 - d1 >= LEAD_GAP)
+        .then(|| templates[best].text.clone())
+}
+
+#[cfg(test)]
+pub(super) fn closest(
+    view: &RgbImage,
+    bg: [u8; 3],
+    templates: &[Template],
+    label_x: Option<u32>,
+) -> Vec<(String, f32)> {
+    let w = label_x.map_or(view.width(), |x| x.saturating_sub(2));
+    let v = image::imageops::crop_imm(view, 0, 0, w, view.height()).to_image();
+    let runs = runs(&v, bg);
+    let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+        return vec![];
+    };
+    let Some(b) = ink_box(&v, bg, first.0, last.1) else {
+        return vec![];
+    };
+    ranked(&v, bg, b, templates)
+        .into_iter()
+        .take(3)
+        .map(|(d, i)| (templates[i].text.clone(), d))
+        .collect()
+}
+
+// Templates closest to the symbol in `b`, best first: a cheap comparison of
+// all templates, then a careful alignment of the shortlist.
+fn ranked(view: &RgbImage, bg: [u8; 3], b: [u32; 4], templates: &[Template]) -> Vec<(f32, usize)> {
+    let (bw, bh) = (b[2] - b[0] + 1, b[3] - b[1] + 1);
+    let crop = image::imageops::crop_imm(view, b[0], b[1], bw, bh).to_image();
+    let seen: Vec<f32> = resize_pixels(crop.as_raw(), bw as usize, bh as usize, 3, COARSE, COARSE)
+        .into_iter()
+        .map(f32::from)
+        .collect();
+    let bgf = bg.map(f32::from);
+    // A symbol keeps its proportions; a cut or merged shape does not.
+    let aspect = bw as f32 / bh as f32;
+    let mut coarse: Vec<(f32, usize)> = templates
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            let c = t.content;
+            let ratio = aspect / ((c[2] - c[0] + 1) as f32 / (c[3] - c[1] + 1) as f32);
+            (1.0 / MAX_ASPECT_CHANGE..=MAX_ASPECT_CHANGE).contains(&ratio)
+        })
+        .map(|(i, t)| {
+            let mut sum = 0.0;
+            for (px, s) in t
+                .coarse
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(seen.as_chunks::<3>().0)
+            {
+                let a = f32::from(px[3]) / 255.0;
+                for c in 0..3 {
+                    sum += (f32::from(px[c]) + (1.0 - a) * bgf[c] - s[c]).abs();
+                }
+            }
+            (sum / seen.len() as f32, i)
+        })
+        .collect();
+    coarse.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut fine: Vec<(f32, usize)> = coarse
+        .iter()
+        .take(SHORTLIST)
+        .map(|&(_, i)| (aligned(view, bg, b, &templates[i]), i))
+        .collect();
+    fine.sort_by(|a, b| a.0.total_cmp(&b.0));
+    fine
+}
+
+// Smallest mean colour difference over a window around the symbol, trying a
+// few sizes and offsets so sub-pixel placement and edge fading do not matter.
+fn aligned(view: &RgbImage, bg: [u8; 3], b: [u32; 4], t: &Template) -> f32 {
+    let (vw, vh) = (view.width() as i32, view.height() as i32);
+    let win = [
+        (b[0] as i32 - 3).max(0),
+        (b[1] as i32 - 3).max(0),
+        (b[2] as i32 + 3).min(vw - 1),
+        (b[3] as i32 + 3).min(vh - 1),
+    ];
+    let m = (b[2] - b[0] + 1).max(b[3] - b[1] + 1) as i32;
+    let center = (
+        (b[0] + b[2] + 1) as f32 / 2.0,
+        (b[1] + b[3] + 1) as f32 / 2.0,
+    );
+    let content = crop_rgba(&t.image, t.content);
+    let mut best = f32::INFINITY;
+    let mut try_image = |im: &RgbaImage, side: i32| {
+        if side < 4 {
+            return;
+        }
+        let scale = side as f32 / im.width().max(im.height()) as f32;
+        let w = ((im.width() as f32 * scale).round() as usize).max(1);
+        let h = ((im.height() as f32 * scale).round() as usize).max(1);
+        let px = premultiplied(im, w, h);
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let x0 = (center.0 - w as f32 / 2.0).round() as i32 + dx;
+                let y0 = (center.1 - h as f32 / 2.0).round() as i32 + dy;
+                let mut sum = 0.0;
+                let mut n = 0.0;
+                for y in win[1]..=win[3] {
+                    for x in win[0]..=win[2] {
+                        let seen = view.get_pixel(x as u32, y as u32).0;
+                        let (tx, ty) = (x - x0, y - y0);
+                        let drawn = if tx >= 0 && ty >= 0 && (tx as usize) < w && (ty as usize) < h
+                        {
+                            let i = (ty as usize * w + tx as usize) * 4;
+                            over(&px[i..i + 4], bg)
+                        } else {
+                            bg.map(f32::from)
+                        };
+                        for c in 0..3 {
+                            sum += (drawn[c] - f32::from(seen[c])).abs();
+                        }
+                        n += 3.0;
+                    }
+                }
+                best = best.min(sum / n);
+            }
+        }
+    };
+    for side in m - 2..=m + 6 {
+        try_image(&content, side);
+    }
+    if t.cell {
+        // Bundled images are the whole emoji cell; the inked part is a little
+        // smaller than the cell, so the cell is scaled slightly larger.
+        for side in m - 1..=m + 5 {
+            try_image(&t.image, side);
+        }
+    }
+    best
+}
+
+static PRESENTATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\p{Emoji_Presentation}$").unwrap());
+
+/// Text for a code point sequence such as `1F328` or `1F44D_1F3FB`. A single
+/// code point that is text by default gets U+FE0F, as WeChat stores it.
+pub(crate) fn sequence_text(code: &str) -> Option<String> {
+    let chars = code
+        .split('_')
+        .map(|h| u32::from_str_radix(h, 16).ok().and_then(char::from_u32))
+        .collect::<Option<Vec<char>>>()?;
+    let mut text: String = chars.iter().collect();
+    if let [c] = chars.as_slice()
+        && !PRESENTATION.is_match(c.encode_utf8(&mut [0; 4]))
+    {
+        text.push('\u{FE0F}');
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(not(windows))]
+mod sources {
+    pub(super) fn load() -> Vec<super::Template> {
+        vec![]
+    }
+}
+
+#[cfg(windows)]
+mod sources;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    const BG: [u8; 3] = [245, 247, 250];
+
+    // A synthetic 36x36 "emoji": a coloured disc with a mark whose position
+    // and colour distinguish one template from another.
+    fn disc(face: [u8; 3], mark: [u8; 3], mark_at: (u32, u32)) -> RgbaImage {
+        let mut im = RgbaImage::from_pixel(36, 36, Rgba([0, 0, 0, 0]));
+        for (x, y, p) in im.enumerate_pixels_mut() {
+            let (dx, dy) = (x as f32 - 17.5, y as f32 - 17.5);
+            let r = (dx * dx + dy * dy).sqrt();
+            if r <= 16.0 {
+                let a = ((16.0 - r) * 255.0).clamp(0.0, 255.0) as u8;
+                *p = Rgba([
+                    face[0],
+                    face[1],
+                    face[2],
+                    a.max(if r < 15.0 { 255 } else { 0 }),
+                ]);
+            }
+            let (mx, my) = (x as i32 - mark_at.0 as i32, y as i32 - mark_at.1 as i32);
+            if (0..8).contains(&mx) && (0..8).contains(&my) {
+                *p = Rgba([mark[0], mark[1], mark[2], 255]);
+            }
+        }
+        im
+    }
+
+    fn template(text: &str, im: RgbaImage) -> Template {
+        Template::new(text.into(), im, true).unwrap()
+    }
+
+    // Draw templates as WeCom would: scaled to a small cell on the background.
+    fn line(symbols: &[&RgbaImage], cell: u32, offset: f32) -> RgbImage {
+        let gap = 3;
+        let width = 4 + symbols.len() as u32 * (cell + gap) + 4;
+        let mut view = RgbImage::from_pixel(width, cell + 8, image::Rgb(BG));
+        for (i, s) in symbols.iter().enumerate() {
+            // Render at 4x then box-average down for a sub-pixel offset.
+            let big = cell * 4;
+            let scaled =
+                image::imageops::resize(*s, big, big, image::imageops::FilterType::Triangle);
+            let shift = (offset * 4.0).round() as u32;
+            let x0 = 4 + i as u32 * (cell + gap);
+            for y in 0..cell {
+                for x in 0..cell {
+                    let mut acc = [0.0f32; 3];
+                    for sy in 0..4 {
+                        for sx in 0..4 {
+                            let (bx, by) = (
+                                (x * 4 + sx).saturating_sub(shift),
+                                (y * 4 + sy).saturating_sub(shift),
+                            );
+                            let p = scaled.get_pixel(bx.min(big - 1), by.min(big - 1)).0;
+                            let a = f32::from(p[3]) / 255.0;
+                            for c in 0..3 {
+                                acc[c] += f32::from(p[c]) * a + f32::from(BG[c]) * (1.0 - a);
+                            }
+                        }
+                    }
+                    view.put_pixel(
+                        x0 + x,
+                        4 + y,
+                        image::Rgb(acc.map(|v| (v / 16.0).round() as u8)),
+                    );
+                }
+            }
+        }
+        view
+    }
+
+    fn set() -> (Vec<Template>, RgbaImage, RgbaImage) {
+        let snow = disc([205, 215, 230], [120, 190, 240], (10, 22));
+        let sun = disc([250, 200, 40], [200, 60, 30], (20, 8));
+        let templates = vec![
+            template("🌨\u{fe0f}", snow.clone()),
+            template("🌞", sun.clone()),
+            template("🔵", disc([40, 110, 230], [40, 110, 230], (0, 0))),
+        ];
+        (templates, snow, sun)
+    }
+
+    #[test]
+    fn aa_039_emoji_nickname_is_read_despite_sub_pixel_differences() {
+        let (templates, snow, sun) = set();
+        for offset in [0.0, 0.25, 0.5] {
+            let view = line(&[&snow], 22, offset);
+            assert_eq!(read(&view, BG, &templates).as_deref(), Some("🌨\u{fe0f}"));
+        }
+        let view = line(&[&sun, &snow], 22, 0.25);
+        assert_eq!(read(&view, BG, &templates).as_deref(), Some("🌞🌨\u{fe0f}"));
+    }
+
+    #[test]
+    fn aa_039_unknown_close_cut_or_missing_symbols_fall_back() {
+        let (templates, snow, sun) = set();
+        // Not in the set at all.
+        let heart = disc([230, 40, 120], [255, 255, 255], (14, 14));
+        assert_eq!(read(&line(&[&heart], 22, 0.0), BG, &templates), None);
+        // One symbol known, one unknown: the whole nickname falls back.
+        assert_eq!(read(&line(&[&snow, &heart], 22, 0.0), BG, &templates), None);
+        // Two templates that differ only invisibly at this size are ambiguous.
+        let mut twin = snow.clone();
+        twin.put_pixel(35, 0, Rgba([0, 0, 0, 40]));
+        let close = vec![
+            template("🌨\u{fe0f}", snow.clone()),
+            template("🌧\u{fe0f}", twin),
+        ];
+        assert_eq!(read(&line(&[&snow], 22, 0.0), BG, &close), None);
+        // A symbol cut in half by the frame edge.
+        let full = line(&[&sun], 22, 0.0);
+        let half = image::imageops::crop_imm(&full, 0, 0, 4 + 11, full.height()).to_image();
+        assert_eq!(read(&half, BG, &templates), None);
+        // A small mark beside the symbol ("🌨️.") is part of the name and cannot
+        // be read, so the name is not reduced to the emoji alone.
+        let mut dotted = line(&[&snow], 22, 0.0);
+        for (x, y) in [(28, 24), (29, 24), (28, 25), (29, 25)] {
+            dotted.put_pixel(x, y, image::Rgb([90, 90, 90]));
+        }
+        assert_eq!(read(&dotted, BG, &templates), None);
+        // No templates available (no WeCom, no font).
+        assert_eq!(read(&line(&[&snow], 22, 0.0), BG, &[]), None);
+    }
+
+    #[test]
+    fn aa_039_emoji_names_are_exact_keys_not_unread_names() {
+        use crate::cursor::fingerprint::{
+            exact_unicode_name_key, name_similarity, norm_name, read_name,
+        };
+        // OCR symbols alone still do not count as a read nickname.
+        assert!(!read_name("🌨\u{fe0f}"));
+        assert_eq!(norm_name("🌨\u{fe0f}"), "🌨");
+        assert_eq!(norm_name(" 🌨 "), norm_name("🌨\u{fe0f}"));
+        assert_ne!(norm_name("🌨\u{fe0f}"), norm_name("🌧\u{fe0f}"));
+        assert_ne!(norm_name("🌨\u{fe0f}"), norm_name(""));
+        assert!(exact_unicode_name_key(&norm_name("🌨\u{fe0f}")));
+        assert_eq!(
+            name_similarity(&norm_name("🌨\u{fe0f}"), &norm_name("🌧\u{fe0f}")),
+            0.0
+        );
+        assert_eq!(norm_name("☆"), "☆");
+        // Emoji outside the "other symbol" category are exact keys too.
+        for (a, b) in [
+            ("‼\u{fe0f}", "⁉\u{fe0f}"),
+            ("#\u{fe0f}\u{20e3}", "*\u{fe0f}\u{20e3}"),
+            ("↔\u{fe0f}", "〰\u{fe0f}"),
+        ] {
+            assert!(
+                !norm_name(a).is_empty() && norm_name(a) != norm_name(b),
+                "{a}"
+            );
+        }
+        // Punctuation-only OCR noise is still an unread name.
+        assert_eq!(norm_name("."), "");
+        assert_eq!(norm_name("·"), "");
+        // Existing keys are unchanged.
+        assert_eq!(norm_name("可乐导演"), "可乐导演");
+        assert_eq!(norm_name("π"), "π");
+        assert_eq!(norm_name("B."), "b");
+    }
+
+    #[test]
+    fn aa_039_text_default_symbols_get_emoji_presentation() {
+        assert_eq!(sequence_text("1F328").as_deref(), Some("🌨\u{fe0f}"));
+        assert_eq!(sequence_text("1F600").as_deref(), Some("😀"));
+        assert_eq!(sequence_text("1F44D_1F3FB").as_deref(), Some("👍🏻"));
+        assert_eq!(sequence_text("ZZ"), None);
+    }
+}
