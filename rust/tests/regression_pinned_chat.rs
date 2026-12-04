@@ -162,3 +162,83 @@ fn v4_cache_matched_strip_preserves_only_its_former_text_boundary() {
         None
     );
 }
+
+#[test]
+fn fs_read_022_bordered_record_card_reads_title_first_on_every_view() {
+    use answer_autopilot::cursor::fingerprint::text_key;
+
+    let background = [245, 247, 250];
+    let layout = Layout {
+        chat: Rect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 200,
+        },
+        header: Rect::default(),
+        sidebar: Rect::default(),
+        composer: Rect::default(),
+        background,
+    };
+    // WeCom 5.0 card: white fill and a 1-px border whose blue channel is 11 off the background,
+    // so the two side borders count as ink and join the title and preview lines into one band.
+    let mut frame = RgbImage::from_pixel(400, 200, Rgb(background));
+    let (l, t, r, b) = (16, 30, 330, 140);
+    for y in t..=b {
+        for x in l..=r {
+            let corner = (x - l).min(r - x) + (y - t).min(b - y) < 3;
+            if corner {
+                continue;
+            }
+            let edge = x == l || x == r || y == t || y == b;
+            let colour = if edge {
+                [237, 238, 239]
+            } else {
+                [255, 255, 255]
+            };
+            frame.put_pixel(x, y, Rgb(colour));
+        }
+    }
+    let lines = [
+        (42, "助教甲的聊天记录", [40, 40, 40]),
+        (66, "助教甲:[图片]", [169, 172, 175]),
+        (88, "助教甲:[图片]", [169, 172, 175]),
+        (110, "助教甲:老师，这两篇...", [169, 172, 175]),
+    ];
+    for (top, _, ink) in lines {
+        for y in top + 2..top + 13 {
+            for x in 32..200 {
+                if x % 3 != 0 {
+                    frame.put_pixel(x, y, Rgb(ink));
+                }
+            }
+        }
+    }
+    // OCR boxes jitter by a pixel between reads: the title may start just left or just right of
+    // the preview lines. Both views must give the same card, title first.
+    let read = |title_x: i32| {
+        let rows: Vec<Row> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, &(top, text, _))| {
+                let x = if i == 0 { title_x } else { 31 };
+                let top = top as i32;
+                ([x, top, 200, top + 15], text.to_string(), 0.98)
+            })
+            .collect();
+        parse_rows(&frame, &layout, &rows, &mut |_| None, None, 0).unwrap()
+    };
+    let expected = "助教甲的聊天记录\n助教甲:[图片]\n助教甲:[图片]\n助教甲:老师，这两篇...";
+    for title_x in [30, 32] {
+        let messages = read(title_x).messages;
+        assert_eq!(messages.len(), 1, "title at x={title_x}");
+        let card = &messages[0];
+        assert_eq!(
+            (card.kind, card.side),
+            ("record", "left"),
+            "title at x={title_x}"
+        );
+        assert_eq!(card.text, expected, "title at x={title_x}");
+        assert_eq!(text_key(&card.text), text_key(expected));
+    }
+}

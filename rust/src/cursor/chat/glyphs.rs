@@ -101,13 +101,12 @@ pub(super) fn record(
     rows: &[Row],
 ) -> Option<(usize, i32, i32, String)> {
     let (top, bottom) = bands[index];
-    let mut inside = between(rows, top - 3, bottom + 3);
-    inside.sort_by_key(|r| r.0[0]);
-    let title = inside.iter().map(|r| r.1.as_str()).collect::<String>();
-    let title = title.trim();
-    if inside.is_empty()
-        || !(title.ends_with("的聊天记录") || title == "聊天记录")
-        || bg.iter().all(|&v| v > 251)
+    let inside = between(rows, top - 3, bottom + 3);
+    // A card's faint border can join its title and preview lines into one band, so the band is
+    // read line by line from the top: the first line is the title (AA-044).
+    let mut lines = card_lines(&inside);
+    let title = lines.first()?.as_str();
+    if !(title.ends_with("的聊天记录") || title == "聊天记录") || bg.iter().all(|&v| v > 251)
     {
         return None;
     }
@@ -125,27 +124,43 @@ pub(super) fn record(
     if !white(top, bottom) {
         return None;
     }
-    let mut lines = vec![title.to_string()];
     let mut last = index;
     for (j, &(t, b)) in bands.iter().enumerate().skip(index + 1) {
         if t - bands[last].1 > 30 || !white(t, b) {
             break;
         }
-        let mut line = between(rows, t - 3, b + 3);
+        let line = between(rows, t - 3, b + 3);
         if !line.is_empty() {
-            line.sort_by_key(|r| r.0[0]);
-            lines.push(
-                line.iter()
-                    .map(|r| r.1.as_str())
-                    .collect::<String>()
-                    .trim()
-                    .to_string(),
-            );
+            lines.extend(card_lines(&line));
             right = right.max(line.iter().map(|r| r.0[2]).max().unwrap());
         }
         last = j;
     }
     Some((last, l, right, lines.join("\n")))
+}
+/// Text of each visual line, top to bottom, with the pieces of a line read left to right.
+fn card_lines(rows: &[Row]) -> Vec<String> {
+    let mut rows = rows.iter().collect::<Vec<_>>();
+    rows.sort_by_key(|r| (r.0[1], r.0[0]));
+    let mut lines: Vec<(i32, Vec<&Row>)> = vec![];
+    for r in rows {
+        match lines.last_mut() {
+            Some((y, line)) if r.0[1] - *y <= 8 => line.push(r),
+            _ => lines.push((r.0[1], vec![r])),
+        }
+    }
+    lines
+        .into_iter()
+        .map(|(_, mut line)| {
+            line.sort_by_key(|r| r.0[0]);
+            line.iter()
+                .map(|r| r.1.as_str())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 pub(super) fn emojis(
     im: &RgbImage,

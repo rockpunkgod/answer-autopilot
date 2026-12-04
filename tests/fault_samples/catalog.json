@@ -1055,6 +1055,16 @@
       "historical_ref": "AA-039 第399单，合成表情图；真实昵称裁图只在本机核对，不入库"
     },
     {
+      "case_id": "FS-READ-022",
+      "domain": "reading",
+      "title": "带细边框的转发聊天记录卡片按行从上读，标题在首行，每次读屏都识别为同一张卡片",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_chat",
+      "test_name": "fs_read_022_bordered_record_card_reads_title_first_on_every_view",
+      "historical_ref": "AA-044 测试群第449单，合成卡片图；真实读屏截图只在本机核对，不入库"
+    },
+    {
       "case_id": "FS-TICKET-026",
       "domain": "ticket",
       "title": "明确非写作请求不从同页印刷标题推断作文补稿",
