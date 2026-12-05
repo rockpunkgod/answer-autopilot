@@ -157,3 +157,70 @@ fn fs_ticket_017_typo_correction_after_a_delivered_answer_is_a_follow_up() {
         "new photo must not be treated as an old follow-up"
     );
 }
+
+/// The local model reads "47这题正确答案是A" as an answer the student already has, as it did
+/// for ticket 471, and keeps only 34.
+struct SkipsStatedKey;
+impl LocalModel for SkipsStatedKey {
+    fn model(&self) -> &str {
+        "offline"
+    }
+    fn chat(
+        &self,
+        body: &Value,
+        _: Option<Duration>,
+        _: Option<Duration>,
+    ) -> Result<Value, String> {
+        let candidates =
+            &body["format"]["properties"]["number_status"]["items"]["properties"]["n"]["enum"];
+        let status = candidates
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|n| json!({"n":n,"status":if n == 34 {"explain"} else {"skip"}}))
+            .collect::<Vec<_>>();
+        let response = json!({"number_status":status,"ack_only":false,"writing":false,
+            "find_wrong":false,"knows_result":true,"asks_meaning":false});
+        Ok(json!({"done":true,"message":{"content": response.to_string()}}))
+    }
+}
+
+#[test]
+fn fs_ticket_027_stated_correct_answer_is_explained_not_skipped() {
+    // AA-049, ticket 471.
+    let q = |words: &[&str]| {
+        json!({"parts": words.iter().enumerate().map(|(i, w)|
+            json!({"id": i + 1, "kind": "text", "role": "student", "text": w})).collect::<Vec<_>>()})
+    };
+    let read = |q: &Value, previous: &Value| {
+        answer_autopilot::local_intent::reading::read_request(
+            q,
+            &SkipsStatedKey,
+            previous,
+            &Default::default(),
+            None,
+        )
+        .unwrap()
+    };
+    let asked = q(&["47这题正确答案是A", "老师还要讲一下34题"]);
+    let first = read(&asked, &Value::Null);
+    assert_eq!(first["explain"], json!([34, 47]), "{first}");
+    assert_eq!(first["skip"], json!([]), "{first}");
+    assert!(first.get("scoped_skip").is_none(), "{first}");
+    // A reading cached before this fix gets the same correction when it is reused.
+    let mut old = first.clone();
+    old["explain"] = json!([34]);
+    old["skip"] = json!([47]);
+    let again = read(&asked, &old);
+    assert_eq!(again["reused"], true);
+    assert_eq!(again["explain"], json!([34, 47]), "{again}");
+    // The student can still say a stated answer needs no explanation.
+    let declined = read(&q(&["47答案是A，这题不用讲了", "讲一下34题"]), &Value::Null);
+    assert_eq!(declined["skip"], json!([47]), "{declined}");
+    // Only the number in the clause that names the answer is forced; one the student says
+    // is understood stays skipped.
+    let mixed = read(&q(&["33我都懂了，47这题正确答案是A"]), &Value::Null);
+    assert_eq!(mixed["explain"], json!([47]), "{mixed}");
+    assert_eq!(mixed["skip"], json!([33]), "{mixed}");
+    assert_eq!(mixed["material_study_only"], false);
+}

@@ -80,3 +80,21 @@ fn fs_ticket_014_writing_followup_distinguishes_guidance_from_missing_draft() {
         assert_eq!(tasks[0]["images"], json!([1, 2]));
     }
 }
+
+#[test]
+fn fs_ticket_029_draft_cut_at_the_page_edge_asks_for_the_next_page() {
+    // AA-051, ticket 462: the essay continued on the second sheet, but the reply said the
+    // student had stopped after the opening and placed it in the lowest band.
+    use answer_autopilot::model_prompts::AnswerPrompts;
+    let empty = tempfile::tempdir().unwrap();
+    let mut prompts = AnswerPrompts::new(empty.path().into(), empty.path().into());
+    for kind in ["应用文", "读后续写"] {
+        let system = prompts.answer_system(kind, "").unwrap();
+        assert!(
+            system.contains("习作写到照片或答题区底边就断开")
+                && system.contains("已有后续页就接着读完再评")
+                && system.contains("不给档次和分数，请学生把后面那一页也发来"),
+            "{kind}"
+        );
+    }
+}

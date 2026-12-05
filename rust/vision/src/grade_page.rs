@@ -54,6 +54,12 @@ pub(crate) fn retryable(error: &str) -> bool {
             .and_then(|v| v.parse::<u16>().ok())
             .is_some_and(|c| c >= 500 || matches!(c, 408 | 425 | 429))
 }
+/// A page without printed numbers gives unnumbered rows every time, so such a reply is asked
+/// once more and then treated as final; a one-off reply that merely left the numbers out still
+/// gets its retry (AA-046).
+pub(crate) fn unnumbered_once(error: &str, attempt: u64) -> bool {
+    error == "U2_UNNUMBERED_ITEMS" && attempt < 2
+}
 pub(crate) fn lock_for(path: &Path) -> Arc<Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
         LazyLock::new(Default::default);
@@ -477,7 +483,8 @@ impl Grader<'_> {
         };
         if let Err(e) = prepare(&mut row) {
             let error = e.to_string();
-            let transient = retryable(&error);
+            let transient =
+                retryable(&error) || unnumbered_once(&error, row["attempt"].as_u64().unwrap_or(0));
             let exhausted = row["attempt"].as_u64().unwrap_or(0) >= self.max_attempts.max(1);
             extend(
                 &mut row,
@@ -488,5 +495,28 @@ impl Grader<'_> {
             }
         }
         row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{retryable, unnumbered_once};
+
+    /// Asking U2 again cannot add numbers a page never printed, so an unnumbered reply gets one
+    /// more try and then stands (AA-046); broken or interrupted replies are retried as before.
+    #[test]
+    fn fs_vision_029_unnumbered_rows_are_retried_once() {
+        assert!(!retryable("U2_UNNUMBERED_ITEMS"));
+        assert!(unnumbered_once("U2_UNNUMBERED_ITEMS", 1));
+        assert!(!unnumbered_once("U2_UNNUMBERED_ITEMS", 2));
+        assert!(!unnumbered_once("U2_INVALID_ITEMS", 1));
+        for error in [
+            "U2_INVALID_ITEMS",
+            "U2_INVALID_JSON",
+            "U2_INCOMPLETE_STREAM",
+            "HTTP_503",
+        ] {
+            assert!(retryable(error), "{error}");
+        }
     }
 }

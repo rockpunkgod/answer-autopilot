@@ -621,6 +621,7 @@ impl Planner<'_> {
             }
             sources.extend(associate(&selected(&tasks)));
         }
+        gap::complete_option_banks(&mut tasks, catalog, &q["id"]);
         let kind = tasks.first().map_or(kind, |t| s(&t["type"]));
         let missing = !is_writing(kind)
             && kind != "客观题方法"

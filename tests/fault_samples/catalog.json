@@ -1075,6 +1075,63 @@
       "historical_ref": "AA-045 测试群第450单失败时未留截图，合成噪声页"
     },
     {
+      "case_id": "FS-READ-024",
+      "domain": "reading",
+      "title": "有置顶通知的群往回翻页时，同一张照片在各屏重新绘制或被屏幕边缘截断仍只记一次",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_sequence",
+      "test_name": "fs_read_024_pinned_scroll_keeps_one_copy_of_each_photo",
+      "historical_ref": "AA-047 第465单 5 张照片入库 29 条，合成滚动画面；真实读屏帧只在本机核对，不入库"
+    },
+    {
+      "case_id": "FS-VERIFY-017",
+      "domain": "verification",
+      "title": "写作题汇总只有标签加分数或“无”时记为无题号答案，不报格式无法识别",
+      "reproducible_offline": true,
+      "suite": "regression_gap_review",
+      "test_name": "fs_verify_017_writing_summary_without_numbers_is_not_a_format_error",
+      "historical_ref": "AA-048 第462、463、465、468单，合成作文汇总"
+    },
+    {
+      "case_id": "FS-VERIFY-018",
+      "domain": "verification",
+      "title": "汇总核对不把别题号后的选项、选项描述当结论，认可“可以成立”和“两可”",
+      "reproducible_offline": true,
+      "suite": "regression_gap_review",
+      "test_name": "fs_verify_018_described_or_other_numbered_options_are_not_conclusions",
+      "historical_ref": "AA-048 第458、467、471单，合成讲解"
+    },
+    {
+      "case_id": "FS-TICKET-027",
+      "domain": "ticket",
+      "title": "学生给出某题正确选项时该题列入讲解，不被本地解析跳过，缓存复用同样纠正，明说不用讲的仍跳过",
+      "reproducible_offline": true,
+      "suite": "regression_followup_correction",
+      "test_name": "fs_ticket_027_stated_correct_answer_is_explained_not_skipped",
+      "historical_ref": "AA-049 第471单“47这题正确答案是A”被跳过，合成本地解析回包"
+    },
+    {
+      "case_id": "FS-TICKET-028",
+      "domain": "ticket",
+      "title": "七选五选项缺的字母恰好在本单唯一一张后续照片开头时并入该题；多张可选、他单照片或选项齐全时不动",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::gap::option_bank_tests::fs_ticket_028_option_on_the_next_photo_joins_the_seven_from_five_task",
+      "historical_ref": "AA-050 第469单 G 选项在下一张图最上方，合成照片文字"
+    },
+    {
+      "case_id": "FS-TICKET-029",
+      "domain": "ticket",
+      "title": "作文讲评提示：习作写到照片或答题区底边断开时不判没写完、不给档次，先请补发下一页",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_writing_planning",
+      "test_name": "fs_ticket_029_draft_cut_at_the_page_edge_asks_for_the_next_page",
+      "historical_ref": "AA-051 第462单作文续在第二张纸却被判只写开头、0-3分"
+    },
+    {
       "case_id": "FS-TICKET-026",
       "domain": "ticket",
       "title": "明确非写作请求不从同页印刷标题推断作文补稿",
@@ -1096,6 +1153,27 @@
       "evidence_gap": "仅有错误码，没有原始 U2 回包，无法确认真实错误是否属于可保留有效行的情况。"
     },
     {
+      "case_id": "FS-VISION-028",
+      "domain": "vision_text",
+      "title": "U2 回包每条都没有题号时报单独的无题号错误，带格式异常行时仍按原错误处理，有题号的行照常保留",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "grading::tests::fs_vision_028_unnumbered_rows_are_their_own_failure",
+      "historical_ref": "AA-046 第453单讲义截图两处空都没印题号，合成回包",
+      "evidence_gap": "原始 U2 回包未保存，“每条都没有题号”由错误码、代码与原图推断，未直接看到回包。"
+    },
+    {
+      "case_id": "FS-VISION-029",
+      "domain": "vision_text",
+      "title": "无题号错误只再试一次看图，其他格式异常、断流和服务端错误照常重试",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "grade_page::tests::fs_vision_029_unnumbered_rows_are_retried_once",
+      "historical_ref": "AA-046 第453单重试约 30 次、等待 186 秒"
+    },
+    {
       "case_id": "FS-VERIFY-012",
       "domain": "verification",
       "title": "汇总核对识别中文序数并区分明确排除的另一个填词",
@@ -1103,6 +1181,15 @@
       "suite": "regression_gap_review",
       "test_name": "fs_verify_gap_chinese_ordinals_and_contrasted_fill_word",
       "historical_ref": "AA-042 第398、418单，合成序数和填空"
+    },
+    {
+      "case_id": "FS-VERIFY-016",
+      "domain": "verification",
+      "title": "汇总里唯一一处没印题号的空按整段讲解核对填词，多处无题号仍报格式无法识别",
+      "reproducible_offline": true,
+      "suite": "regression_gap_review",
+      "test_name": "fs_verify_016_single_unnumbered_blank_is_checked",
+      "historical_ref": "AA-046 第453单，合成讲义空与讲解"
     },
     {
       "case_id": "FS-VERIFY-013",

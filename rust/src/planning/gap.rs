@@ -437,3 +437,141 @@ pub fn place(tasks: &[Value], named: &BTreeSet<u32>, sections: &[Section]) -> Ve
     }
     result
 }
+
+/// Option letters that begin a line ("√ G. People come…"), optionally within the first lines only.
+fn option_letters(text: &str, first_lines: Option<usize>) -> BTreeSet<char> {
+    static LINE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*[√✓]?\s*([A-G])\s*[.．、]\s*\S").unwrap());
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(first_lines.unwrap_or(usize::MAX))
+        .filter_map(|l| LINE.captures(l))
+        .filter_map(|c| c[1].chars().next())
+        .collect()
+}
+/// A seven-from-five option bank whose last option starts the next photo of the same ticket
+/// ("G选项在下一张图的最上方"). When the task's photos show at least four option letters but
+/// lack one or two, and exactly one later photo of this ticket begins with exactly those
+/// letters, that photo joins the task (AA-050, ticket 469).
+pub fn complete_option_banks(tasks: &mut [Value], catalog: &[Value], ticket: &Value) {
+    for t in tasks.iter_mut().filter(|t| t["type"] == "七选五") {
+        let own = images(t);
+        let Some(&last) = own.iter().max() else {
+            continue;
+        };
+        let have: BTreeSet<char> = catalog
+            .iter()
+            .filter(|p| p["image_number"].as_i64().is_some_and(|n| own.contains(&n)))
+            .flat_map(|p| option_letters(s(&p["text"]), None))
+            .collect();
+        let missing: BTreeSet<char> = ('A'..='G').filter(|c| !have.contains(c)).collect();
+        // Only the last options can run onto the next photo.
+        if have.len() < 4
+            || missing.is_empty()
+            || missing.len() > 2
+            || missing.first() <= have.last()
+        {
+            continue;
+        }
+        let found = catalog
+            .iter()
+            .filter(|p| !ticket.is_null() && p["question_id"] == *ticket)
+            .filter_map(|p| Some((p["image_number"].as_i64()?, p)))
+            .filter(|(n, p)| {
+                *n > last && missing.is_subset(&option_letters(s(&p["text"]), Some(3)))
+            })
+            .map(|(n, _)| n)
+            .collect::<BTreeSet<_>>();
+        if let [n] = found.iter().collect::<Vec<_>>().as_slice()
+            && let Some(list) = t["images"].as_array_mut()
+        {
+            list.push((**n).into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod option_bank_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn photo(n: i64, ticket: i64, text: &str) -> Value {
+        json!({"image_number": n, "question_id": ticket, "text": text})
+    }
+    fn bank(extra: &[Value]) -> Vec<Value> {
+        let mut catalog = vec![
+            photo(
+                17,
+                469,
+                "√A. But something felt off.\nB. Ren's story is not unique.\nC. They remove barriers between friends.",
+            ),
+            photo(
+                18,
+                469,
+                "D. They lower the pressure of socializing.\nE. Connection is more available than we think.\nF. What began in apartments quickly outgrew them.\n使用时间： G. People come",
+            ),
+            photo(19, 469, "2026年12月5日上午\n使用时间： G. People come"),
+        ];
+        catalog.extend_from_slice(extra);
+        catalog
+    }
+    fn tasks() -> Vec<Value> {
+        vec![
+            json!({"type":"七选五","targets":"37,39","images":[17,18]}),
+            json!({"type":"完形填空","targets":"47","images":[20]}),
+        ]
+    }
+
+    #[test]
+    fn fs_ticket_028_option_on_the_next_photo_joins_the_seven_from_five_task() {
+        // AA-050, ticket 469: G sits at the top of the cloze photo.
+        let next = photo(
+            20,
+            469,
+            "2月5日上午 组编人\nälit\n√ G. People come to these gatherings mainly to escape loneliness\n第三部分 语言运用",
+        );
+        let mut found = tasks();
+        complete_option_banks(&mut found, &bank(std::slice::from_ref(&next)), &json!(469));
+        assert_eq!(found[0]["images"], json!([17, 18, 20]));
+        assert_eq!(found[1]["images"], json!([20]));
+        // Two later photos that could hold G: nothing is guessed.
+        let mut twice = tasks();
+        let again = photo(
+            21,
+            469,
+            "G. People come to these gatherings mainly to escape loneliness",
+        );
+        complete_option_banks(&mut twice, &bank(&[next.clone(), again]), &json!(469));
+        assert_eq!(twice[0]["images"], json!([17, 18]));
+        // A photo from another ticket is never pulled in.
+        let mut other = tasks();
+        let old = photo(
+            20,
+            461,
+            "G. People come to these gatherings mainly to escape loneliness",
+        );
+        complete_option_banks(&mut other, &bank(&[old]), &json!(469));
+        assert_eq!(other[0]["images"], json!([17, 18]));
+        // Leading letters missing from the task come from an earlier page, never from a
+        // later reading page that happens to start with "A. … B. …".
+        let mut leading = tasks();
+        let tail = vec![
+            photo(17, 469, "C. c\nD. d\nE. e\nF. f\nG. g"),
+            photo(
+                20,
+                469,
+                "A. Greater safety.\nB. Lower cost.\nC. Wider coverage.",
+            ),
+        ];
+        complete_option_banks(&mut leading, &tail, &json!(469));
+        assert_eq!(leading[0]["images"], json!([17, 18]));
+        // A bank that already shows every option is left alone.
+        let mut whole = tasks();
+        let full = vec![
+            photo(17, 469, "A. a\nB. b\nC. c\nD. d\nE. e\nF. f\nG. g"),
+            next,
+        ];
+        complete_option_banks(&mut whole, &full, &json!(469));
+        assert_eq!(whole[0]["images"], json!([17, 18]));
+    }
+}

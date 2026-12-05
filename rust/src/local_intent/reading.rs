@@ -19,6 +19,73 @@ const FLAGS: [&str; 5] = [
     "asks_meaning",
 ];
 const ROLES: [&str; 3] = ["writing", "grammar", "refers_to_example"];
+static STATED_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:正确)?答案(?:应该|应)?(?:是|为|选)\s*[A-Ga-g](?:[^A-Za-z]|$)|(?:应该|应)选\s*[A-Ga-g](?:[^A-Za-z]|$)|选\s*[A-Ga-g]\s*才(?:对|是对的)").unwrap()
+});
+static DECLINED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"不用(?:再)?(?:讲|解释|看)|(?:已经|我|都)+(?:懂|会|明白)了|没问题了").unwrap()
+});
+/// A number the student pairs with the correct option in the same clause ("47这题正确答案是A")
+/// asks for that answer to be explained, or disputes the one already given; it is not skipped
+/// unless the student says that question is understood (AA-049, ticket 471).
+fn stated_keys(messages: &[&str], settled: &BTreeSet<u32>) -> Result<BTreeSet<u32>, String> {
+    let mut keyed = BTreeSet::new();
+    let sentences = messages
+        .iter()
+        .flat_map(|m| m.split(['。', '！', '？', '!', '?', '；', ';', '\n']));
+    for sentence in sentences {
+        let mut last = BTreeSet::new();
+        for clause in sentence.split(['，', ',']) {
+            let found = numbers(clause)?;
+            if DECLINED.is_match(clause) {
+                // "47答案是A，这题不用讲了": a decline without its own number takes back the
+                // clause just before it.
+                if found.is_empty() {
+                    keyed.retain(|n| !last.contains(n));
+                }
+                last.clear();
+            } else if STATED_KEY.is_match(clause) {
+                keyed.extend(found.iter().copied());
+                last = found;
+            }
+        }
+    }
+    keyed.retain(|n| !settled.contains(n));
+    Ok(keyed)
+}
+fn explain_stated(out: &mut Value, keyed: &BTreeSet<u32>) {
+    if keyed.is_empty() {
+        return;
+    }
+    let read = |key: &str| -> BTreeSet<u32> {
+        items(&out[key])
+            .iter()
+            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect()
+    };
+    let mut explain = read("explain");
+    explain.extend(keyed);
+    let skip: BTreeSet<u32> = read("skip").difference(keyed).copied().collect();
+    out["explain"] = json!(explain);
+    out["skip"] = json!(skip);
+    out["material_study_only"] = false.into();
+    if let Some(scoped) = out
+        .get_mut("scoped_skip")
+        .and_then(|v| v.get_mut("numbers"))
+        .and_then(Value::as_array_mut)
+    {
+        scoped.retain(|v| {
+            !v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .is_some_and(|n| keyed.contains(&n))
+        });
+        if scoped.is_empty()
+            && let Some(o) = out.as_object_mut()
+        {
+            o.remove("scoped_skip");
+        }
+    }
+}
 fn fields(names: &[&str]) -> Map<String, Value> {
     names
         .iter()
@@ -178,6 +245,7 @@ pub fn read_request(
         inputs["number_check"] = json!([UNDERSTOOD, clause, settled]);
     }
     let hash = digest(inputs);
+    let keyed = stated_keys(&word_parts, &settled)?;
     if previous["input_sha256"] == hash {
         let mut answer = previous.clone();
         answer["reused"] = true.into();
@@ -185,6 +253,7 @@ pub fn read_request(
             && !direct_question(words)
             && !corrects_own_words(words))
         .into();
+        explain_stated(&mut answer, &keyed);
         return Ok(answer);
     }
     let mut props = Map::new();
@@ -326,5 +395,6 @@ pub fn read_request(
     if !scoped.is_empty() && PASSAGE.is_match(clause) {
         out["scoped_skip"] = json!({"numbers":scoped,"words":clause});
     }
+    explain_stated(&mut out, &keyed);
     Ok(out)
 }

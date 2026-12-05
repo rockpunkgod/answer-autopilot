@@ -267,3 +267,47 @@ fn first_view_recovers_only_the_selected_photo_author_or_preserves_it_unattribut
         assert_eq!(selected[0].name(), messages[0].name());
     }
 }
+
+#[test]
+fn fs_read_024_pinned_scroll_keeps_one_copy_of_each_photo() {
+    // AA-047, ticket 465: in a group with a pinned notice, scrolling back drew each photo again
+    // a pixel differently, and a photo cut by the screen edge never matched its whole copy, so
+    // every screen added the same photos once more.
+    let photo = |world_y: i32, height: i32, start: i32, hash: &str| {
+        let mut m = message(world_y, start, "", "Θ");
+        m.kind = "image";
+        m.fingerprint = hash.repeat(32);
+        m.thumb = Some(RgbImage::from_pixel(48, 24, Rgb([42, 63, 84])));
+        m.bounds[3] = m.bounds[1] + height;
+        m
+    };
+    let bottom = frame(40);
+    let first = wrap_viewport(
+        vec![
+            photo(60, 30, 40, "10011010"),
+            photo(125, 40, 40, "01100110"),
+        ],
+        0,
+        (&bottom, CHAT, VISIBLE),
+    );
+    let older = |first_photo_hash: &str| {
+        let mut up = frame(20);
+        up.put_pixel(10, 70, Rgb([1, 2, 3]));
+        let mut cut = photo(125, 40, 20, "01100111");
+        cut.bounds[3] = 159;
+        cut.cut = true;
+        let (rows, delta) = history_page(
+            vec![photo(60, 30, 20, first_photo_hash), cut],
+            1,
+            (&bottom, CHAT, VISIBLE),
+            (&up, CHAT, VISIBLE),
+        );
+        assert_eq!(delta, Some(20));
+        join(rows, &first, delta)
+    };
+    let joined = older("10011010");
+    assert_eq!(joined.len(), 2, "each photo once");
+    assert!(joined.iter().all(|m| m.kind == "image" && !m.cut));
+    // A different picture in the same slot is not taken for the earlier photo.
+    assert!(older("01010101").len() > 2);
+}

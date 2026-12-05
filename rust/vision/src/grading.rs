@@ -114,13 +114,14 @@ pub fn parse(content: &str) -> Result<Value, &'static str> {
         .as_array()
         .ok_or("U2_INVALID_MATERIALS")?;
     let mut materials = Vec::new();
-    let (mut valid, mut invalid) = (0, 0);
+    let (mut valid, mut invalid, mut malformed) = (0, 0, 0);
     for group in source {
         let records = group["items"].as_array().ok_or("U2_INVALID_MATERIALS")?;
         let mut normalized = Vec::new();
         for record in records {
             let Some(map) = record.as_object() else {
                 invalid += 1;
+                malformed += 1;
                 continue;
             };
             if fallback_string(&record["number"]).trim().is_empty() {
@@ -147,8 +148,14 @@ pub fn parse(content: &str) -> Result<Value, &'static str> {
     }
     // A bad row must not erase the other clearly numbered rows of the photo. A response
     // with only invalid rows is still a failed reading, not evidence of an empty worksheet.
+    // When every row is well formed but none has a number, the page has no printed numbers
+    // and the prompt forbids inventing them, so asking again cannot help (AA-046).
     if invalid > 0 && valid == 0 {
-        return Err("U2_INVALID_ITEMS");
+        return Err(if malformed == 0 {
+            "U2_UNNUMBERED_ITEMS"
+        } else {
+            "U2_INVALID_ITEMS"
+        });
     }
     let mut result = json!({"materials":materials,"note":capped(fallback_string(&value["note"]).trim(),300)});
     if invalid > 0 {
@@ -850,6 +857,24 @@ mod tests {
         assert!(parse(r#"{"materials":[{"items":[null,{"number":""}]}]}"#).is_err());
         let empty = parse(r#"{"materials":[],"note":""}"#).unwrap();
         assert!(numbers(&empty).is_empty());
+    }
+
+    /// A screenshot of a lecture handout whose blanks carry no printed number (AA-046, ticket
+    /// 453): every row is well formed but unnumbered, which is its own failure, not a broken reply.
+    #[test]
+    fn fs_vision_028_unnumbered_rows_are_their_own_failure() {
+        let raw = json!({"materials":[{"material":"Example: a place ___ welcomes visitors","type":"语法填空","items":[
+            {"number":"","student":"which","mark":"订正"},
+            {"number":null,"student":"","mark":""}]}],"note":""});
+        assert_eq!(parse(&raw.to_string()).unwrap_err(), "U2_UNNUMBERED_ITEMS");
+        // Malformed rows still make an ordinary invalid reply, and numbered rows are still kept.
+        assert_eq!(
+            parse(r#"{"materials":[{"items":[null,{"number":""}]}]}"#).unwrap_err(),
+            "U2_INVALID_ITEMS"
+        );
+        let mixed = json!({"materials":[{"items":[
+            {"number":"5","student":"which"},{"number":"","student":"that"}]}]});
+        assert_eq!(numbers(&parse(&mixed.to_string()).unwrap()), ["5"]);
     }
 
     /// Gold slashes and a letter stroke beside printed questions 32–34 of a reading page.

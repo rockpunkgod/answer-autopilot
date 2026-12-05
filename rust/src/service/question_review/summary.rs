@@ -45,14 +45,38 @@ pub(crate) fn affirmed(s: &str, a: usize, b: usize) -> bool {
     )
 }
 pub(crate) fn conclusions(parts: &[String], keys: &[&str]) -> Vec<String> {
+    conclusions_for(parts, keys, None)
+}
+/// With `own`, a choice written right after another question's number, as in
+/// "因此37填B，38填C", belongs to that other question (AA-048).
+fn conclusions_for(parts: &[String], keys: &[&str], own: Option<&str>) -> Vec<String> {
     let mut out = vec![];
     for p in parts {
         for k in keys {
             for m in re(k).captures_iter(p).flatten() {
                 let span = m.get(0).unwrap();
+                // Scoped numbers such as "巩固36" compare by their digits.
+                if let Some(n) = own
+                    && let Ok(Some(c)) = rx(r"(\d{1,3})\s*(?:题|空)?\s*(?:要|应该?|就|则|还是)?\s*$")
+                        .captures(prefix(p, span.start(), 8).1)
+                    && c[1] != *n.chars().filter(char::is_ascii_digit).collect::<String>()
+                {
+                    continue;
+                }
+                // "B可以成立，但C更贴切" does not settle on B.
+                if *k == "ACCEPTED"
+                    && m[0].contains("可以成立")
+                    && yes(r"^[^。；;！？?\n]{0,4}[，,]\s*(?:但|不过|可是)", &p[span.end()..])
+                {
+                    continue;
+                }
+                // "A项说…" describes option A rather than concluding it.
                 if affirmed(p, span.start(), span.end())
                     && !(*k == "INFERRED"
-                        && yes(r"^\s*(?:项)?(?:问|讨论的是|对不上|却说|却把|反而说)", &p[span.end()..]))
+                        && yes(
+                            r"^\s*(?:项)?(?:说(?!得|对了|法)|问|讨论的是|对不上|却说|却把|反而说)",
+                            &p[span.end()..],
+                        ))
                 {
                     out.push(m[1].into())
                 }
@@ -162,7 +186,7 @@ fn stated(parts: &[String], l: &str, w: &str) -> bool {
 fn alternatives(parts: &[String], w: &str) -> bool {
     let mut accepted = HashSet::new();
     for part in parts {
-        for m in rx(r"(?<![A-Za-z])([A-Za-z]+)\s*(?:和|与|或|/)\s*([A-Za-z]+)\s*(?:两(?:者|个))?都(?:成立|行|可以|可用|正确)(?![A-Za-z])").captures_iter(part).flatten(){
+        for m in rx(r"(?<![A-Za-z])([A-Za-z]+)\s*(?:和|与|或|/)\s*([A-Za-z]+)\s*(?:(?:两(?:者|个))?都(?:成立|行|可以|可用|正确)|[，,]?\s*(?:两可|均可))(?![A-Za-z])").captures_iter(part).flatten(){
         let span=m.get(0).unwrap();let left=part[..span.start()].rsplit(['。','！','？','；',';',',','，','\n']).next().unwrap_or("");
         if !yes("并非|不能说|不能认为|并不意味着|假设|如果|是否",left)&&affirmed(part,span.start(),span.end()){accepted.extend([m[1].to_lowercase(),m[2].to_lowercase()]);}
     }
@@ -306,6 +330,28 @@ fn blocks(body: &str, summary: &str) -> Vec<(String, String)> {
         rx("【[^】]*】").replace_all(summary, "").into_owned(),
     )]
 }
+/// The fill word of a summary naming exactly one blank that has no printed number, such as
+/// "… 空 which/that". Anything else is left to the numbered parser.
+fn unnumbered_blank(subtotal: &str) -> Option<String> {
+    let word = r"[A-Za-z][A-Za-z'-]*(?: [A-Za-z][A-Za-z'-]*){0,3}";
+    let found = rx(&format!(
+        r"(?:^|[\s，,；;：:])(?:本|该|这一?)?空\s*[:：]?\s*({word}(?:\s*/\s*{word})*)\s*[。.；;]?\s*$"
+    ))
+    .captures(subtotal.trim())
+    .ok()
+    .flatten()?;
+    let blanks = rx(r"(?:本|该|这一?)?空\s*[:：]?\s*[A-Za-z]")
+        .find_iter(subtotal)
+        .flatten()
+        .count();
+    (blanks == 1).then(|| {
+        found[1]
+            .split('/')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("/")
+    })
+}
 pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
     let sum = summary.trim();
     if sum.is_empty() {
@@ -329,6 +375,24 @@ pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
         let pairs=rx(r"(?<![A-Za-z])([A-G])\s*归\s*(?:第\s*)?(\d{1,3})(?!\d)(?:\s*题)?(?=\s*[，,。；;！？?!\n]|\s*$)").replace_all(&numbered,"第${2}题选${1}");
         let pairs = rx(r"这(?:一)?题落在\s*([A-G])(?![A-Za-z])").replace_all(&pairs, "选${1}");
         let sections = sections(&pairs, &items.iter().map(|(n, _, _)| n.clone()).collect());
+        if items.is_empty()
+            && let Some(w) = unnumbered_blank(&subtotal)
+        {
+            // A single blank printed without a number (AA-046): check the fill word against the
+            // whole explanation of this block, with the same rules as a numbered blank.
+            count += 1;
+            let whole = [pairs.to_string()];
+            if if w.contains('/') {
+                alternatives(&whole, &w)
+            } else {
+                stated(&whole, "", &w)
+            } {
+                done.push(format!("空 {w}"));
+            } else {
+                problems.push(format!("空 {w}"));
+            }
+            continue;
+        }
         for (n, l, w) in &items {
             count += 1;
             let parts = if items.iter().filter(|(p, _, _)| p == n).count() == 1 {
@@ -343,10 +407,10 @@ pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
             let mut explicit = if l.is_empty() {
                 vec![]
             } else {
-                conclusions(parts, &["PICK", "NUMBERED_LANDING"])
+                conclusions_for(parts, &["PICK", "NUMBERED_LANDING"], Some(n))
             };
             if !l.is_empty() && explicit.is_empty() {
-                explicit = conclusions(parts, &["ACCEPTED", "INFERRED"])
+                explicit = conclusions_for(parts, &["ACCEPTED", "INFERRED"], Some(n))
             }
             if explicit.iter().any(|v| v != l) {
                 let mut unique = vec![];
@@ -379,6 +443,11 @@ pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
         }
     }
     if count == 0 {
+        // A writing task's summary is a score or "无" under its own label; with no numbered
+        // answer there is nothing to cross-check (AA-048).
+        if writing {
+            return "无题号答案（写作或方法类）".into();
+        }
         return format!(
             "汇总格式无法识别：{}",
             sum.chars().take(40).collect::<String>()

@@ -165,6 +165,29 @@ fn same_pinned_bubble(a: &Bubble, b: &Bubble) -> bool {
             || !a.text.is_empty() && a.text == b.text && a.fingerprint == b.fingerprint)
 }
 
+/// Under a measured shift a photo keeps its slot but is drawn again, so its exact bytes can
+/// differ by a pixel and a pinned view never matched it (AA-047, ticket 465). `Some(true)`: both
+/// copies are whole, the picture hash agrees and the thumbnails match. `Some(false)`: the same
+/// slot without matching thumbnails, or one copy cut by the viewport edge with its uncut edges in
+/// the slot; that alone does not confirm the shift.
+fn same_scrolled_photo(a: &Bubble, b: &Bubble, edge: impl Fn(usize) -> bool) -> Option<bool> {
+    if a.kind != "image"
+        || b.kind != "image"
+        || a.side != b.side
+        || clean(a) && clean(b) && a.name() != b.name()
+        || !edge(0)
+        || !edge(2)
+    {
+        return None;
+    }
+    if !a.cut && !b.cut {
+        // Only a thumbnail that also matches confirms the measured shift.
+        return (edge(1) && edge(3) && receipts::same(&a.record(), &b.record()))
+            .then(|| match_photo(a, b));
+    }
+    (edge(1) || edge(3)).then_some(false)
+}
+
 /// Only a confirmed overlay changes the displacement measurement. A negative displacement
 /// means the viewport moved towards newer messages while reading history (for example on arrival).
 pub fn history_page(
@@ -217,24 +240,29 @@ fn stitch_pinned(older: &[Bubble], newer: &[Bubble], shift: i32) -> Option<Vec<B
         m.coordinate_page = page;
         m.offset += shift;
     }
-    let same_slot = |a: &Bubble, b: &Bubble| {
-        (0..4)
-            .all(|i| (a.bounds[i] - b.bounds[i] - if i % 2 == 1 { b.offset } else { 0 }).abs() <= 6)
+    let edge = |a: &Bubble, b: &Bubble, i: usize| {
+        (a.bounds[i] - b.bounds[i] - if i % 2 == 1 { b.offset } else { 0 }).abs() <= 6
     };
+    let same_slot = |a: &Bubble, b: &Bubble| (0..4).all(|i| edge(a, b, i));
     let mut out = Vec::with_capacity(older.len() + newer.len());
     let mut witnessed = false;
     let mut names = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < older.len() && j < projected.len() {
         let (a, b) = (&older[i], &projected[j]);
-        if same_slot(a, b) && same_pinned_bubble(a, b) {
-            witnessed |=
-                a.fingerprint.chars().count() >= 4 || a.kind == "image" && a.pixels.is_some();
+        let photo = same_scrolled_photo(a, b, |i| edge(a, b, i));
+        if same_slot(a, b) && same_pinned_bubble(a, b) || photo.is_some() {
+            witnessed |= a.fingerprint.chars().count() >= 4 && a.kind != "image"
+                || a.kind == "image" && a.pixels.is_some() && a.pixels == b.pixels
+                || photo == Some(true);
             if a.side == "left" && clean(a) != clean(b) {
                 let (known, unknown) = if clean(a) { (a, b) } else { (b, a) };
                 names.push((unknown.verified_name.clone(), known.name().to_owned()));
             }
-            out.push(if clean(b) && !clean(a) {
+            // Keep the uncut copy; a verified name reaches it through the shared cell.
+            out.push(if a.cut != b.cut {
+                if a.cut { b.clone() } else { a.clone() }
+            } else if clean(b) && !clean(a) {
                 b.clone()
             } else {
                 a.clone()

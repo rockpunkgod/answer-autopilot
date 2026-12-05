@@ -17,6 +17,7 @@ const ERRORS = [
   [/POST_MESSAGE_FAILED/, '企业微信窗口不接收操作'], [/COMPOSER_NOT_CLEARED/, '发送后输入框没有清空'],
   [/EMPTY_COMPLETION|LENGTH/, '模型没有返回内容（可能是输出被截断），稍后重试'],
   [/U2_API_KEY_MISSING/, '还没有配置 U2-Flash Key'], [/U2_INVALID/, 'U2-Flash 返回的结果格式不对，稍后重试'],
+  [/U2_UNNUMBERED/, '图上的题都没有印刷题号，没法看图判对错，不再重试'],
   [/ZYB_/, '作业帮搜题暂时不可用'],
   [/URLError|TimeoutError|timed out/i, '网络超时'],
 ];
