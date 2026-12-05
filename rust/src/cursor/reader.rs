@@ -312,6 +312,23 @@ impl Reader {
                     &mut changes,
                 )?;
                 reader_data::apply_changes(db, g, &changes, &at, time)?;
+                let mut shown = material::NativeMaterial {
+                    desktop: d,
+                    nav,
+                    g,
+                    st,
+                    source: &visible,
+                    model: None,
+                };
+                reader_data::refresh_reloaded(
+                    db,
+                    g,
+                    &changes,
+                    &records,
+                    &mut shown,
+                    &at,
+                    time,
+                )?;
                 (new, first, replay)
             };
             let accepted = if first { &new } else { &visible };

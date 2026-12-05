@@ -6,9 +6,6 @@ use std::{collections::BTreeSet, sync::LazyLock};
 static POINTS_BACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:这|那|上|前|刚才(?:的)?|之前(?:的)?)(?:一|两|几)?篇|我(?:上次|前面|刚才)写的|原稿|刚才你说").unwrap()
 });
-static AGAIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"直接.{0,8}(?:构思|改写|帮我写|帮我改)|接着|沿用|刚才|还是这篇").unwrap()
-});
 static NEW_PAPER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?:换|另|再来)(?:一|了|个)?(?:篇|道|个题|个话题)|新(?:的一|的)?(?:题|作文)|重新出题",
@@ -81,9 +78,10 @@ pub fn restore(q: &Value, t: &mut Value) -> bool {
     let Some(latest) = previous else { return false };
     let latest_plan = plan(latest);
     let same_latest = latest_plan.iter().any(|p| same_subject(t, p));
-    if !(follows && (same_latest || matches!(q["intent"]["category"].as_i64(), Some(2..=6)))
-        || same_latest && AGAIN.is_match(&asked))
-    {
+    // The plan names the very essay the student was last answered on, so the follow-up needs no
+    // pointing words: ticket 485 asked "您觉得哪些地方最好改正一下" two minutes after the review,
+    // got no essay pages and was told to send them again (AA-054).
+    if !(same_latest || follows && matches!(q["intent"]["category"].as_i64(), Some(2..=6))) {
         return false;
     }
     let catalog = rows(&q["image_catalog"]);
@@ -170,4 +168,61 @@ pub fn restore(q: &Value, t: &mut Value) -> bool {
     t["writing_history"] = json!([prior["id"]]);
     t["_writing_followup_source"] = prior["id"].clone();
     true
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ESSAY: &str = "应用文写作：给外教写邮件求助续写训练";
+    /// A text-only follow-up after a delivered review of the same essay (ticket 485, synthetic).
+    fn followup(asked: &str, material: &str, category: i64) -> (Value, Value) {
+        let page = "x".repeat(60);
+        let q = json!({
+            "id": 2,
+            "parts": [{"id": 20, "kind": "text", "role": "student", "text": asked}],
+            "intent": {"category": category},
+            "history": [{"id": 1, "status": "SENT", "plan": [{
+                "type": "应用文", "material": ESSAY, "targets": "全部", "images": [1, 2],
+                "writing_sources": [
+                    {"role": "prompt", "id": 11, "span": [0, 40]},
+                    {"role": "draft", "id": 10, "span": [0, 60]},
+                    {"role": "request", "id": 12, "span": [0, 8]}
+                ]
+            }]}],
+            "image_catalog": [
+                {"id": 10, "question_id": 1, "image_number": 1, "text": page},
+                {"id": 11, "question_id": 1, "image_number": 2, "text": page}
+            ]
+        });
+        let t = json!({"type": "应用文", "material": material, "targets": "全部", "images": [],
+            "writing_sources": [{"role": "request", "id": 20, "span": [0, 4]}],
+            "writing_history": []});
+        (q, t)
+    }
+
+    #[test]
+    fn fs_ticket_030_bare_followup_on_the_essay_just_reviewed_gets_its_pages_back() {
+        let (q, mut t) = followup("嗯，老师，您觉得哪些地方最好改正一下", ESSAY, 1);
+        assert!(restore(&q, &mut t));
+        assert_eq!(t["images"], json!([1, 2]));
+        assert_eq!(t["writing_history"], json!([1]));
+        let roles = rows(&t["writing_sources"])
+            .iter()
+            .map(|r| text(&r["role"]).to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(roles, ["prompt", "draft", "request"]);
+        // Another essay, a new paper, or a plan that does not name this essay stays as planned.
+        for (asked, material) in [
+            (
+                "老师，您觉得哪些地方最好改正一下",
+                "应用文写作：给笔友写信介绍春节",
+            ),
+            ("老师，再来一篇新题，求助信怎么写", ESSAY),
+            ("老师，您觉得哪些地方最好改正一下", "应用文"),
+        ] {
+            let (q, mut t) = followup(asked, material, 1);
+            assert!(!restore(&q, &mut t), "{asked} / {material}");
+            assert_eq!(t["images"], json!([]));
+        }
+    }
 }

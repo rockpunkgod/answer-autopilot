@@ -374,6 +374,103 @@ pub fn apply_changes(
     }
     Ok(())
 }
+/// A photo recorded while it was still loading got the original matched to its placeholder, and
+/// the reload above only refreshes its fingerprint (ticket 477: the prompt photo was stored as a
+/// copy of the next photo). Now that it has loaded, match its original and text again from the
+/// loaded picture. `shown` are the rows `material` indexes; only a single image carrying the
+/// reloaded fingerprint is trusted, and only photos of open tickets change. The loaded thumbnail
+/// replaces the placeholder and the one-time original lookups start over, so a lookup that finds
+/// nothing now is retried from the real picture; an original matched only to the placeholder is
+/// dropped. A ticket already past collecting is answered again, as when the student adds a
+/// message (AA-053).
+pub fn refresh_reloaded(
+    db: &mut Connection,
+    g: &str,
+    changes: &Changes,
+    shown: &[Value],
+    material: &mut impl Material,
+    at: &str,
+    epoch: f64,
+) -> Result<()> {
+    const ROW: &str = "SELECT m.role,m.image_path,m.question_id,q.status,q.student \
+        FROM messages m LEFT JOIN questions q ON q.id=m.question_id \
+        WHERE m.id=? AND m.group_name=? AND m.kind='image'";
+    let changeable = |row: &Value| {
+        matches!(s(row, "role"), "student" | "unattributed")
+            && (row["question_id"].is_null() || roles::open(s(row, "status")))
+    };
+    let reloaded = changes
+        .reloaded
+        .iter()
+        .map(|(id, fp)| (*id, fp.as_str()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (mid, fp) in reloaded {
+        let hits = shown
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m["kind"] == "image" && s(m, "fingerprint") == fp)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let [index] = hits.as_slice() else { continue };
+        if !rows(db, ROW, params![mid, g])?
+            .first()
+            .is_some_and(changeable)
+        {
+            continue;
+        }
+        let (text, path) = material.photo(db, *index)?;
+        // Reading the original can take a while; check the ticket again under the write lock.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(row) = rows(&tx, ROW, params![mid, g])?
+            .into_iter()
+            .next()
+            .filter(changeable)
+        else {
+            continue;
+        };
+        tx.execute(
+            "DELETE FROM kv WHERE key IN (?,?)",
+            params![
+                format!("original_upgrade:{mid}"),
+                format!("original_tries:{mid}")
+            ],
+        )?;
+        if row["image_path"].as_str() != path.as_deref() {
+            tx.execute(
+                "UPDATE messages SET image_path=?,text=? WHERE id=? AND group_name=?",
+                params![path, text, mid, g],
+            )?;
+            let id = row["question_id"].as_i64();
+            let mut note = String::new();
+            if let Some(id) = id.filter(|_| s(&row, "status") != "COLLECTING") {
+                recollect(
+                    &tx,
+                    g,
+                    &json!({"id":id,"status":s(&row, "status"),"student":s(&row, "student")}),
+                    at,
+                    epoch,
+                )?;
+                note = format!("，#{id} 重新作答");
+            }
+            let found = if path.is_some() {
+                "重新找回了原图并重新识别"
+            } else {
+                "没找到对应原图，先按缩略图识别，稍后再找"
+            };
+            notice(
+                &tx,
+                g,
+                id,
+                at,
+                "INFO",
+                &format!("{g}：一张图片加载完成后{found}（消息 {mid}）{note}"),
+            )?;
+        }
+        tx.commit()?;
+        material.save_thumb(*index, mid);
+    }
+    Ok(())
+}
 pub fn save_boundary(
     db: &mut Connection,
     g: &str,
@@ -397,4 +494,242 @@ pub fn save_boundary(
     )?;
     tx.commit()?;
     Ok(())
+}
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use crate::store::Store;
+
+    const AT: &str = "2026-01-15T09:00:21+09:00";
+    /// Finds `original` for whichever shown photo it is asked about; `meanwhile` runs while it
+    /// reads, as another thread would.
+    struct Cache {
+        original: Option<&'static str>,
+        meanwhile: Option<&'static str>,
+        asked: Vec<usize>,
+        thumbs: Vec<(usize, i64)>,
+    }
+    impl Material for Cache {
+        fn photo(&mut self, db: &Connection, index: usize) -> Result<(String, Option<String>)> {
+            self.asked.push(index);
+            if let Some(sql) = self.meanwhile {
+                db.execute(sql, [])?;
+            }
+            Ok((
+                format!("text read from shown photo {index}"),
+                self.original.map(Into::into),
+            ))
+        }
+        fn save_thumb(&mut self, index: usize, id: i64) {
+            self.thumbs.push((index, id));
+        }
+        fn teacher_ack(&mut self, _: &str) -> Option<bool> {
+            None
+        }
+    }
+    fn cache(original: Option<&'static str>) -> Cache {
+        Cache {
+            original,
+            meanwhile: None,
+            asked: vec![],
+            thumbs: vec![],
+        }
+    }
+    fn store() -> Store {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let db = store.connection();
+        for (id, status) in [(1, "COLLECTING"), (2, "SENT"), (3, "CLASSIFIED")] {
+            db.execute("INSERT INTO questions(id,group_name,student,kind,created_at,status,answer) VALUES(?,'Example group','Learner','读后续写','2026-01-15T09:00:00+09:00',?,'old answer')", params![id, status]).unwrap();
+        }
+        for (id, q, path) in [
+            // 10 was recorded while loading and got the next photo's original.
+            (10, 1, Some("originals/second.jpg")),
+            (11, 1, Some("originals/second.jpg")),
+            (12, 2, Some("originals/sent.jpg")),
+            (13, 3, Some("originals/second.jpg")),
+            (14, 1, None),
+        ] {
+            db.execute("INSERT INTO messages(id,question_id,group_name,sender,side,role,kind,text,image_path,fingerprint,seen_at) VALUES(?,?,'Example group','Learner','left','student','image','text of the second page',?,'loading','2026-01-15T09:00:00+09:00')", params![id, q, path]).unwrap();
+            // The placeholder already used up the one-time lookups.
+            for key in ["original_upgrade", "original_tries"] {
+                db.execute(
+                    "INSERT INTO kv(key,value) VALUES(?,'1')",
+                    [format!("{key}:{id}")],
+                )
+                .unwrap();
+            }
+        }
+        store
+    }
+    fn reloaded(pairs: &[(i64, &str)]) -> Changes {
+        let mut changes = Changes::default();
+        changes
+            .reloaded
+            .extend(pairs.iter().map(|(id, fp)| (*id, fp.to_string())));
+        changes
+    }
+    fn shown(fingerprints: &[&str]) -> Vec<Value> {
+        fingerprints
+            .iter()
+            .map(|fp| json!({"kind":"image","side":"left","sender":"Learner","fingerprint":fp}))
+            .collect()
+    }
+    fn refresh(db: &mut Connection, pairs: &[(i64, &str)], fps: &[&str], material: &mut Cache) {
+        refresh_reloaded(
+            db,
+            "Example group",
+            &reloaded(pairs),
+            &shown(fps),
+            material,
+            AT,
+            0.0,
+        )
+        .unwrap();
+    }
+    fn message(db: &Connection, id: i64) -> (Option<String>, String) {
+        db.query_row(
+            "SELECT image_path,text FROM messages WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+    fn ticket(db: &Connection, id: i64) -> (String, Option<String>) {
+        db.query_row(
+            "SELECT status,answer FROM questions WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+    fn markers(db: &Connection, id: i64) -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM kv WHERE key IN (?,?)",
+            params![
+                format!("original_upgrade:{id}"),
+                format!("original_tries:{id}")
+            ],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+    fn notes(db: &Connection) -> Vec<String> {
+        let mut stmt = db.prepare("SELECT text FROM events ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn fs_read_028_photo_recorded_while_loading_gets_its_own_original_after_it_loads() {
+        let mut store = store();
+        let mut material = cache(Some("originals/first.jpg"));
+        let db = store.connection_mut();
+        refresh(
+            db,
+            &[(10, "prompt"), (12, "sent-photo"), (10, "prompt")],
+            &["prompt", "second", "sent-photo"],
+            &mut material,
+        );
+        assert_eq!(
+            message(db, 10),
+            (
+                Some("originals/first.jpg".into()),
+                "text read from shown photo 0".into()
+            )
+        );
+        assert_eq!(message(db, 11).0.as_deref(), Some("originals/second.jpg"));
+        // A sent ticket's photo is history and stays as it was.
+        assert_eq!(message(db, 12).0.as_deref(), Some("originals/sent.jpg"));
+        assert_eq!(markers(db, 12), 2);
+        assert_eq!(material.asked, vec![0]);
+        assert_eq!(material.thumbs, vec![(0, 10)]);
+        // The corrected photo may still be upgraded later; its neighbour keeps its own state.
+        assert_eq!(markers(db, 10), 0);
+        assert_eq!(markers(db, 11), 2);
+        // Still collecting: the corrected page is simply read when the ticket settles.
+        assert_eq!(
+            ticket(db, 1),
+            ("COLLECTING".into(), Some("old answer".into()))
+        );
+        let notes = notes(db);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("重新找回了原图") && notes[0].contains("消息 10"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn fs_read_029_answer_drafted_from_the_wrong_page_is_redone() {
+        let mut store = store();
+        let mut material = cache(Some("originals/first.jpg"));
+        let db = store.connection_mut();
+        refresh(db, &[(13, "prompt")], &["prompt"], &mut material);
+        assert_eq!(message(db, 13).0.as_deref(), Some("originals/first.jpg"));
+        assert_eq!(ticket(db, 3), ("COLLECTING".into(), None));
+    }
+
+    #[test]
+    fn fs_read_030_unsure_or_unchanged_reloads_leave_the_record_alone() {
+        let mut store = store();
+        let db = store.connection_mut();
+        // Two shown photos carry the reloaded fingerprint: which one it is cannot be told.
+        let mut twins = cache(Some("originals/first.jpg"));
+        refresh(db, &[(10, "prompt")], &["prompt", "prompt"], &mut twins);
+        assert!(twins.asked.is_empty() && twins.thumbs.is_empty());
+        assert_eq!(markers(db, 10), 2);
+        // The loaded photo leads to the same original: only the loaded thumbnail is kept and the
+        // lookups may run again from it.
+        let mut same = cache(Some("originals/second.jpg"));
+        refresh(db, &[(10, "prompt")], &["prompt"], &mut same);
+        assert_eq!(same.thumbs, vec![(0, 10)]);
+        assert_eq!(markers(db, 10), 0);
+        assert_eq!(
+            message(db, 10),
+            (
+                Some("originals/second.jpg".into()),
+                "text of the second page".into()
+            )
+        );
+        // A photo still without an original stays without one until the lookup finds it.
+        let mut none = cache(None);
+        refresh(db, &[(14, "prompt")], &["prompt"], &mut none);
+        assert_eq!(none.thumbs, vec![(0, 14)]);
+        assert_eq!(markers(db, 14), 0);
+        assert_eq!(message(db, 14).0, None);
+        assert!(notes(db).is_empty());
+    }
+
+    #[test]
+    fn fs_read_031_original_matched_only_to_the_placeholder_is_dropped() {
+        let mut store = store();
+        let mut material = cache(None);
+        let db = store.connection_mut();
+        refresh(db, &[(10, "prompt")], &["prompt"], &mut material);
+        assert_eq!(
+            message(db, 10),
+            (None, "text read from shown photo 0".into())
+        );
+        assert_eq!(material.thumbs, vec![(0, 10)]);
+        assert_eq!(markers(db, 10), 0);
+        let notes = notes(db);
+        assert!(notes[0].contains("没找到对应原图"), "{notes:?}");
+    }
+
+    #[test]
+    fn fs_read_032_ticket_sent_while_the_original_is_read_is_left_alone() {
+        let mut store = store();
+        let mut material = cache(Some("originals/first.jpg"));
+        material.meanwhile = Some("UPDATE questions SET status='SENDING' WHERE id=1");
+        let db = store.connection_mut();
+        refresh(db, &[(10, "prompt")], &["prompt"], &mut material);
+        assert_eq!(material.asked, vec![0]);
+        assert!(material.thumbs.is_empty());
+        assert_eq!(message(db, 10).0.as_deref(), Some("originals/second.jpg"));
+        assert_eq!(markers(db, 10), 2);
+        assert_eq!(ticket(db, 1).0, "SENDING");
+        assert!(notes(db).is_empty());
+    }
 }

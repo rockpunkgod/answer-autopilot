@@ -1115,6 +1115,51 @@
       "historical_ref": "AA-052 12-05 18:37 找不到群截图：2群行片段跨 y 499/500 被倒拼，1群、3群截断行被当成2群"
     },
     {
+      "case_id": "FS-READ-028",
+      "domain": "reading",
+      "title": "记录时还没加载完的照片加载后按加载后的缩略图重新找原图和文字，不再沿用误配的下一张原图",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader_data::reload_tests::fs_read_028_photo_recorded_while_loading_gets_its_own_original_after_it_loads",
+      "historical_ref": "AA-053 第 477 单：读后续写题面照片加载中被记成下一张作文照片的原图，讲解说原文不在图里"
+    },
+    {
+      "case_id": "FS-READ-029",
+      "domain": "reading",
+      "title": "照片原图更正时工单已过收题阶段，按补发消息重新作答",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader_data::reload_tests::fs_read_029_answer_drafted_from_the_wrong_page_is_redone",
+      "historical_ref": "AA-053 第 477 单"
+    },
+    {
+      "case_id": "FS-READ-030",
+      "domain": "reading",
+      "title": "重载指纹对应多张屏上照片时不动；原图相同或仍找不到时只换成加载后的缩略图并重置一次性找原图标记，不改记录",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader_data::reload_tests::fs_read_030_unsure_or_unchanged_reloads_leave_the_record_alone",
+      "historical_ref": "AA-053 第 477 单"
+    },
+    {
+      "case_id": "FS-READ-031",
+      "domain": "reading",
+      "title": "加载后找不到原图时丢掉只靠占位图配上的原图，按缩略图识别，之后由补找原图流程用加载后的缩略图重找",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader_data::reload_tests::fs_read_031_original_matched_only_to_the_placeholder_is_dropped",
+      "historical_ref": "AA-053 第 477 单独立审查：占位图误配的原图只有一次更正机会"
+    },
+    {
+      "case_id": "FS-READ-032",
+      "domain": "reading",
+      "title": "重新找原图期间工单被发出时，写锁内复查后不改照片、不存缩略图、不重答",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader_data::reload_tests::fs_read_032_ticket_sent_while_the_original_is_read_is_left_alone",
+      "historical_ref": "AA-053 独立审查：写锁内复查缺测试"
+    },
+    {
       "case_id": "FS-VERIFY-017",
       "domain": "verification",
       "title": "写作题汇总只有标签加分数或“无”时记为无题号答案，不报格式无法识别",
@@ -1160,6 +1205,46 @@
       "suite": "regression_writing_planning",
       "test_name": "fs_ticket_029_draft_cut_at_the_page_edge_asks_for_the_next_page",
       "historical_ref": "AA-051 第462单作文续在第二张纸却被判只写开头、0-3分"
+    },
+    {
+      "case_id": "FS-TICKET-030",
+      "domain": "ticket",
+      "title": "刚讲评完的作文，学生只用文字追问“哪些地方最好改”时，按规划认出的同一篇找回题面和习作原图，不再让学生重发",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "writing::followup::tests::fs_ticket_030_bare_followup_on_the_essay_just_reviewed_gets_its_pages_back",
+      "historical_ref": "AA-054 第 485 单追问第 483 单应用文，规划没带原图，回复说没看到正文请学生发来"
+    },
+    {
+      "case_id": "FS-TICKET-031",
+      "domain": "ticket",
+      "title": "作文已按答题纸上的半截原文讲评后，学生说“这是原文”补发全文：与那篇习作合并续答，不再索要习作",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::essay_history::tests::fs_ticket_031_original_sent_after_the_review_joins_that_essay",
+      "historical_ref": "AA-055 第 494 单补发第 489 单的读后续写原文，回复却请学生发习作"
+    },
+    {
+      "case_id": "FS-TICKET-032",
+      "domain": "ticket",
+      "title": "补发的原文里没有那篇习作用到的人名，或同一单讲过两篇同类作文时不合并",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::essay_history::tests::fs_ticket_032_original_that_names_nobody_in_the_essay_or_two_essays_stay_apart",
+      "historical_ref": "AA-055 第 494 单（合成反例）"
+    },
+    {
+      "case_id": "FS-TICKET-033",
+      "domain": "ticket",
+      "title": "读后续写只看到答题纸上原文结尾和两段开头时，讲评末尾请学生把原文那页发来",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_writing_planning",
+      "test_name": "fs_ticket_033_continuation_seen_without_its_passage_asks_for_it",
+      "historical_ref": "AA-055 第 489 单说“完整原文不在这页”却没请学生发原文"
     },
     {
       "case_id": "FS-TICKET-026",

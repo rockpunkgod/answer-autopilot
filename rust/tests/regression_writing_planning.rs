@@ -98,3 +98,18 @@ fn fs_ticket_029_draft_cut_at_the_page_edge_asks_for_the_next_page() {
         );
     }
 }
+
+#[test]
+fn fs_ticket_033_continuation_seen_without_its_passage_asks_for_it() {
+    // AA-055, ticket 489: only the answer sheet's last lines and the paragraph openings were sent;
+    // the review said the passage was missing but never asked for it.
+    use answer_autopilot::model_prompts::AnswerPrompts;
+    let empty = tempfile::tempdir().unwrap();
+    let mut prompts = AnswerPrompts::new(empty.path().into(), empty.path().into());
+    let system = prompts.answer_system("读后续写", "").unwrap();
+    assert!(
+        system.contains("只看到答题纸上原文最后几句和两段开头")
+            && system.contains("请学生把原文那一页发来")
+            && system.contains("前面的消息里有原文就直接对照着讲，不要再要"),
+    );
+}

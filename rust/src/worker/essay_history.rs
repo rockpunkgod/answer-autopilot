@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new("续写|应用文|另一篇|作文").unwrap());
+static MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[@＠]\S+").unwrap());
 static PROMPT_ONLY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:老师[，,：: ]*)?(?:(?:这|那)(?:个|张)?(?:是|就是)|补发|补充|补上)?(?:刚才|刚刚|之前|前面)?(?:那[道篇张])?(?:作文|续写|应用文)?的?(?:原题|原文|题面|题目)(?:照片|图片)?[。！!，, ]*$").unwrap()
 });
@@ -123,6 +124,114 @@ fn prompt_in_catalog<'a, F: FnMut(&str, &str, &str) -> bool>(
         _ => None,
     }
 }
+/// The student's own words only say these are the original passage or question ("这是原文"),
+/// mentions of the teacher aside.
+fn prompt_only(words: &str) -> bool {
+    let lines = words
+        .lines()
+        .map(|l| MENTION.replace_all(l, "").trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>();
+    !lines.is_empty() && lines.iter().all(|l| PROMPT_ONLY.is_match(l))
+}
+/// Capitalised words a story uses as names: seen inside a sentence at least once (a pen circle
+/// may read as "was(Mia") and never in lower case, so sentence openers such as "Once" or "After"
+/// do not count.
+fn story_names(text: &str) -> HashSet<String> {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z]+").unwrap());
+    let words = WORD.find_iter(text).collect::<Vec<_>>();
+    let lower = words
+        .iter()
+        .map(|m| m.as_str())
+        .filter(|w| w.bytes().all(|b| b.is_ascii_lowercase()))
+        .collect::<HashSet<_>>();
+    words
+        .iter()
+        .filter(|m| {
+            let w = m.as_str();
+            w.len() >= 3
+                && w.as_bytes()[0].is_ascii_uppercase()
+                && w.as_bytes()[1..].iter().all(u8::is_ascii_lowercase)
+                && !lower.contains(w.to_ascii_lowercase().as_str())
+                && text[..m.start()]
+                    .trim_end()
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| {
+                        !matches!(
+                            c,
+                            '.' | '!' | '?' | '。' | '！' | '？' | '"' | '“' | ':' | '：'
+                        )
+                    })
+        })
+        .map(|m| m.as_str().to_ascii_lowercase())
+        .collect()
+}
+/// An essay already reviewed against only part of its passage, the rest of which arrives now
+/// (ticket 494: the answer sheet carried the last two lines and the paragraph openings, and the
+/// full passage came 35 minutes later with "这是原文"). When the student only says these are the
+/// original, the newest such essay of this kind is the one if the passage names one of its
+/// characters; otherwise the same-essay check must single it out (AA-055).
+fn reviewed_against_part<'a, F: FnMut(&str, &str, &str) -> bool>(
+    db: &Connection,
+    row: &Value,
+    unit: &Value,
+    earlier: &'a [Value],
+    taken: &HashSet<String>,
+    said_prompt: bool,
+    check: &mut F,
+) -> WorkResult<Option<&'a Value>> {
+    let ids = |v: &Value| {
+        items(v)
+            .iter()
+            .filter_map(|r| r[0].as_i64())
+            .collect::<HashSet<_>>()
+    };
+    let pages = ids(&unit["source_prompt"]);
+    let reviewed = earlier
+        .iter()
+        .filter(|e| {
+            e["kind"] == unit["kind"]
+                && truthy(&e["source_prompt"])
+                && truthy(&e["source_draft"])
+                && !taken.contains(&e["source_draft"].to_string())
+                && !pages.is_subset(&ids(&e["source_prompt"]))
+        })
+        .collect::<Vec<_>>();
+    let Some(newest) = reviewed.first() else {
+        return Ok(None);
+    };
+    let kind = s(&unit["kind"]);
+    let passage = text_of(db, row, &unit["source_prompt"])?;
+    if said_prompt {
+        let [e] = reviewed
+            .iter()
+            .filter(|e| e["origin"] == newest["origin"])
+            .collect::<Vec<_>>()[..]
+        else {
+            return Ok(None);
+        };
+        let essay = text_of(db, row, &e["source_draft"])?;
+        let essay = essay.to_ascii_lowercase();
+        let words = essay
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .collect::<HashSet<_>>();
+        let named = story_names(&passage)
+            .iter()
+            .any(|n| words.contains(n.as_str()));
+        return Ok(named.then_some(*e));
+    }
+    let mut found = vec![];
+    for e in reviewed {
+        if check(kind, &passage, &text_of(db, row, &e["source_draft"])?) {
+            found.push(e)
+        }
+    }
+    Ok(match found[..] {
+        [e] => Some(e),
+        _ => None,
+    })
+}
 pub fn pair_across<F>(
     db: &Connection,
     row: &Value,
@@ -166,6 +275,7 @@ where
             .or_else(|| local(prompt, draft))
             .unwrap_or(false)
     };
+    let said_prompt = prompt_only(&writing::words(question));
     let mut taken = HashSet::new();
     let mut out = Vec::new();
     for u in units {
@@ -206,7 +316,22 @@ where
         }
         let mut joined = u.clone();
         joined["status"] = "pending".into();
-        if let Some((key, e)) = matches.into_iter().next() {
+        let mut found = matches.into_iter().next();
+        if found.is_none()
+            && have == "source_prompt"
+            && let Some(e) =
+                reviewed_against_part(db, row, u, &earlier, &taken, said_prompt, &mut check)?
+        {
+            // The new pages complete the passage the essay was reviewed against.
+            joined["source_prompt"] = items(&u["source_prompt"])
+                .iter()
+                .chain(items(&e["source_prompt"]))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            found = Some((e[need].to_string(), e));
+        }
+        if let Some((key, e)) = found {
             taken.insert(key);
             joined[need] = e[need].clone();
             if need == "source_draft" {
@@ -305,4 +430,93 @@ pub fn supplementary_tasks(question: &Value, tasks: &[Value], units: &[Value]) -
         })
         .cloned()
         .collect()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    // A grammar exercise shares the photo with the passage, as on a real exam page.
+    const PASSAGE: &str = "Choosing Hangzhou as the host city carries symbolism. Many firms settled in Hangzhou.\n\
+        I lived in an old apartment where the walls were thin. For weeks the baby upstairs cried at night.\n\
+        I stormed to the fourth floor. A young woman stood there, eyes red. She told me her name was(Nora.\n\
+        In her arms was a tiny baby, crying nonstop. My anger melted away instantly. A familiar";
+    const SHEET: &str = "rhythm surfaced in my mind as I saw her rock the baby.\n\
+        Paragraph 1: \"Let me fetch it for you,\" I said and rushed downstairs.\n\
+        Paragraph 2: The neighbors responded to my post and agreed to gather at 4B instantly.";
+    const ESSAY: &str = "Paragraph 1: \"Let me fetch it for you,\" I said and rushed downstairs. Meanwhile Nora \
+        was moved. I carried the chair upstairs and Nora rocked the baby in it until he fell asleep. \
+        Then I posted in the group chat. Paragraph 2: The neighbors responded to my post and came to 4B.";
+
+    fn store(essays: &[(i64, &str)]) -> Store {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = store.connection();
+        let units = essays
+            .iter()
+            .enumerate()
+            .map(|(i, (draft, label))| {
+                json!({"kind":"读后续写","label":label,"status":"answered","unit":i + 1,"origin":1,
+                    "source_prompt":[[11,"中部至下半"]],"source_draft":[[draft,"上半至下半"]],
+                    "first":"Let me fetch","last":"came to 4B."})
+            })
+            .collect::<Vec<_>>();
+        db.execute("INSERT INTO questions(id,group_name,student,kind,created_at,status,context_plan) VALUES(1,'Example group','Learner','读后续写','2026-01-15T09:00:00+09:00','SENT',?)", [json!({"writing_units":units}).to_string()]).unwrap();
+        db.execute("INSERT INTO questions(id,group_name,student,kind,created_at,status) VALUES(2,'Example group','Learner','读后续写','2026-01-15T09:35:00+09:00','CLASSIFYING')", []).unwrap();
+        for (id, q, text) in [
+            (10, 1, ESSAY),
+            (
+                12,
+                1,
+                "Grace opened the door. Grace smiled at the old man and Grace waved.",
+            ),
+            (11, 1, SHEET),
+            (20, 2, PASSAGE),
+        ] {
+            db.execute("INSERT INTO messages(id,question_id,group_name,sender,side,role,kind,text,seen_at) VALUES(?,?,'Example group','Learner','left','student','image',?,'2026-01-15T09:00:00+09:00')", params![id, q, text]).unwrap();
+        }
+        store
+    }
+    fn pair(store: &Store, said: &[&str]) -> Value {
+        let row = json!({"id":2,"group_name":"Example group","student":"Learner",
+            "created_at":"2026-01-15T09:35:00+09:00"});
+        let mut parts = said
+            .iter()
+            .enumerate()
+            .map(|(i, t)| json!({"id":30 + i,"question_id":2,"kind":"text","role":"student","text":t}))
+            .collect::<Vec<_>>();
+        parts.push(json!({"id":20,"question_id":2,"kind":"image","role":"student"}));
+        let question = json!({"id":2,"parts":parts,"image_catalog":[]});
+        let unit = json!({"kind":"读后续写","label":"读后续写·邻里噪音","status":"仅题面","unit":1,
+            "origin":2,"prompt":[[1,"下半"]],"draft":[],"source_prompt":[[20,"下半"]],"source_draft":[]});
+        let out = pair_across(store.connection(), &row, &question, &[unit], |_, _| None).unwrap();
+        out[0].clone()
+    }
+
+    #[test]
+    fn fs_ticket_031_original_sent_after_the_review_joins_that_essay() {
+        let store = store(&[(10, "读后续写·育儿")]);
+        let joined = pair(&store, &["这是原文", "@晨晨老师"]);
+        assert_eq!(joined["status"], "pending");
+        assert_eq!(
+            joined["source_prompt"],
+            json!([[20, "下半"], [11, "中部至下半"]])
+        );
+        assert_eq!(joined["source_draft"], json!([[10, "上半至下半"]]));
+        assert_eq!(joined["paired_from"]["question"], 1);
+        // Asked something else, nothing names the essay: the same-essay check decides, as before.
+        assert_eq!(pair(&store, &["老师这篇怎么写"])["status"], "仅题面");
+    }
+
+    #[test]
+    fn fs_ticket_032_original_that_names_nobody_in_the_essay_or_two_essays_stay_apart() {
+        // The newest reviewed essay is about someone else.
+        let other = store(&[(12, "读后续写·开门")]);
+        assert_eq!(pair(&other, &["这是原文"])["status"], "仅题面");
+        // Two essays were reviewed in that ticket: which one this passage belongs to is unclear.
+        let two = store(&[(10, "读后续写·育儿"), (12, "读后续写·开门")]);
+        assert_eq!(pair(&two, &["这是原文"])["status"], "仅题面");
+        assert!(prompt_only("这是原文\n＠晨晨老师"));
+        assert!(!prompt_only("这是原文，帮我再改一下"));
+        assert!(!prompt_only("@晨晨老师"));
+    }
 }
