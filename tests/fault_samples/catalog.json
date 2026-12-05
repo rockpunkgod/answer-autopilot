@@ -1095,6 +1095,16 @@
       "historical_ref": "AA-052 27S💡English【答疑2群】12-01 起找不到群 161 次，合成群名"
     },
     {
+      "case_id": "FS-READ-026",
+      "domain": "reading",
+      "title": "找不到群时把选群各步的侧栏截图与标题存入本机读屏案例目录，每群每小时最多三份",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::diagnostics::not_found_tests::fs_read_026_group_not_found_keeps_its_sidebar_screens_three_times_an_hour",
+      "historical_ref": "AA-052 2群搜索兜底失败时没有任何截图，合成画面"
+    },
+    {
       "case_id": "FS-VERIFY-017",
       "domain": "verification",
       "title": "写作题汇总只有标签加分数或“无”时记为无题号答案，不报格式无法识别",

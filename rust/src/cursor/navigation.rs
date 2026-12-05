@@ -46,6 +46,22 @@ fn grab(d: &mut DesktopWindow) -> Result<Frame> {
 fn click(d: &mut DesktopWindow, f: &Frame, p: Point) -> Result<()> {
     d.window.click(f, p, false).map_err(err)
 }
+/// One step of finding a group: the label, the chat title read there and the sidebar column
+/// (search box, chat list or search results), kept in case the group is not found (AA-052).
+type Step = (&'static str, String, RgbImage);
+fn step(trail: &mut Vec<Step>, label: &'static str, f: &Frame, v: &super::desktop::VerifiedView) {
+    let side = controls::Rect {
+        left: 0,
+        top: 0,
+        right: v.layout.sidebar.right,
+        bottom: f.pixels.height as i32,
+    };
+    if side.right > 0
+        && let Ok(image) = chat::frame_crop(&f.pixels, side)
+    {
+        trail.push((label, v.title.clone(), image));
+    }
+}
 fn view(d: &DesktopWindow, f: &Frame) -> Result<super::desktop::VerifiedView> {
     read_view(&f.pixels, &mut *lock(d)?)
 }
@@ -115,6 +131,7 @@ pub struct NativeNavigation {
     last_verified: Option<(String, Layout, Arc<RgbImage>)>,
     notch: HashMap<String, (f64, bool)>,
     tall_failures: HashMap<(String, String), u8>,
+    not_found_cases: HashMap<String, Vec<std::time::Instant>>,
 }
 impl NativeNavigation {
     pub fn new(mode: String, root: PathBuf, hours: i64, db: Option<PathBuf>) -> Self {
@@ -129,6 +146,7 @@ impl NativeNavigation {
             last_verified: None,
             notch: HashMap::new(),
             tall_failures: HashMap::new(),
+            not_found_cases: HashMap::new(),
         }
     }
     fn beat(&mut self) {
@@ -270,6 +288,8 @@ impl NativeNavigation {
         if controls::title_matches(&v.title, g, &d.groups) {
             return Ok(());
         }
+        let mut trail: Vec<Step> = vec![];
+        step(&mut trail, "start", &frame, &v);
         for p in points(d, &frame, v.layout.sidebar, g, false, false)?
             .into_iter()
             .take(4)
@@ -278,6 +298,7 @@ impl NativeNavigation {
             wait(600);
             frame = grab(d)?;
             v = view(d, &frame)?;
+            step(&mut trail, "sidebar_click", &frame, &v);
             if controls::title_matches(&v.title, g, &d.groups) {
                 return Ok(());
             }
@@ -288,6 +309,7 @@ impl NativeNavigation {
         wait(1500);
         frame = grab(d)?;
         v = view(d, &frame)?;
+        step(&mut trail, "search", &frame, &v);
         if let Some(p) = points(d, &frame, v.layout.sidebar, g, false, false)?
             .into_iter()
             .next()
@@ -296,6 +318,7 @@ impl NativeNavigation {
             wait(1000);
             frame = grab(d)?;
             v = view(d, &frame)?;
+            step(&mut trail, "search_click", &frame, &v);
             if controls::title_matches(&v.title, g, &d.groups) {
                 return Ok(());
             }
@@ -313,6 +336,9 @@ impl NativeNavigation {
             d.window.type_text(&query).map_err(err)?;
             wait(900);
             let searched = grab(d)?;
+            if let Ok(shown) = view(d, &searched) {
+                step(&mut trail, "numbered_search", &searched, &shown);
+            }
             if searched.window == frame.window
                 && searched.pixels.width == frame.pixels.width
                 && searched.pixels.height == frame.pixels.height
@@ -330,6 +356,7 @@ impl NativeNavigation {
                     wait(600);
                     frame = grab(d)?;
                     v = view(d, &frame)?;
+                    step(&mut trail, "numbered_click", &frame, &v);
                     if controls::title_matches(&v.title, g, &d.groups) {
                         return Ok(());
                     }
@@ -337,6 +364,7 @@ impl NativeNavigation {
             }
             d.window.key("escape", 1).map_err(err)?;
         }
+        self.record_not_found(g, &trail, &v.title);
         Err(err(&format!(
             "GROUP_NOT_FOUND:{g}（标题读到“{}”）",
             if v.title.is_empty() {

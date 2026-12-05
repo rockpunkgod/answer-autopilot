@@ -64,3 +64,115 @@ impl NativeNavigation {
         }
     }
 }
+
+/// Group-selection captures kept per group within this long a window.
+const NOT_FOUND_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+const NOT_FOUND_PER_WINDOW: usize = 3;
+
+impl NativeNavigation {
+    /// Keep the sidebar screens of a failed group selection, at most three per group an hour,
+    /// only in the local case folder, so the search fallback can be examined offline (AA-052).
+    /// Best effort: a failed save never changes how the selection itself ends.
+    pub(super) fn record_not_found(
+        &mut self,
+        group: &str,
+        trail: &[(&'static str, String, image::RgbImage)],
+        title: &str,
+    ) {
+        if trail.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let recent = self.not_found_cases.entry(group.to_owned()).or_default();
+        recent.retain(|t| now.duration_since(*t) < NOT_FOUND_WINDOW);
+        if recent.len() >= NOT_FOUND_PER_WINDOW {
+            return;
+        }
+        recent.push(now);
+        let Some(data) = self.db_path.as_deref().and_then(std::path::Path::parent) else {
+            return;
+        };
+        let _ = save_not_found(data, group, trail, title);
+    }
+}
+pub(super) fn save_not_found(
+    data: &std::path::Path,
+    group: &str,
+    trail: &[(&'static str, String, image::RgbImage)],
+    title: &str,
+) -> Result<Option<std::path::PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut recorder = CaseRecorder::open(data)?;
+    for (_, _, im) in trail {
+        let mut png = Vec::new();
+        let ok = image::codecs::png::PngEncoder::new_with_quality(
+            &mut png,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        )
+        .write_image(
+            im.as_raw(),
+            im.width(),
+            im.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .is_ok();
+        recorder.remember_page(ok.then_some(&png))?;
+    }
+    let pages = trail
+        .iter()
+        .map(|(step, read, _)| json!({"step":step,"title":read}))
+        .collect::<Vec<_>>();
+    Ok(recorder.record(
+        group,
+        "group_not_found",
+        &json!({"note":format!("标题读到“{title}”"),"pages":pages}),
+    )?)
+}
+
+#[cfg(test)]
+mod not_found_tests {
+    use super::*;
+
+    #[test]
+    fn fs_read_026_group_not_found_keeps_its_sidebar_screens_three_times_an_hour() {
+        // AA-052: the search fallback for a group pushed off the visible sidebar failed without
+        // leaving any screen to examine.
+        let data = tempfile::tempdir().unwrap();
+        let mut nav = NativeNavigation::new(
+            "default".into(),
+            data.path().join("originals"),
+            72,
+            Some(data.path().join("autopilot.db")),
+        );
+        let screen = |shade: u8| image::RgbImage::from_pixel(60, 120, image::Rgb([shade; 3]));
+        let trail = vec![
+            ("start", "27SEnglish答疑3群".to_owned(), screen(200)),
+            ("search", "27SEnglish答疑3群".to_owned(), screen(150)),
+        ];
+        for _ in 0..5 {
+            nav.record_not_found("2群", &trail, "27SEnglish答疑3群");
+        }
+        let cases = std::fs::read_dir(data.path().join("cursor-cases"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(cases.len(), 3, "three per group an hour");
+        let case = CaseRecorder::load(&cases[0]).unwrap();
+        assert_eq!(case["kind"], "group_not_found");
+        assert_eq!(case["pages"][1]["step"], "search");
+        assert_eq!(case["pages"][1]["title"], "27SEnglish答疑3群");
+        let saved = image::open(cases[0].join("frames/01.png"))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(saved, trail[1].2);
+        // Another group has its own allowance; an empty trail saves nothing.
+        nav.record_not_found("1群", &[], "x");
+        nav.record_not_found("1群", &trail, "x");
+        assert_eq!(
+            std::fs::read_dir(data.path().join("cursor-cases"))
+                .unwrap()
+                .count(),
+            4
+        );
+    }
+}
