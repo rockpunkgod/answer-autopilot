@@ -1105,6 +1105,16 @@
       "historical_ref": "AA-052 2群搜索兜底失败时没有任何截图，合成画面"
     },
     {
+      "case_id": "FS-READ-027",
+      "domain": "reading",
+      "title": "侧栏截断群名保留括号判断归属、同一行的识别片段按行从左到右拼接，2群自己的行才被选中",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::sidebar::row_tests::fs_read_027_truncated_rows_keep_brackets_and_read_left_to_right",
+      "historical_ref": "AA-052 12-05 18:37 找不到群截图：2群行片段跨 y 499/500 被倒拼，1群、3群截断行被当成2群"
+    },
+    {
       "case_id": "FS-VERIFY-017",
       "domain": "verification",
       "title": "写作题汇总只有标签加分数或“无”时记为无题号答案，不报格式无法识别",

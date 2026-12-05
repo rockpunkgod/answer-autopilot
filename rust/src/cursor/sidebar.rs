@@ -64,6 +64,52 @@ static LABEL: LazyLock<Regex> = LazyLock::new(|| {
 fn key(s: &str) -> String {
     norm_name(&s.replace("...", "").replace('…', ""))
 }
+/// Visible text with brackets kept: emoji, spaces and the ellipsis dropped, brackets unified.
+fn shown(s: &str) -> String {
+    s.replace("...", "")
+        .replace('…', "")
+        .chars()
+        .map(|c| match c {
+            '[' | '［' => '【',
+            ']' | '］' => '】',
+            c => c,
+        })
+        .filter(|c| c.is_alphanumeric() || matches!(c, '【' | '】'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+/// A row, truncated or not, whose visible text with brackets kept begins another configured
+/// group's name but not `name`'s belongs to that other group: the row "27S🏵English答…" is
+/// never "27S💡English【答疑2群】" (AA-052). Rows that begin no name stay to the old rules.
+fn belongs_elsewhere(row: &str, name: &str, groups: &[String]) -> bool {
+    let row = shown(row);
+    row.chars().count() >= 4
+        && !shown(name).starts_with(&row)
+        && groups
+            .iter()
+            .any(|g| g != name && shown(g).starts_with(&row))
+}
+/// OCR pieces line by line, left to right. Bucketing by y/10 split a line whose pieces
+/// straddled a multiple of ten ("English 【..." at 499, "27S" at 500), so the name was read
+/// backwards and 2群's own row never matched (AA-052).
+fn reading_order(entries: Vec<Entry>) -> Vec<Entry> {
+    let mut entries = entries;
+    entries.sort_by_key(|e| e.y);
+    let mut lines: Vec<(i32, Vec<Entry>)> = vec![];
+    for e in entries {
+        match lines.last_mut() {
+            Some((top, line)) if e.y - *top <= 6 => line.push(e),
+            _ => lines.push((e.y, vec![e])),
+        }
+    }
+    lines
+        .into_iter()
+        .flat_map(|(_, mut line)| {
+            line.sort_by_key(|e| e.x);
+            line
+        })
+        .collect()
+}
 pub fn list_matches(
     p: &Pixels,
     side: Rect,
@@ -101,9 +147,8 @@ pub fn list_matches(
             }
         }
     }
-    entries.sort_by_key(|e| (e.y.div_euclid(10), e.x));
     let mut merged: Vec<(Entry, i32)> = Vec::new();
-    for e in entries {
+    for e in reading_order(entries) {
         let right = e.x + 40;
         if let Some((last, edge)) = merged.last_mut() {
             if (e.y - last.y).abs() <= 6 && e.x - *edge < 60 {
@@ -126,7 +171,10 @@ pub fn list_matches(
         {
             continue;
         }
-        if k.chars().count() >= 2 && (target.starts_with(&k) || name_matches(&k, name, true, 2)) {
+        if k.chars().count() >= 2
+            && (target.starts_with(&k) || name_matches(&k, name, true, 2))
+            && !belongs_elsewhere(&e.text, name, groups)
+        {
             choices.push((
                 !target.starts_with(&k),
                 -(k.chars().count() as i32),
@@ -387,11 +435,12 @@ pub fn badge_counts(
         row.sort_by_key(|e| (e.y.div_euclid(10), e.x));
         let Some(first) = row.first() else { continue };
         let y = first.y;
-        let text = row
+        let mut line = row
             .iter()
             .filter(|e| (e.y - y).abs() <= 6 && !LABEL.is_match(&e.text))
-            .map(|e| e.text.as_str())
-            .collect::<String>();
+            .collect::<Vec<_>>();
+        line.sort_by_key(|e| e.x);
+        let text = line.iter().map(|e| e.text.as_str()).collect::<String>();
         let k = key(strip_tag(&text));
         if k.chars().count() < 2 {
             continue;
@@ -400,7 +449,8 @@ pub fn badge_counts(
             .iter()
             .filter(|g| {
                 let target = norm_name(g);
-                target.starts_with(&k) || k.starts_with(&target) || name_matches(&k, g, true, 2)
+                (target.starts_with(&k) || k.starts_with(&target) || name_matches(&k, g, true, 2))
+                    && !belongs_elsewhere(strip_tag(&text), g, groups)
             })
             .collect::<Vec<_>>();
         let mut count = None;
@@ -421,4 +471,48 @@ pub fn badge_counts(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::{Entry, belongs_elsewhere, reading_order};
+
+    fn groups() -> Vec<String> {
+        [
+            "27S🌟English答疑1群",
+            "27S💡English【答疑2群】",
+            "28E🍊English答疑3群",
+            "27S🏵English答疑3群",
+            "测试2群",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    #[test]
+    fn fs_read_027_truncated_rows_keep_brackets_and_read_left_to_right() {
+        // AA-052, captured 18:37: the sidebar shows "27S🏵English答…" for 1群 and 3群 and
+        // "27S💡 English【…" for 2群; OCR returned 2群's pieces at y 499 and 500.
+        let g = groups();
+        assert!(belongs_elsewhere("27SEnglish答...", &g[1], &g));
+        assert!(!belongs_elsewhere("27SEnglish 【...", &g[1], &g));
+        assert!(belongs_elsewhere("27SEnglish 【...", &g[0], &g));
+        assert!(!belongs_elsewhere("27SEnglish答...", &g[0], &g));
+        // Rows too short to tell, and rows that begin no name, keep the old rules.
+        assert!(!belongs_elsewhere("27S", &g[1], &g));
+        assert!(!belongs_elsewhere("27SEnglishx答疑2群", &g[1], &g));
+        let piece = |text: &str, x: i32, y: i32| Entry {
+            text: text.into(),
+            point: (f64::from(x), f64::from(y)),
+            x,
+            y,
+        };
+        let row = reading_order(vec![
+            piece("English 【...", 111, 499),
+            piece("value 是价值", 83, 526),
+            piece("27S", 83, 500),
+        ]);
+        let text = row.iter().map(|e| e.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(text, ["27S", "English 【...", "value 是价值"]);
+    }
 }
