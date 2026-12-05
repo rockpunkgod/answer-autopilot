@@ -125,6 +125,11 @@ pub fn name_matches(read: &str, target: &str, prefix: bool, extra: usize) -> boo
             target.next();
             matched += 1;
         } else {
+            // Numbered groups that differ only in their number are different groups: the
+            // "27S🏵English答疑3群" row is never "27S💡English【答疑2群】" (AA-052).
+            if ch.is_ascii_digit() && target.peek().is_some_and(char::is_ascii_digit) {
+                return false;
+            }
             stray += 1;
             if stray > extra {
                 return false;
@@ -197,4 +202,30 @@ pub fn read_title(rows: &[OcrRow], layout: &Layout) -> String {
         .map(|(_, r)| r.text.as_str())
         .collect::<String>();
     strip_tag(&line).to_owned()
+}
+
+#[cfg(test)]
+mod group_name_tests {
+    use super::{name_matches, title_matches};
+
+    #[test]
+    fn fs_read_025_numbered_groups_differing_in_their_number_never_match() {
+        // AA-052: the sidebar row of 3群 was taken for 2群, so 3群's unread badge scheduled 2群
+        // and the click on "2群" opened 3群.
+        let groups = [
+            "27S🌟English答疑1群",
+            "27S💡English【答疑2群】",
+            "28E🍊English答疑3群",
+            "27S🏵English答疑3群",
+        ]
+        .map(str::to_owned);
+        let row = "27SEnglish答疑3群";
+        assert!(!name_matches(row, &groups[1], true, 2));
+        assert!(name_matches(row, &groups[3], true, 2));
+        assert!(!title_matches(row, &groups[1], &groups));
+        // OCR noise still matches the right group: a truncated row and a stray extra letter.
+        assert!(name_matches("27SEnglish答疑2", &groups[1], true, 2));
+        assert!(name_matches("27SEnglishl【答疑2群】", &groups[1], true, 2));
+        assert!(title_matches("27SEnglish【答疑2群】", &groups[1], &groups));
+    }
 }

@@ -1085,6 +1085,16 @@
       "historical_ref": "AA-047 第465单 5 张照片入库 29 条，合成滚动画面；真实读屏帧只在本机核对，不入库"
     },
     {
+      "case_id": "FS-READ-025",
+      "domain": "reading",
+      "title": "只差群序号的两个群名互不匹配：3群的侧栏行不算2群的未读，也不会被当作2群点开",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::controls::group_name_tests::fs_read_025_numbered_groups_differing_in_their_number_never_match",
+      "historical_ref": "AA-052 27S💡English【答疑2群】12-01 起找不到群 161 次，合成群名"
+    },
+    {
       "case_id": "FS-VERIFY-017",
       "domain": "verification",
       "title": "写作题汇总只有标签加分数或“无”时记为无题号答案，不报格式无法识别",
