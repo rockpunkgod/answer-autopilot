@@ -970,6 +970,18 @@ fn fs_ticket_038_method_question_is_answered_from_the_module_that_defines_the_me
         route("听力", "没上过听力课，想知道并列删除是什么意思", None),
         "客观题方法"
     );
+    // Ticket 537: the same question put in the student's own words, without the method's name.
+    let described = "听力选项里的并列项直接排除，是哪个方法";
+    assert_eq!(route("听力", described, None), "客观题方法");
+    assert_eq!(
+        route("其他英语问题", "例子都不是答案吗", None),
+        "客观题方法"
+    );
+    // A grammar question that happens to hold both halves of a name is not one.
+    assert_eq!(
+        route("其他英语问题", "并列连词and前后要删除逗号吗", None),
+        "其他英语问题"
+    );
     // A numbered listening question, and one that names no method, stay listening questions.
     assert_eq!(route("听力", "听力第16题能用同源替换吗", None), "听力");
     assert_eq!(route("听力", "这道听力题能用同源替换吗", None), "听力");
@@ -977,6 +989,7 @@ fn fs_ticket_038_method_question_is_answered_from_the_module_that_defines_the_me
     let method = |material: &str, focus: &str| json!({"type":"客观题方法","material":material,"targets":"全部","images":[],"focus":focus});
     for (material, focus, module) in [
         ("并列删除", "想知道并列删除是什么意思", "阅读理解"),
+        ("听力方法：并列项能否排除", described, "阅读理解"),
         ("七选五整体做题思路", "三一致的顺序", "七选五"),
         ("完形的瞻前顾后", "", "完形填空"),
         ("instead 前后的褒贬搭配", "", ""),
@@ -1026,6 +1039,14 @@ fn fs_ticket_038_method_question_is_answered_from_the_module_that_defines_the_me
     let general = method("instead 前后的褒贬搭配", "");
     let general = prompts.answer_system(skill_kind(&general), "").unwrap();
     assert!(general.contains("路由说明") && !general.contains("阅读模块"));
-    // Replies keep the material's internal wording to themselves.
-    assert!(system.contains("课程资料里的内部说法") && system.contains("不写进回复"));
+    // Replies keep the material's internal wording to themselves. Ticket 537: the listening
+    // material itself says to tell the student a part is not yet accepted, and a rule placed
+    // before the material lost to it, so the rule now comes after.
+    let rule = system.find("内部说法").unwrap();
+    assert!(rule > system.find("阅读模块：并列删除的定义").unwrap());
+    assert!(system[rule..].contains("不写进回复") && system[rule..].contains("不提资料的状态"));
+    assert!(!system[..rule].contains("不写进回复"));
+    let listening = prompts.answer_system("听力", "").unwrap();
+    let rule = listening.find("内部说法").unwrap();
+    assert!(rule > listening.find("听力模块").unwrap());
 }

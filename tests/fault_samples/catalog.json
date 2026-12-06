@@ -1291,7 +1291,7 @@
       "reproducible_offline": true,
       "suite": "regression_tickets",
       "test_name": "fs_ticket_038_method_question_is_answered_from_the_module_that_defines_the_method",
-      "historical_ref": "AA-058 第 533 单问阅读方法的含义被判成听力，回复没讲方法含义并出现“已激活”“方法验收”，合成提问",
+      "historical_ref": "AA-058 第 533、537 单问阅读方法的含义被判成听力（后一单没说方法原名），回复没讲方法含义并出现“已激活”“方法验收”，合成提问",
       "evidence_gap": "只验证改判、模块选择和提示内容；装配作答提示处的调用（brain/conversation.rs）需要识别引擎，未单测。"
     },
     {

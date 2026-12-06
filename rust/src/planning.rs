@@ -30,14 +30,21 @@ static POINTS: LazyLock<Regex> = LazyLock::new(|| {
 /// naming the question type. Idioms such as 瞻前顾后 are left to the planner: a student may
 /// be asking how to say them.
 static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    let names = concat!(
         "三一致|褒贬一致|主客一致|同源替换|三化法|总起句做题法|对应词法|逻辑关系法",
         "|并列删除|因果选果|例子非答案|过度推测|比较级谨慎选|逻辑简化|题干永远对|题文同序",
         "|名词定出处|动词定逻辑|跳读定位|角色渗透|同根复现|大词原则|大小原则",
         "|首尾呼应法|核心名词法|重复定主旨|褒贬定态度|积极阅读法",
-    ))
-    .unwrap()
+    );
+    Regex::new(&format!("{names}|{DESCRIBED}")).unwrap()
 });
+/// Reading methods as students put them when they do not use the name (ticket 537 asked about
+/// "并列项直接排除"). Only an adverb may stand between the two halves of a name.
+const DESCRIBED: &str = concat!(
+    "并列(?:项|选项|的选项|成分|内容|部分)?(?:就|都|要|可以|直接|一律|先)*(?:删除|排除|删掉|删去|去掉)",
+    "|例子(?:就|都|一般|肯定)*(?:不是|非)答案|因果(?:关系)?(?:就|都|要)*选(?:结)?果",
+    "|过度推断|比较级(?:就|都|要|一般)*谨慎",
+);
 /// Which way a logic word leans, as taught for seven-choice ("instead 前面一般跟贬义"). The
 /// 前 or 后 of 以前, 之后, 最后 and the like says when, not where.
 static LEAN: LazyLock<Regex> = LazyLock::new(|| {

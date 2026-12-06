@@ -56,22 +56,23 @@ pub fn review_kind(t: &Value) -> &str {
 /// "" when the words name none or more than one. "阅读" and "七选五" in the topic count too.
 pub fn method_module(t: &Value) -> &'static str {
     static MODULES: LazyLock<[(&str, Regex); 3]> = LazyLock::new(|| {
+        let reading = concat!(
+            "阅读|同源替换|主客一致|比较级谨慎选|过度推测|因果选果|并列删除|例子非答案",
+            "|三化法|逻辑简化|题干永远对|题文同序|名词定出处|动词定逻辑|跳读定位",
+            "|首尾呼应法|核心名词法|重复定主旨|褒贬定态度|积极阅读法",
+        );
         [
-            (
-                "阅读理解",
-                concat!(
-                    "阅读|同源替换|主客一致|比较级谨慎选|过度推测|因果选果|并列删除|例子非答案",
-                    "|三化法|逻辑简化|题干永远对|题文同序|名词定出处|动词定逻辑|跳读定位",
-                    "|首尾呼应法|核心名词法|重复定主旨|褒贬定态度|积极阅读法",
-                ),
-            ),
+            ("阅读理解", format!("{reading}|{DESCRIBED}")),
             (
                 "七选五",
-                "七选五|七选5|7选5|三一致|总起句做题法|对应词法|逻辑关系法",
+                "七选五|七选5|7选5|三一致|总起句做题法|对应词法|逻辑关系法".to_owned(),
             ),
-            ("完形填空", "完形|瞻前顾后|角色渗透|同根复现|三读法"),
+            (
+                "完形填空",
+                "完形|瞻前顾后|角色渗透|同根复现|三读法".to_owned(),
+            ),
         ]
-        .map(|(kind, names)| (kind, Regex::new(names).unwrap()))
+        .map(|(kind, names)| (kind, Regex::new(&names).unwrap()))
     });
     if t["type"] != "客观题方法" {
         return "";
