@@ -290,10 +290,20 @@ impl NativeNavigation {
         }
         let mut trail: Vec<Step> = vec![];
         step(&mut trail, "start", &frame, &v);
-        for p in points(d, &frame, v.layout.sidebar, g, false, false)?
-            .into_iter()
-            .take(4)
-        {
+        // The open conversation is not `g`, so its row is passed over; and a click or a new
+        // message reorders the list, so the rows are read again before each click (AA-060).
+        let mut clicked: Vec<Point> = vec![];
+        for _ in 0..4 {
+            let side = v.layout.sidebar;
+            let found = match points(d, &frame, side, g, false, false) {
+                Ok(found) => found,
+                Err(e) if clicked.is_empty() => return Err(e),
+                Err(_) => break,
+            };
+            let Some(p) = sidebar::next_row(&frame.pixels, side, &found, &clicked) else {
+                break;
+            };
+            clicked.push(p);
             click(d, &frame, p)?;
             wait(600);
             frame = grab(d)?;
@@ -310,10 +320,8 @@ impl NativeNavigation {
         frame = grab(d)?;
         v = view(d, &frame)?;
         step(&mut trail, "search", &frame, &v);
-        if let Some(p) = points(d, &frame, v.layout.sidebar, g, false, false)?
-            .into_iter()
-            .next()
-        {
+        let found = points(d, &frame, v.layout.sidebar, g, false, false)?;
+        if let Some(p) = sidebar::next_row(&frame.pixels, v.layout.sidebar, &found, &[]) {
             click(d, &frame, p)?;
             wait(1000);
             frame = grab(d)?;

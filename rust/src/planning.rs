@@ -26,6 +26,28 @@ static POINTS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"第?\s*\d{1,3}\s*(?:题|空|小题)|这(?:道|个)?(?:题|空)|这篇|这一空|上面(?:那|这)")
         .unwrap()
 });
+/// Course methods for reading, seven-choice and cloze that a student may ask about without
+/// naming the question type. Idioms such as 瞻前顾后 are left to the planner: a student may
+/// be asking how to say them.
+static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        "三一致|褒贬一致|主客一致|同源替换|三化法|总起句做题法|对应词法|逻辑关系法",
+        "|并列删除|因果选果|例子非答案|过度推测|比较级谨慎选|逻辑简化|题干永远对|题文同序",
+        "|名词定出处|动词定逻辑|跳读定位|角色渗透|同根复现|大词原则|大小原则",
+        "|首尾呼应法|核心名词法|重复定主旨|褒贬定态度|积极阅读法",
+    ))
+    .unwrap()
+});
+/// Which way a logic word leans, as taught for seven-choice ("instead 前面一般跟贬义"). The
+/// 前 or 后 of 以前, 之后, 最后 and the like says when, not where.
+static LEAN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        "(?:^|[^以之然最目先背此])[前后][面边]?",
+        "(?:一般|通常|往往|必须|应该|只能|是否|是不是|都|要|常)*",
+        r"(?:跟|接|搭配|用|是)[^，。；？?！!\n]{0,6}[褒贬]义",
+    ))
+    .unwrap()
+});
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
@@ -83,6 +105,19 @@ pub fn route<'a>(kind: &'a str, material: &str, writing: Option<bool>) -> &'a st
     if material.contains("语法填空") && matches!(kind, "客观题方法" | "其他英语问题")
     {
         return "语法填空";
+    }
+    // A question that points at one item ("这个空", "第16题", "这道听力题") keeps its type.
+    let pointed = POINTS.is_match(material) || material.contains("听力题");
+    // Ticket 523: asked as a vocabulary question, the course's rule of thumb was answered
+    // from general usage and the reply contradicted the lecture.
+    if kind == "其他英语问题" && !pointed && (NAMED.is_match(material) || LEAN.is_match(material))
+    {
+        return "客观题方法";
+    }
+    // Ticket 533: a reading method heard in a listening lesson was planned as listening, whose
+    // material defines no method, and the reply could not say what the method was.
+    if kind == "听力" && !pointed && NAMED.is_match(material) {
+        return "客观题方法";
     }
     kind
 }

@@ -129,3 +129,31 @@ fn fs_verify_018_described_or_other_numbered_options_are_not_conclusions() {
     let wrong = check_summary("34题第四段说明能检测到尝试动作，A。", "34 B", false);
     assert!(wrong.contains("正文选A，汇总选B"), "{wrong}");
 }
+
+#[test]
+fn fs_verify_019_option_printed_with_two_words_run_together_is_on_the_page() {
+    // AA-059, ticket 524: the photo's text had "E.Achievingmore no longer holds the answer".
+    // The quoted option's words were looked up one by one, "achieving" was not a word on the
+    // page, the option was reported missing and the question was answered a second time.
+    let page = "The trip leads to a quieter plan. 10 Instead, the day begins to slow down.\n\
+        A.She knew a way out of town.\nB.He packed much lighter bags.\n\
+        C.Walking faster only makes matters worse.\nD.Yet he disagreed with the plan.\n\
+        E.Leavingearly no longer solves the problem.\nF.The mix of all that brought him relief.\n\
+        G.By staying longer, you can feel more settled.";
+    let paper = json!({"image_catalog":[{"image_number":1,"text":page}]});
+    let task = json!({"type":"七选五","images":[1],"targets":"10"});
+    let found = options::issues(&paper, &task, "10 E Leaving early no longer", "").unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    // Words that are nowhere on the page are still reported.
+    let absent = options::issues(&paper, &task, "10 E Sleeping early no longer", "").unwrap();
+    assert!(absent.iter().any(|issue| issue.3 == "absent"), "{absent:?}");
+    // Nor does a quote that only matches from the middle of a printed word.
+    let inside = options::issues(&paper, &task, "10 D agreed with the plan", "").unwrap();
+    assert!(inside.iter().any(|issue| issue.3 == "absent"), "{inside:?}");
+    // Found run together, the option must still carry the letter the reply gave it.
+    let letter = options::issues(&paper, &task, "10 D Leaving early no longer", "").unwrap();
+    assert!(letter.iter().any(|issue| issue.3 == "letter"), "{letter:?}");
+    // A short quote does not pass on a chance run of letters ("a way out" holds "away").
+    let short = options::issues(&paper, &task, "10 E Away", "").unwrap();
+    assert!(short.iter().any(|issue| issue.3 == "absent"), "{short:?}");
+}

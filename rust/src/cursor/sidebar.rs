@@ -189,6 +189,53 @@ pub fn list_matches(
         .map(|(_, _, x, y)| (x as f64, y as f64))
         .collect())
 }
+/// Whether the row at height `y` is the open conversation's: WeCom paints that row blue and
+/// leaves every other row light. Only pixels right of the avatars are counted; a white name on
+/// the blue row counts as light, and still leaves more blue than light.
+pub fn open_row(p: &Pixels, side: Rect, y: f64) -> bool {
+    let (left, right) = (
+        side.left + (side.right - side.left) * 9 / 20,
+        side.right - 12,
+    );
+    if p.rgb.len() != p.width * p.height * 3 || left < 0 || right <= left {
+        return false;
+    }
+    let (left, right) = (left as usize, (right as usize).min(p.width));
+    let (mut blue, mut light) = (0, 0);
+    for row in [y - 2., y, y + 2.] {
+        let row = row.round();
+        if row < 0. || row as usize >= p.height || right <= left {
+            continue;
+        }
+        let start = row as usize * p.width;
+        for c in p.rgb[(start + left) * 3..(start + right) * 3]
+            .as_chunks::<3>()
+            .0
+        {
+            let (high, low) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+            if c[2] >= 170 && c[2] - c[0].min(c[2]) >= 70 {
+                blue += 1;
+            } else if low >= 200 && high - low <= 24 {
+                light += 1;
+            }
+        }
+    }
+    blue > light
+}
+/// The candidate row to click next when the open conversation is not the wanted group (AA-060):
+/// "27S🌟English答…" and "27S🏵English答…" read alike, and the row that had just opened 3群 was
+/// clicked again. The open conversation's row is passed over, and so is a row at a height
+/// already clicked in this search: each candidate is tried once, as before, and the search box
+/// comes next. On the first click, when every candidate reads as open, the first is still
+/// clicked, as it always was.
+pub fn next_row(p: &Pixels, side: Rect, found: &[Point], clicked: &[Point]) -> Option<Point> {
+    found
+        .iter()
+        .copied()
+        .filter(|c| !open_row(p, side, c.1))
+        .find(|c| !clicked.iter().any(|d| (d.1 - c.1).abs() <= 10.))
+        .or_else(|| found.first().copied().filter(|_| clicked.is_empty()))
+}
 pub fn search_point(p: &Pixels, side: Rect, ocr: &mut PageOcr) -> Result<Point> {
     Ok(ocr_rows(p, rect(0, 0, side.right, 120), ocr)?
         .iter()
@@ -475,7 +522,7 @@ pub fn badge_counts(
 
 #[cfg(test)]
 mod row_tests {
-    use super::{Entry, belongs_elsewhere, reading_order};
+    use super::{Entry, Pixels, belongs_elsewhere, next_row, open_row, reading_order, rect};
 
     fn groups() -> Vec<String> {
         [
@@ -514,5 +561,97 @@ mod row_tests {
         ]);
         let text = row.iter().map(|e| e.text.as_str()).collect::<Vec<_>>();
         assert_eq!(text, ["27S", "English 【...", "value 是价值"]);
+    }
+
+    // A synthetic conversation list 377 wide: light rows 78 high from y 80, dark names at
+    // x 157..295, and the row whose name sits at `open` painted blue with a white name.
+    fn list(open: Option<i32>) -> Pixels {
+        let (w, h) = (377usize, 480usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            let middle = 80 + ((y as i32 - 80).div_euclid(78)) * 78 + 28;
+            let chosen = y >= 80 && open == Some(middle);
+            for x in 0..w {
+                let name = y >= 80 && (y as i32 - middle).abs() <= 9 && (157..295).contains(&x);
+                let inside = (80..368).contains(&x);
+                let c = match (chosen && inside, name && x % 3 != 0) {
+                    (true, true) => [255, 255, 255],
+                    (true, false) => [56, 135, 244],
+                    (false, true) => [26, 26, 26],
+                    (false, false) => [233, 238, 242],
+                };
+                rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&c);
+            }
+        }
+        Pixels {
+            rgb,
+            width: w,
+            height: h,
+            scale_x: 1.,
+            scale_y: 1.,
+        }
+    }
+
+    #[test]
+    fn fs_read_033_row_of_the_open_conversation_is_not_clicked_for_another_group() {
+        // AA-060, captured 14:26 and 16:10 on 12-06: for 1群 the list offered 3群's row at
+        // y 342 first and 1群's at y 186. 3群 opened, the title check refused it, and the same
+        // row was offered again after the search, so the send waited for a retry.
+        let side = rect(0, 0, 377, 480);
+        let offered = [(176., 342.), (226., 186.)];
+        // Nothing open among the candidates: the old order stands.
+        let before = list(Some(420));
+        assert!(open_row(&before, side, 420.) && !open_row(&before, side, 342.));
+        assert_eq!(next_row(&before, side, &offered, &[]), Some((176., 342.)));
+        // 3群 is open and is not the group wanted: its row is skipped, whether it was opened
+        // by this search or was open already.
+        let after = list(Some(342));
+        assert!(open_row(&after, side, 342.) && !open_row(&after, side, 186.));
+        assert_eq!(next_row(&after, side, &offered, &[]), Some((226., 186.)));
+        assert_eq!(
+            next_row(&after, side, &offered, &[(176., 342.)]),
+            Some((226., 186.))
+        );
+        // No conversation open, or a height outside the picture, is never "open".
+        let none = list(None);
+        assert!(!open_row(&none, side, 342.) && !open_row(&none, side, 4000.));
+        // A picture whose size and bytes disagree, or a sidebar outside it, reads as not open.
+        let mut short = list(Some(342));
+        short.rgb.pop();
+        assert!(!open_row(&short, side, 342.));
+        assert!(!open_row(&after, rect(377, 0, 754, 480), 342.));
+        assert!(open_row(&after, rect(0, 0, 500, 480), 342.));
+        assert!(open_row(&after, rect(40, 0, 377, 480), 342.));
+    }
+
+    #[test]
+    fn fs_read_034_rows_already_clicked_are_not_clicked_again_while_another_is_left() {
+        // AA-060 review: three rows that read alike, the wanted one offered last. Whichever of
+        // the first two is open, the other must not be clicked a second time before the third.
+        let side = rect(0, 0, 377, 480);
+        let offered = [(176., 108.), (176., 186.), (176., 264.)];
+        let mut clicked = vec![];
+        for (open, want) in [(None, 108.), (Some(108), 186.), (Some(186), 264.)] {
+            let next = next_row(&list(open), side, &offered, &clicked).unwrap();
+            assert_eq!(next.1, want, "{clicked:?}");
+            clicked.push(next);
+        }
+        // When the open row cannot be told (another theme), a clicked row is still not repeated.
+        let plain = list(None);
+        let two = [(176., 342.), (226., 186.)];
+        assert_eq!(
+            next_row(&plain, side, &two, &[(176., 342.)]),
+            Some((226., 186.))
+        );
+        // Every row tried once: none is clicked a second time, the search box comes next.
+        let tried = [(176., 342.), (226., 186.)];
+        assert_eq!(next_row(&list(Some(342)), side, &two, &tried), None);
+        assert_eq!(next_row(&plain, side, &two, &tried), None);
+        // The only candidate reads as open: clicked once, as before the change, then left alone.
+        let only = [(176., 342.)];
+        let open = list(Some(342));
+        assert_eq!(next_row(&open, side, &only, &[]), Some((176., 342.)));
+        assert_eq!(next_row(&open, side, &only, &only), None);
+        assert_eq!(next_row(&open, side, &[], &[]), None);
     }
 }

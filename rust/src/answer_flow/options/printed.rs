@@ -137,6 +137,19 @@ pub(super) fn page_quotes(choices: &[Choice], pages: &[String]) -> Vec<Issue> {
     if flat.trim().is_empty() {
         return vec![];
     }
+    // The page's letters with everything between them dropped, and where its words begin and
+    // end in that run. OCR sometimes prints two words as one ("Achievingmore"); a quote is
+    // still on the page when its letters run on there from the start of a word to the end of one.
+    let mut letters = String::new();
+    let (mut starts, mut ends) = (HashSet::new(), HashSet::new());
+    for word in flat
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+    {
+        starts.insert(letters.len());
+        letters.push_str(&word.to_ascii_lowercase());
+        ends.insert(letters.len());
+    }
     let mut vocabulary = HashSet::new();
     for word in flat
         .split(|c: char| !c.is_ascii_alphabetic())
@@ -191,17 +204,29 @@ pub(super) fn page_quotes(choices: &[Choice], pages: &[String]) -> Vec<Issue> {
                 continue;
             }
         }
-        if significant.iter().any(|&t| {
+        let run_on = if significant.iter().any(|&t| {
             !vocabulary.contains(t)
                 && !(t.len() >= 5
                     && vocabulary
                         .iter()
                         .any(|w| w.len().abs_diff(t.len()) <= 2 && similar(t, w) >= 0.8))
         }) {
-            out.push(Issue::new(c, "absent"));
-            continue;
-        }
-        let quoted = rx(&format!(r"(?i)(?<![A-Za-z]){}", q.join("[^A-Za-z]+")));
+            let run = q.concat();
+            if run.len() < 8
+                || !letters
+                    .match_indices(&run)
+                    .any(|(at, _)| starts.contains(&at) && ends.contains(&(at + run.len())))
+            {
+                out.push(Issue::new(c, "absent"));
+                continue;
+            }
+            true
+        } else {
+            false
+        };
+        // The letter printed before the quote is checked either way.
+        let between = if run_on { "[^A-Za-z]*" } else { "[^A-Za-z]+" };
+        let quoted = rx(&format!(r"(?i)(?<![A-Za-z]){}", q.join(between)));
         let mut labels = HashSet::new();
         for m in quoted.find_iter(&flat).flatten() {
             let before = &flat[..m.start()];

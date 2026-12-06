@@ -1267,6 +1267,64 @@
       "historical_ref": "AA-056 第 512 单请学生发后面那页，学生回“我写完了…没有后面了”"
     },
     {
+      "case_id": "FS-TICKET-036",
+      "domain": "ticket",
+      "title": "引用上次讲解追问课程方法、规划已有唯一一条方法任务时，不再为同一句话另加一条任务，一问只答一遍",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_036_quoted_method_followup_is_answered_once",
+      "historical_ref": "AA-057 第 513、529 单同一问题答了两遍，合成提问"
+    },
+    {
+      "case_id": "FS-TICKET-037",
+      "domain": "ticket",
+      "title": "没提题型地问课上讲的做题规律（某个逻辑词前后的褒贬等）按客观题方法作答，通用提示也不否定课上的讲法",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_037_course_rule_of_thumb_is_a_method_question_and_is_not_denied",
+      "historical_ref": "AA-058 第 523 单按词汇问题作答、否定了课上的讲法，学生第 524 单回头追问"
+    },
+    {
+      "case_id": "FS-TICKET-038",
+      "domain": "ticket",
+      "title": "问某个课程方法是什么意思时，带上定义该方法的课程模块作答；被判成听力的方法问题改按方法作答，回复不出现课程资料的内部说法",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_038_method_question_is_answered_from_the_module_that_defines_the_method",
+      "historical_ref": "AA-058 第 533 单问阅读方法的含义被判成听力，回复没讲方法含义并出现“已激活”“方法验收”，合成提问",
+      "evidence_gap": "只验证改判、模块选择和提示内容；装配作答提示处的调用（brain/conversation.rs）需要识别引擎，未单测。"
+    },
+    {
+      "case_id": "FS-VERIFY-019",
+      "domain": "verification",
+      "title": "照片文字把两个词连在一起印出时，所引选项仍算在卷面上，不误报缺少选项、不重答；词中间的匹配和字母不符仍报",
+      "reproducible_offline": true,
+      "suite": "regression_gap_review",
+      "test_name": "fs_verify_019_option_printed_with_two_words_run_together_is_on_the_page",
+      "historical_ref": "AA-059 第 524 单“E.Achievingmore no longer…”被报缺少所引选项并重答一次，合成卷面"
+    },
+    {
+      "case_id": "FS-READ-033",
+      "domain": "reading",
+      "title": "选群时跳过当前打开的会话所在行：刚点开的是别的群，就不再点它",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::sidebar::row_tests::fs_read_033_row_of_the_open_conversation_is_not_clicked_for_another_group",
+      "historical_ref": "AA-060 12-06 14:26、16:10 找不到群截图：1群与3群截断行读成同样文字，3群的行被连点，合成画面",
+      "evidence_gap": "只离线验证“哪一行是当前会话、候选里跳过它”；点选后重新读侧栏的整段流程依赖企业微信窗口，未离线回放。截断后只差表情的两行仍无法一次认准，首次可能先点开另一群（群标题核对拦截）。"
+    },
+    {
+      "case_id": "FS-READ-034",
+      "domain": "reading",
+      "title": "选群时本次点过的行不重复点：三行文字相同能轮到第三行，唯一候选读成已打开时仍点一次",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::sidebar::row_tests::fs_read_034_rows_already_clicked_are_not_clicked_again_while_another_is_left",
+      "historical_ref": "AA-060 独立审查：初版在两行之间来回点、唯一候选读成已打开时不点，合成画面"
+    },
+    {
       "case_id": "FS-TICKET-026",
       "domain": "ticket",
       "title": "明确非写作请求不从同页印刷标题推断作文补稿",

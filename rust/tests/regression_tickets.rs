@@ -799,3 +799,233 @@ fn fs_ticket_016_photo_only_nickname_is_an_identifier_not_student_words() {
     assert!(planning.contains(&identity), "{planning}");
     assert!(!planning.contains(&old_dialogue_line), "{planning}");
 }
+
+#[test]
+fn fs_ticket_036_quoted_method_followup_is_answered_once() {
+    use answer_autopilot::planning::quoted::rules;
+    // AA-057, tickets 513 and 529: the student quoted the last reply and asked about a course
+    // method. The plan had one method task for it; the local reading called the message a general
+    // grammar rule, a second task was added for the same words, and it was answered twice.
+    let ask = |parts: Vec<(i64, &str, bool)>| {
+        let parts = parts
+            .into_iter()
+            .map(|(id, words, quoted)| {
+                let mut part = json!({"id":id,"kind":"text","role":"student","text":words,"student_text":words});
+                if quoted {
+                    part["quoted"] = json!({"source":"answer","question_id":1,
+                        "text":"结构一致先看句式接不接得上。"});
+                }
+                part
+            })
+            .collect::<Vec<_>>();
+        json!({"parts":parts,"intent":{"reading":{"part_roles":{"11":"general_rule"}}}})
+    };
+    let method = |material: &str| {
+        vec![
+            json!({"type":"客观题方法","material":material,"targets":"全部","images":[],
+            "focus":"学生追问这个方法在做题时怎么起作用"}),
+        ]
+    };
+    let extra = |tasks: &[Value]| tasks.iter().filter(|t| t["quoted_rule"] == 11).count();
+    for (words, mention) in [
+        (
+            "结构一致好像筛不掉什么选项，是不是只有主语一致和时态一致才管用？",
+            false,
+        ),
+        ("找动词定位有时候来不及怎么办？是不是还得把整句看完。", true),
+    ] {
+        let mut parts = vec![(11, words, true)];
+        if mention {
+            parts.push((12, "@答疑助教老师", false));
+        }
+        let q = ask(parts);
+        let tasks = rules(
+            &q,
+            method("七选五三一致中结构一致的筛选作用（承接此前方法讲解）"),
+        )
+        .unwrap();
+        assert_eq!(tasks.len(), 1, "{words}: {tasks:?}");
+        assert_eq!(tasks[0]["type"], "客观题方法", "{words}");
+        // A rule task kept from an earlier round of planning is dropped as well.
+        let mut again = method("七选五三一致中结构一致的筛选作用");
+        again.push(
+            json!({"type":"其他英语问题","material":words,"focus":words,"targets":"全部",
+            "images":[],"quoted_rule":11}),
+        );
+        let tasks = rules(&q, again).unwrap();
+        assert_eq!((tasks.len(), extra(&tasks)), (1, 0), "{words}: {tasks:?}");
+    }
+    // A question typed straight after the mention is the one question all the same.
+    let glued = ask(vec![(
+        11,
+        "@答疑助教老师找动词定位有时候来不及怎么办",
+        true,
+    )]);
+    let tasks = rules(&glued, method("阅读定位：找不到动词时怎么办")).unwrap();
+    assert_eq!((tasks.len(), extra(&tasks)), (1, 0), "{tasks:?}");
+    // A grammar rule the method task does not answer still gets its own task.
+    let grammar = "那定语从句是不是都要有先行词？";
+    let tasks = rules(&ask(vec![(11, grammar, true)]), method("三化法怎么用")).unwrap();
+    assert_eq!(extra(&tasks), 1, "{tasks:?}");
+    // So does the quoted rule beside a second message with words of its own.
+    let two = ask(vec![
+        (11, "找动词定位有时候来不及怎么办？", true),
+        (12, "@答疑助教老师另外三化法怎么用", false),
+    ]);
+    let tasks = rules(&two, method("三化法怎么用")).unwrap();
+    assert_eq!(extra(&tasks), 1, "{tasks:?}");
+    // Beside other words the old test stands: the plan's method must be named in the message,
+    // and a method's name that holds a grammar word ("主语一致") is still that method's name.
+    let named = ask(vec![
+        (11, "主语一致怎么用", true),
+        (12, "另外三化法怎么用", false),
+    ]);
+    let tasks = rules(&named, method("主语一致（七选五）")).unwrap();
+    assert_eq!(extra(&tasks), 0, "{tasks:?}");
+    // And when the plan answers something other than one method question.
+    let reading =
+        vec![json!({"type":"阅读理解","material":"A篇","targets":"全部","images":[],"focus":""})];
+    let tasks = rules(
+        &ask(vec![(11, "找动词定位有时候来不及怎么办？", true)]),
+        reading,
+    )
+    .unwrap();
+    assert_eq!(extra(&tasks), 1, "{tasks:?}");
+}
+
+#[test]
+fn fs_ticket_037_course_rule_of_thumb_is_a_method_question_and_is_not_denied() {
+    use answer_autopilot::model_prompts::{AnswerPrompts, CLASSIFY};
+    use answer_autopilot::planning::{clean_tasks, route};
+    // AA-058, ticket 523: asked which words must follow something negative, as "instead" was
+    // said to, the plan made it a vocabulary question, the reply was written without the course
+    // material and said there was no such rule. The student wrote back that it was taught so.
+    for words in [
+        "老师，像instead这种前面必须跟贬义的词还有哪些",
+        "学生问 instead 前面是不是必须跟贬义词",
+        "课上说instead前面一般跟的是贬义，为什么",
+        "however后面一般接褒义吗",
+        "褒贬一致具体怎么判断",
+        "三一致的顺序是什么",
+        "同源替换找不到原词怎么办",
+        "课上提到的并列删除是什么意思",
+    ] {
+        assert_eq!(route("其他英语问题", words, None), "客观题方法", "{words}");
+    }
+    // Word meaning, word formation and grammar stay where they were.
+    for words in [
+        "stubborn是褒义还是贬义",
+        "这个词前面加un-就变成贬义了吗",
+        "定语从句是不是都要有先行词",
+        "宾语从句的时态一致怎么判断",
+        "instead和instead of有什么区别",
+        "瞻前顾后用英语怎么说",
+        "ambitious以前是贬义现在是褒义吗",
+        "proud最后是褒义还是贬义",
+        "aggressive之前是贬义词吗",
+        "前面是褒义，这个空为什么选贬义词",
+        "这道题能用同源替换吗",
+    ] {
+        assert_eq!(
+            route("其他英语问题", words, None),
+            "其他英语问题",
+            "{words}"
+        );
+    }
+    // Only the catch-all type is moved; a question type the plan named is kept.
+    assert_eq!(
+        route("完形填空", "前面是褒义，这个空为什么选贬义词", None),
+        "完形填空"
+    );
+    assert_eq!(route("语法填空", "褒贬一致具体怎么判断", None), "语法填空");
+    let planned = json!([{"type":"其他英语问题","material":"instead 前后的褒贬搭配",
+        "targets":"全部","images":[],
+        "focus":"学生问 instead 前面是否必须跟贬义词，还有哪些词有这种要求。"}]);
+    let tasks = clean_tasks(&planned, "其他英语问题", "全部", None);
+    assert_eq!(tasks[0]["type"], "客观题方法", "{tasks:?}");
+    assert!(CLASSIFY.contains("问课上讲的做题规律") && CLASSIFY.contains("没提题型也算"));
+    // When such a question still reaches the general prompt, the reply explains the rule of
+    // thumb and its limits instead of denying what was taught.
+    let empty = tempfile::tempdir().unwrap();
+    let mut prompts = AnswerPrompts::new(empty.path().into(), empty.path().into());
+    let system = prompts.answer_system("其他英语问题", "").unwrap();
+    assert!(
+        system.contains("把它当作做题时缩小范围的经验来讲") && system.contains("去否定课上的讲法"),
+    );
+    let reading = prompts.answer_system("阅读理解", "").unwrap();
+    assert!(!reading.contains("去否定课上的讲法"));
+}
+
+#[test]
+fn fs_ticket_038_method_question_is_answered_from_the_module_that_defines_the_method() {
+    use answer_autopilot::model_prompts::AnswerPrompts;
+    use answer_autopilot::planning::{
+        quoted::{method_module, skill_kind},
+        route,
+    };
+    // AA-058, ticket 533: asked what a reading method heard in a listening lesson meant, the plan
+    // made it a listening question. The listening material defines no method, so the reply
+    // could not say what the method was and spoke of the material's internal state instead.
+    assert_eq!(
+        route("听力", "没上过听力课，想知道并列删除是什么意思", None),
+        "客观题方法"
+    );
+    // A numbered listening question, and one that names no method, stay listening questions.
+    assert_eq!(route("听力", "听力第16题能用同源替换吗", None), "听力");
+    assert_eq!(route("听力", "这道听力题能用同源替换吗", None), "听力");
+    assert_eq!(route("听力", "听力怎么练才能听清数字", None), "听力");
+    let method = |material: &str, focus: &str| json!({"type":"客观题方法","material":material,"targets":"全部","images":[],"focus":focus});
+    for (material, focus, module) in [
+        ("并列删除", "想知道并列删除是什么意思", "阅读理解"),
+        ("七选五整体做题思路", "三一致的顺序", "七选五"),
+        ("完形的瞻前顾后", "", "完形填空"),
+        ("instead 前后的褒贬搭配", "", ""),
+        (
+            "instead 前后的褒贬搭配",
+            "学生问 instead 前面是否必须跟贬义词",
+            "七选五",
+        ),
+        ("阅读和七选五的方法区别", "", ""),
+    ] {
+        let task = method(material, focus);
+        assert_eq!(method_module(&task), module, "{material}");
+        let files = if module.is_empty() {
+            "客观题方法"
+        } else {
+            module
+        };
+        assert_eq!(skill_kind(&task), files, "{material}");
+    }
+    // A method question about a named passage keeps that passage's type; other types keep theirs.
+    assert_eq!(skill_kind(&method("A篇应用文第1题的定位", "")), "阅读理解");
+    let listening = json!({"type":"听力","material":"并列删除","focus":""});
+    assert_eq!(
+        (method_module(&listening), skill_kind(&listening)),
+        ("", "听力")
+    );
+    // The prompt then carries the module that defines the method, not the listening one.
+    let course = tempfile::tempdir().unwrap();
+    let references = course.path().join("gaokao-english/references");
+    std::fs::create_dir_all(&references).unwrap();
+    for (file, text) in [
+        ("../SKILL.md", "技能总则"),
+        ("delivery-contract.md", "交付约定"),
+        ("reading-comprehension.md", "阅读模块：并列删除的定义"),
+        ("router.md", "路由说明"),
+        ("listening.md", "听力模块"),
+    ] {
+        std::fs::write(references.join(file), text).unwrap();
+    }
+    let mut prompts = AnswerPrompts::new(course.path().into(), course.path().into());
+    let asked = method("并列删除", "想知道并列删除是什么意思");
+    let system = prompts.answer_system(skill_kind(&asked), "").unwrap();
+    assert!(
+        system.contains("阅读模块：并列删除的定义") && !system.contains("听力模块"),
+        "{system}"
+    );
+    let general = method("instead 前后的褒贬搭配", "");
+    let general = prompts.answer_system(skill_kind(&general), "").unwrap();
+    assert!(general.contains("路由说明") && !general.contains("阅读模块"));
+    // Replies keep the material's internal wording to themselves.
+    assert!(system.contains("课程资料里的内部说法") && system.contains("不写进回复"));
+}

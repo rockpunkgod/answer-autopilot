@@ -7,6 +7,9 @@ static CONNECT: LazyLock<Fancy> = LazyLock::new(|| {
         .unwrap()
 });
 static TERM: LazyLock<Regex> = LazyLock::new(|| Regex::new("从句|谓语|主语|宾语|先行词").unwrap());
+/// Course method names. "主语一致" names a method, so its "主语" is not a grammar term.
+static METHOD_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("(?:三|主语|主客|结构|时态|褒贬|动静|单复|内容)一致").unwrap());
 static RULE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("都|一般|是不是|是否|一定|也要|也需|必须|需要|要有").unwrap());
 static THIS: LazyLock<Regex> = LazyLock::new(|| {
@@ -49,8 +52,60 @@ pub fn review_kind(t: &Value) -> &str {
         "阅读理解"
     }
 }
+/// The one question type whose course module defines the method a method task asks about, or
+/// "" when the words name none or more than one. "阅读" and "七选五" in the topic count too.
+pub fn method_module(t: &Value) -> &'static str {
+    static MODULES: LazyLock<[(&str, Regex); 3]> = LazyLock::new(|| {
+        [
+            (
+                "阅读理解",
+                concat!(
+                    "阅读|同源替换|主客一致|比较级谨慎选|过度推测|因果选果|并列删除|例子非答案",
+                    "|三化法|逻辑简化|题干永远对|题文同序|名词定出处|动词定逻辑|跳读定位",
+                    "|首尾呼应法|核心名词法|重复定主旨|褒贬定态度|积极阅读法",
+                ),
+            ),
+            (
+                "七选五",
+                "七选五|七选5|7选5|三一致|总起句做题法|对应词法|逻辑关系法",
+            ),
+            ("完形填空", "完形|瞻前顾后|角色渗透|同根复现|三读法"),
+        ]
+        .map(|(kind, names)| (kind, Regex::new(names).unwrap()))
+    });
+    if t["type"] != "客观题方法" {
+        return "";
+    }
+    let topic = format!("{} {}", field(&t["material"], ""), field(&t["focus"], ""));
+    let mut found = MODULES.iter().filter(|(_, names)| names.is_match(&topic));
+    match (found.next(), found.next()) {
+        (Some((kind, _)), None) => kind,
+        // Which way a logic word leans is taught with the seven-choice methods (ticket 523).
+        (None, _) if LEAN.is_match(&topic) => "七选五",
+        _ => "",
+    }
+}
+/// The question type whose course files answer this task. A method question is answered from
+/// the module that defines the method (ticket 533 asked what 并列删除 meant and got the
+/// listening module, which defines nothing); one that names no module keeps the general files.
+pub fn skill_kind(t: &Value) -> &str {
+    let kind = s(&t["type"]);
+    if kind != "客观题方法" {
+        return kind;
+    }
+    match (review_kind(t), method_module(t)) {
+        ("", "") => kind,
+        ("", module) => module,
+        (subject, _) => subject,
+    }
+}
+/// Whether the words ask about a clause word or a sentence part, method names aside.
+fn grammar(words: &str) -> Result<bool, String> {
+    let words = METHOD_NAME.replace_all(words, " ");
+    Ok(CONNECT.is_match(&words).map_err(|e| e.to_string())? || TERM.is_match(&words))
+}
 fn covered(words: &str, ts: &[Value]) -> Result<bool, String> {
-    if CONNECT.is_match(words).map_err(|e| e.to_string())? || TERM.is_match(words) {
+    if grammar(words)? {
         return Ok(false);
     }
     let clauses = CLAUSES
@@ -93,6 +148,16 @@ pub fn rules(q: &Value, mut tasks: Vec<Value>) -> Result<Vec<Value>, String> {
     } else {
         &q["intent"]["reading"]["part_roles"]
     };
+    // One message with words is one question. A bare "@老师" beside it adds none; a question
+    // typed straight after the mention is still a question.
+    let sole = parts
+        .iter()
+        .filter(|p| {
+            let said = s(p.get("student_text").unwrap_or(&p["text"]));
+            !said.trim().is_empty() && !crate::intake_text::teacher_reminder(said)
+        })
+        .count()
+        == 1;
     let mut changed = false;
     for p in &parts {
         let words = s(&p["student_text"]);
@@ -102,7 +167,17 @@ pub fn rules(q: &Value, mut tasks: Vec<Value>) -> Result<Vec<Value>, String> {
         }
         let r = role.get(p["id"].to_string()).and_then(Value::as_str);
         let saved = tasks.iter().any(|t| t["quoted_rule"] == p["id"]);
-        if (r == Some("general_rule") || saved) && covered(words, &tasks)? {
+        // The plan's only task already answers this message as a method question (tickets 513
+        // and 529): a second task for the same words would answer it twice. Grammar words keep
+        // the rule task unless the student names a course method.
+        let planned = tasks
+            .iter()
+            .filter(|t| !truthy(&t["quoted_rule"]))
+            .collect::<Vec<_>>();
+        let answered = sole
+            && matches!(planned.as_slice(), [t] if t["type"] == "客观题方法")
+            && (!grammar(words)? || METHOD_NAME.is_match(words));
+        if answered || (r == Some("general_rule") || saved) && covered(words, &tasks)? {
             if saved {
                 tasks.retain(|t| t["quoted_rule"] != p["id"]);
                 changed = true;

@@ -102,7 +102,7 @@ fn build(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prompts::Answer
     // bind_gap_options returns a per-call copy for seven-choice tasks.
     let mut bound;let t=if kind=="七选五"{bound=printed_choices::bind_gap_options(q,t);&mut bound}else{t};
     let subject=if kind=="客观题方法"{crate::planning::quoted::review_kind(t)}else{&kind}.to_owned();
-    let system=prompts.answer_system(if subject.is_empty(){&kind}else{&subject},s(&st.values["answer_spec"])).map_err(|e|e.to_string())?;
+    let system=prompts.answer_system(crate::planning::quoted::skill_kind(t),s(&st.values["answer_spec"])).map_err(|e|e.to_string())?;
     let side=st.values["writing_image_side"].as_u64().unwrap_or(2400)as u32;
     if let Some(messages)=write_early(ocr,q,t,&kind,&system,index,total,side)?{return Ok(messages)}
     let mut scoped;let q=if truthy(&q["grading"]){let mut route=t.clone();route["type"]=subject.as_str().into();scoped=q.clone();scoped["grading"]=e::task_grading(q,&route);&scoped}else{q};
