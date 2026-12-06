@@ -167,6 +167,50 @@ fn story_names(text: &str) -> HashSet<String> {
         .map(|m| m.as_str().to_ascii_lowercase())
         .collect()
 }
+/// The passage names someone the essay writes about.
+fn names_character(passage: &str, essay: &str) -> bool {
+    let essay = essay.to_ascii_lowercase();
+    let words = essay
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .collect::<HashSet<_>>();
+    story_names(passage)
+        .iter()
+        .any(|n| words.contains(n.as_str()))
+}
+/// The passage of an essay reviewed without one (ticket 514: the essay came alone, the passage
+/// arrived while the review was still going out, and the same-essay check could not tell): the
+/// newest essay of this kind still waiting for its passage is the one when it is the only one in
+/// its ticket and the passage names one of its characters (AA-056).
+fn waiting_essay<'a>(
+    db: &Connection,
+    row: &Value,
+    unit: &Value,
+    earlier: &'a [Value],
+    taken: &HashSet<String>,
+) -> WorkResult<Option<&'a Value>> {
+    let waiting = earlier
+        .iter()
+        .filter(|e| {
+            e["kind"] == unit["kind"]
+                && !truthy(&e["source_prompt"])
+                && truthy(&e["source_draft"])
+                && !taken.contains(&e["source_draft"].to_string())
+        })
+        .collect::<Vec<_>>();
+    let Some(newest) = waiting.first() else {
+        return Ok(None);
+    };
+    let [e] = waiting
+        .iter()
+        .filter(|e| e["origin"] == newest["origin"])
+        .collect::<Vec<_>>()[..]
+    else {
+        return Ok(None);
+    };
+    let passage = text_of(db, row, &unit["source_prompt"])?;
+    let essay = text_of(db, row, &e["source_draft"])?;
+    Ok(names_character(&passage, &essay).then_some(*e))
+}
 /// An essay already reviewed against only part of its passage, the rest of which arrives now
 /// (ticket 494: the answer sheet carried the last two lines and the paragraph openings, and the
 /// full passage came 35 minutes later with "这是原文"). When the student only says these are the
@@ -212,14 +256,7 @@ fn reviewed_against_part<'a, F: FnMut(&str, &str, &str) -> bool>(
             return Ok(None);
         };
         let essay = text_of(db, row, &e["source_draft"])?;
-        let essay = essay.to_ascii_lowercase();
-        let words = essay
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .collect::<HashSet<_>>();
-        let named = story_names(&passage)
-            .iter()
-            .any(|n| words.contains(n.as_str()));
-        return Ok(named.then_some(*e));
+        return Ok(names_character(&passage, &essay).then_some(*e));
     }
     let mut found = vec![];
     for e in reviewed {
@@ -317,6 +354,12 @@ where
         let mut joined = u.clone();
         joined["status"] = "pending".into();
         let mut found = matches.into_iter().next();
+        if found.is_none()
+            && have == "source_prompt"
+            && let Some(e) = waiting_essay(db, row, u, &earlier, &taken)?
+        {
+            found = Some((e[need].to_string(), e));
+        }
         if found.is_none()
             && have == "source_prompt"
             && let Some(e) =
@@ -449,6 +492,10 @@ mod tests {
         Then I posted in the group chat. Paragraph 2: The neighbors responded to my post and came to 4B.";
 
     fn store(essays: &[(i64, &str)]) -> Store {
+        stored(essays, json!([[11, "中部至下半"]]))
+    }
+    /// The essays were reviewed with `prompt` as their passage; an empty list means none.
+    fn stored(essays: &[(i64, &str)], prompt: Value) -> Store {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let db = store.connection();
         let units = essays
@@ -456,7 +503,7 @@ mod tests {
             .enumerate()
             .map(|(i, (draft, label))| {
                 json!({"kind":"读后续写","label":label,"status":"answered","unit":i + 1,"origin":1,
-                    "source_prompt":[[11,"中部至下半"]],"source_draft":[[draft,"上半至下半"]],
+                    "source_prompt":prompt,"source_draft":[[draft,"上半至下半"]],
                     "first":"Let me fetch","last":"came to 4B."})
             })
             .collect::<Vec<_>>();
@@ -518,5 +565,26 @@ mod tests {
         assert!(prompt_only("这是原文\n＠晨晨老师"));
         assert!(!prompt_only("这是原文，帮我再改一下"));
         assert!(!prompt_only("@晨晨老师"));
+    }
+
+    #[test]
+    fn fs_ticket_034_passage_naming_the_essay_waiting_for_it_joins_that_essay() {
+        // AA-056, ticket 514: the essay was reviewed without its passage; the passage came while
+        // the review was going out, with other words around it, and the same-essay check could
+        // not tell. Its character names the essay, so the two are put together.
+        let waiting = stored(&[(10, "读后续写·育儿")], json!([]));
+        let joined = pair(
+            &waiting,
+            &["老师这是咱们作文原文", "老师我写完了，没有后面了"],
+        );
+        assert_eq!(joined["status"], "pending");
+        assert_eq!(joined["source_prompt"], json!([[20, "下半"]]));
+        assert_eq!(joined["source_draft"], json!([[10, "上半至下半"]]));
+        assert_eq!(joined["paired_from"]["question"], 1);
+        // An essay about someone else, or two essays in that ticket, stay apart.
+        let other = stored(&[(12, "读后续写·开门")], json!([]));
+        assert_eq!(pair(&other, &["老师这是原文"])["status"], "仅题面");
+        let two = stored(&[(10, "读后续写·育儿"), (12, "读后续写·开门")], json!([]));
+        assert_eq!(pair(&two, &["老师这是原文"])["status"], "仅题面");
     }
 }

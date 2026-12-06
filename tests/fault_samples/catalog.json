@@ -1247,6 +1247,26 @@
       "historical_ref": "AA-055 第 489 单说“完整原文不在这页”却没请学生发原文"
     },
     {
+      "case_id": "FS-TICKET-034",
+      "domain": "ticket",
+      "title": "作文先在没有原文时讲评，原文在讲评发送期间补来且同篇判断拿不准：原文里有那篇习作写到的人物就合并续答；别人的作文或同一单两篇时不合并",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::essay_history::tests::fs_ticket_034_passage_naming_the_essay_waiting_for_it_joins_that_essay",
+      "historical_ref": "AA-056 第 514 单补发第 512 单的读后续写原文，确定性同篇判断为空，只靠本地模型"
+    },
+    {
+      "case_id": "FS-TICKET-035",
+      "domain": "ticket",
+      "title": "学生已说作文写完了、后面没有了时，按写到这里为止评，不再要后面那一页",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_writing_planning",
+      "test_name": "fs_ticket_035_student_says_the_essay_ends_there",
+      "historical_ref": "AA-056 第 512 单请学生发后面那页，学生回“我写完了…没有后面了”"
+    },
+    {
       "case_id": "FS-TICKET-026",
       "domain": "ticket",
       "title": "明确非写作请求不从同页印刷标题推断作文补稿",

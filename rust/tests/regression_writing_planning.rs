@@ -113,3 +113,20 @@ fn fs_ticket_033_continuation_seen_without_its_passage_asks_for_it() {
             && system.contains("前面的消息里有原文就直接对照着讲，不要再要"),
     );
 }
+
+#[test]
+fn fs_ticket_035_student_says_the_essay_ends_there() {
+    // AA-056, ticket 514: asked for the page after "not only as a bookstore", the student said
+    // "我写完了…没有后面了"; the next reply must judge the ending as written, not ask again.
+    use answer_autopilot::model_prompts::AnswerPrompts;
+    let empty = tempfile::tempdir().unwrap();
+    let mut prompts = AnswerPrompts::new(empty.path().into(), empty.path().into());
+    for kind in ["应用文", "读后续写"] {
+        let system = prompts.answer_system(kind, "").unwrap();
+        assert!(
+            system.contains("学生已经说写完了、后面没有了，就按写到这里为止来评")
+                && system.contains("不再要后面那一页"),
+            "{kind}"
+        );
+    }
+}
