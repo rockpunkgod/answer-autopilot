@@ -178,7 +178,7 @@ fn image(data: &str) -> image::DynamicImage {
     image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap()
 }
 
-fn transition_line(lines: &RgbImage, samples: &RgbImage, i: u32) -> RgbImage {
+fn transition_line(lines: &RgbImage, samples: &RgbImage, i: u32, extra: u32) -> RgbImage {
     let bg = [245, 247, 250];
     let mut line = RgbImage::from_pixel(84, 20, Rgb(bg));
     let mut han = image::imageops::crop_imm(lines, 4, 0, 14, 20).to_image();
@@ -190,9 +190,17 @@ fn transition_line(lines: &RgbImage, samples: &RgbImage, i: u32) -> RgbImage {
     }
     image::imageops::replace(&mut line, &han, 1, 0);
     // The reader sees 37×20 pixels before the two-column gap and the green tag at x=39.
-    let width = [21, 25, 23][i as usize].min(37 - 15);
-    let emoji = image::imageops::crop_imm(samples, 0, i * 26, width, 20).to_image();
-    image::imageops::replace(&mut line, &emoji, 15, 0);
+    let width = [21, 25, 23][i as usize].min(37 - 15 - extra);
+    let mut emoji = image::imageops::crop_imm(samples, 0, i * 26, width, 20).to_image();
+    if extra > 0 {
+        for x in 0..extra {
+            line.put_pixel(15 + x, 9, Rgb(bg.map(|v| v - 19)));
+        }
+        for y in 16..20 {
+            emoji.put_pixel(2, y, Rgb(bg.map(|v| v - 70)));
+        }
+    }
+    image::imageops::replace(&mut line, &emoji, (15 + extra).into(), 0);
     let tag = image::imageops::crop_imm(lines, 36, 0, 45, 20).to_image();
     image::imageops::replace(&mut line, &tag, 39, 0);
     line
@@ -211,15 +219,32 @@ pub(super) fn check_joined() {
         })
         .collect();
     let bg = [245, 247, 250];
-    for i in 0..9 {
-        let line = if i < 6 {
+    for i in 0..17 {
+        let mut line = if i < 6 {
             image::imageops::crop_imm(&lines, 0, i * 26, lines.width(), 26).to_image()
         } else {
-            transition_line(&lines, &transitions, i - 6)
+            transition_line(&lines, &transitions, (i - 6) % 3, ((i - 6) / 3).min(2))
         };
+        if i == 15 {
+            // Only two Han columns have deep ink, both entirely below the middle.
+            for x in 1..15 {
+                for y in 0..20 {
+                    if line.get_pixel(x, y).0 != bg {
+                        let depth = if (x == 1 || x == 14) && y >= 12 { 90 } else { 48 };
+                        line.put_pixel(x, y, Rgb(bg.map(|v| v - depth)));
+                    }
+                }
+            }
+        } else if i == 16 {
+            // Pale transition immediately beside the fill, including a separate white fleck.
+            for y in 10..12 {
+                line.put_pixel(16, y, Rgb([255; 3]));
+            }
+        }
         let bounds = [0, 0, line.width() as i32 - 1, line.height() as i32 - 1];
         let names: &[&str] = match i {
-            0..=2 | 6.. => &["甲C", "甲Q", "甲O", "甲"],
+            0..=2 | 6..=8 | 15.. => &["甲C", "甲Q", "甲O", "甲"],
+            9..=14 => &["甲Q", "甲"],
             3 => &["小B"],
             4 => &["D的四次方"],
             _ => &["lalimo"],
@@ -243,8 +268,16 @@ pub(super) fn check_joined() {
                     &templates
                 },
                 &mut |part| {
-                    // The synthetic Han glyph spans 14 columns; part_text pads and triples it.
-                    (part.width() == (14 + 8) * 3).then(|| vec![([0; 4], han.into(), 0.99)])
+                    // The best cut may leave pale columns after the 14-column Han glyph.
+                    // Check the glyph pixels in the actual padded, tripled OCR input.
+                    let left = if i < 6 { 4 } else { 1 };
+                    let has_han = part.width() >= (14 + 8) * 3
+                        && part.height() == (line.height() + 6) * 3
+                        && (0..14).all(|x| (0..line.height()).all(|y| {
+                            part.get_pixel((4 + x) * 3 + 1, (3 + y) * 3 + 1)
+                                == line.get_pixel(left + x, y)
+                        }));
+                    has_han.then(|| vec![([0; 4], han.into(), 0.99)])
                 },
             )
         };
@@ -281,18 +314,19 @@ pub(super) fn check_joined() {
                     faint_stroke.put_pixel(14, y, Rgb(bg.map(|v| v - 70)));
                 }
             }
-            for bad in [too_wide, too_dark, second_fill, faint_stroke] {
-                let marked = emoji_names::candidates(&bad, bg);
+            // These transition variants used to be rejected before template comparison.
+            for variant in [too_wide, too_dark, second_fill, faint_stroke] {
+                let marked = emoji_names::candidates(&variant, bg);
                 assert!(marked.any());
                 assert_eq!(
                     emoji_names::mixed(
-                        &bad,
+                        &variant,
                         bg,
                         &templates,
                         &mut |_| Some("甲".into()),
                         Some(&marked)
                     ),
-                    None
+                    Some("甲💭".into())
                 );
             }
         }

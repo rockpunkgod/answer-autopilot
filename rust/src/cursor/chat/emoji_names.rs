@@ -5,6 +5,7 @@
 use answer_vision::photos::resize_pixels;
 use image::{RgbImage, RgbaImage};
 use regex::Regex;
+use std::ops::RangeInclusive;
 use std::sync::{LazyLock, OnceLock};
 
 const INK: u8 = 18;
@@ -160,7 +161,8 @@ fn nickname_parts(
     }
     let misfit = |l: u32, r: u32| {
         let b = ink_box(view, bg, l, r)?;
-        let c = templates[identify_best(view, bg, b, templates)?].content;
+        let (_, index) = identify_best(view, bg, b, templates)?;
+        let c = templates[index].content;
         let seen = (b[2] - b[0] + 1) as f32 / (b[3] - b[1] + 1) as f32;
         let drawn = (c[2] - c[0] + 1) as f32 / (c[3] - c[1] + 1) as f32;
         Some((seen / drawn).ln().abs())
@@ -205,7 +207,7 @@ pub(super) fn read_mixed(
 pub(super) struct Candidates {
     spans: Vec<(u32, u32, u32)>,
     columns: Vec<u32>,
-    joined_starts: Vec<u32>,
+    joined_ranges: Vec<RangeInclusive<u32>>,
     pub single_symbol: bool,
 }
 impl Candidates {
@@ -215,10 +217,9 @@ impl Candidates {
     }
 }
 
-// Walk left through the fill that supplied the candidate. A text column at the
-// join can be quite faint (71–72 levels on the supplied crops). Require a
-// legible stretch on its left and several filled columns on its right.
-fn joined_start(view: &RgbImage, bg: [u8; 3], left: u32, patch: u32, fill: [u8; 3]) -> Option<u32> {
+fn joined_range(
+    view: &RgbImage, bg: [u8; 3], left: u32, patch: u32, fill: [u8; 3],
+) -> Option<RangeInclusive<u32>> {
     let filled = |x| {
         let mut consecutive = 0;
         for y in 0..view.height() {
@@ -233,41 +234,48 @@ fn joined_start(view: &RgbImage, bg: [u8; 3], left: u32, patch: u32, fill: [u8; 
         false
     };
     // Common darkening across RGB separates a grey stroke from a ClearType fringe.
-    const STROKE_DEPTH: u8 = 64;
-    let darkness = |p: [u8; 3]| (0..3).map(|c| bg[c].saturating_sub(p[c])).min().unwrap();
-    let stroke = |x, min_depth| (0..view.height()).any(|y| {
+    let stroke = |x| (0..view.height()).any(|y| {
         let p = view.get_pixel(x, y).0;
-        p.iter().max().unwrap() - p.iter().min().unwrap() < 36 && darkness(p) >= min_depth
+        p.iter().max().unwrap() - p.iter().min().unwrap() < 36
+            && (0..3).all(|c| bg[c].saturating_sub(p[c]) >= 64)
     });
-    let mut start = patch;
-    while start > left && filled(start - 1) { start -= 1; }
-    // Of 59 white-balloon lines, 40 had a direct join and 19 had four
-    // transition columns (depth <= 60, next to strokes of depth 108–131).
-    let max_columns = if (0..3).all(|c| fill[c] >= bg[c]) { 4 } else { 2 };
-    let mut darkest_transition = 0;
-    for _ in 0..max_columns {
-        if start == left || stroke(start - 1, STROKE_DEPTH) { break; }
-        let x = start - 1;
-        let depth = (0..view.height())
-            .map(|y| darkness(view.get_pixel(x, y).0)).max().unwrap_or(0);
-        if depth >= STROKE_DEPTH || filled(x) { return None; }
-        darkest_transition = darkest_transition.max(depth);
-        start -= 1;
+    let mut fill_start = patch;
+    while fill_start > left && filled(fill_start - 1) { fill_start -= 1; }
+    let mut strokes = (left..fill_start).filter(|&x| stroke(x));
+    let first = strokes.next()?;
+    strokes.next()?;
+    // Observed transitions span 0–6 columns. Score both ends of the eight-column
+    // window regardless of intermediate ink, including dark pixels in a balloon tail.
+    Some((first + 1).max(fill_start.saturating_sub(8))..=fill_start)
+}
+
+fn joined_start(
+    view: &RgbImage, bg: [u8; 3], starts: RangeInclusive<u32>, right: u32, templates: &[Template],
+) -> Option<(u32, usize)> {
+    let mut lowest = f32::INFINITY;
+    let mut best: Option<(u32, usize)> = None;
+    let end = (right + 4).min(view.width());
+    for start in starts {
+        let Some([l, t, r, b]) = ink_box(view, bg, start, right) else { continue };
+        // Keep the normal alignment margin on the right, and exclude text on the left.
+        let crop = image::imageops::crop_imm(view, start, 0, end - start, view.height()).to_image();
+        let bounds = [l - start, t, r - start, b];
+        let Some((distance, index)) = identify_best(&crop, bg, bounds, templates) else { continue };
+        if distance < lowest {
+            lowest = distance;
+            best = Some((start, index));
+        } else if distance == lowest
+            && best.is_some_and(|(_, i)| templates[i].text != templates[index].text)
+        {
+            best = None;
+        }
     }
-    if start < left + 4 || !stroke(start - 1, STROKE_DEPTH.max(darkest_transition + 16))
-        || filled(start - 1) || (left..start).filter(|&x| stroke(x, STROKE_DEPTH)).take(3).count() < 3 {
-        return None;
-    }
-    let [l, t, r, b] = ink_box(view, bg, left, start - 1)?;
-    // A solid side of a two-colour emoji is not a separate text glyph.
-    let ink = (l..=r).map(|x| (t..=b).filter(|&y| contrast(view.get_pixel(x, y).0, bg) >= INK).count())
-        .sum::<usize>();
-    (ink * 3 < ((r - l + 1) * (b - t + 1)) as usize * 2).then_some(start)
+    best
 }
 
 pub(super) fn candidates(view: &RgbImage, bg: [u8; 3]) -> Candidates {
     let mut found = Candidates {
-        spans: runs(view, bg), columns: Vec::new(), joined_starts: Vec::new(), single_symbol: false,
+        spans: runs(view, bg), columns: Vec::new(), joined_ranges: Vec::new(), single_symbol: false,
     };
     if found.spans.len() > MAX_MIXED_RUNS { return found; }
     for &(l, r, _) in &found.spans {
@@ -291,8 +299,8 @@ pub(super) fn candidates(view: &RgbImage, bg: [u8; 3]) -> Candidates {
                 let rim = |xx| contrast(view.get_pixel(xx, y+1).0, bg) >= delta.saturating_add(gap);
                 if coloured || delta <= 110 && (l..x).any(rim) && (x+3..=r).any(rim) {
                     found.columns.push(x + 1);
-                    if let Some(start) = joined_start(view, bg, l, x + 1, p) {
-                        found.joined_starts.push(start);
+                    if let Some(range) = joined_range(view, bg, l, x + 1, p) {
+                        found.joined_ranges.push(range);
                     }
                     let width = found.spans.last().unwrap().1 - found.spans[0].0 + 1;
                     found.single_symbol = width <= view.height() && found.spans.iter().all(|&(a, _, ink)| {
@@ -333,10 +341,14 @@ pub(super) fn mixed(
     if layout.spans.len() > MAX_MIXED_RUNS {
         return None;
     }
+    let mut joined = Vec::new();
     let split: Vec<_> = layout.spans
         .iter().copied()
         .flat_map(|run| {
-            if let Some(&start) = layout.joined_starts.iter().find(|x| (run.0..=run.1).contains(x)) {
+            if let Some(range) = layout.joined_ranges.iter().find(|r| (run.0..=run.1).contains(r.start()))
+                && let Some((start, index)) = joined_start(glyphs, background, range.clone(), run.1, templates)
+            {
+                joined.push((start, run.1, index));
                 let mut parts = vec![(run.0, start - 1, false)];
                 parts.extend(nickname_parts(glyphs, background, (start, run.1, 0), templates));
                 parts
@@ -376,7 +388,10 @@ pub(super) fn mixed(
                 .get_or_insert_with(|| {
                     let b = tall(i, e)?;
                     let start = runs[i].0;
-                    if layout.joined_starts.contains(&start) {
+                    if let Some(&(_, right, index)) = joined.iter().find(|j| j.0 == start) {
+                        if runs[e].1 == right {
+                            return Some(templates[index].text.clone());
+                        }
                         // The three-pixel scoring margin must not include the touching Han strokes.
                         let symbol = image::imageops::crop_imm(glyphs, start, 0,
                             glyphs.width() - start, glyphs.height()).to_image();
@@ -551,7 +566,7 @@ fn over(prem: &[u8], bg: [u8; 3]) -> [f32; 3] {
 
 // Returns the symbol text when one template is clearly closest.
 fn identify(view: &RgbImage, bg: [u8; 3], b: [u32; 4], templates: &[Template]) -> Option<String> {
-    identify_best(view, bg, b, templates).map(|i| templates[i].text.clone())
+    identify_best(view, bg, b, templates).map(|(_, i)| templates[i].text.clone())
 }
 
 // The template of the symbol in `b`, when one symbol is clearly closest.
@@ -560,14 +575,14 @@ fn identify_best(
     bg: [u8; 3],
     b: [u32; 4],
     templates: &[Template],
-) -> Option<usize> {
+) -> Option<(f32, usize)> {
     let fine = ranked(view, bg, b, templates);
     let (d1, best) = *fine.first()?;
     let d2 = fine
         .iter()
         .find(|(_, i)| templates[*i].text != templates[best].text)
         .map_or(f32::INFINITY, |r| r.0);
-    (d1 <= MAX_DISTANCE && d2 >= d1 * LEAD_RATIO && d2 - d1 >= LEAD_GAP).then_some(best)
+    (d1 <= MAX_DISTANCE && d2 >= d1 * LEAD_RATIO && d2 - d1 >= LEAD_GAP).then_some((d1, best))
 }
 
 #[cfg(test)]
@@ -853,7 +868,7 @@ mod tests {
             line.put_pixel(16 + x, 3 + y, image::Rgb([p[0], p[1], p[2]]));
         }
         let marked = candidates(&line, bg);
-        assert_eq!(marked.joined_starts, [16]);
+        assert_eq!(marked.joined_ranges, std::slice::from_ref(&(8..=16)));
         let templates = [template("🔷", icon)];
         assert_eq!(mixed(&line, bg, &templates, &mut |text| {
             (text.width() == 14).then(|| "甲".to_owned())
@@ -861,9 +876,39 @@ mod tests {
         for x in 2..16 {
             for y in 3..18 { line.put_pixel(x, y, image::Rgb([39; 3])); }
         }
-        assert!(candidates(&line, bg).joined_starts.is_empty());
+        // Even with the same candidate range, an unreadable left half cannot supply a name.
+        let solid = candidates(&line, bg);
+        assert_eq!(solid.joined_ranges, std::slice::from_ref(&(8..=16)));
+        assert_eq!(mixed(&line, bg, &templates, &mut |_| None, Some(&solid)), None);
         let dark = image::imageops::crop_imm(&line, 2, 0, 14, 22).to_image();
         assert!(candidates(&dark, bg).any());
+
+        // Only two neutral columns in the lower half, with shallow ink all the way to the fill.
+        for x in 2..16 {
+            for y in 3..18 {
+                let depth = if (x == 6 || x == 12) && y == 17 { 64 } else { 32 };
+                line.put_pixel(x, y, image::Rgb(bg.map(|v| v - depth)));
+            }
+        }
+        assert_eq!(candidates(&line, bg).joined_ranges, std::slice::from_ref(&(8..=16)));
+        line.put_pixel(6, 17, image::Rgb(bg.map(|v| v - 32)));
+        assert!(candidates(&line, bg).joined_ranges.is_empty());
+    }
+
+    #[test]
+    fn joined_cuts_choose_lowest_distance_and_reject_tied_names() {
+        let whole = RgbaImage::from_fn(22, 16, |x, _| {
+            if x < 6 { Rgba([230, 40, 30, 255]) } else { Rgba([30, 150, 200, 255]) }
+        });
+        let view = RgbImage::from_fn(22, 16, |x, y| {
+            let [r, g, b, _] = whole.get_pixel(x, y).0;
+            image::Rgb([r, g, b])
+        });
+        let suffix = crop_rgba(&whole, [6, 0, 21, 15]);
+        let templates = [template("🌞", whole), template("🔷", suffix)];
+        assert_eq!(joined_start(&view, BG, 0..=0, 21, &templates), Some((0, 0)));
+        assert_eq!(joined_start(&view, BG, 5..=6, 21, &templates), Some((6, 1)));
+        assert_eq!(joined_start(&view, BG, 0..=6, 21, &templates), None);
     }
 
     #[test]
