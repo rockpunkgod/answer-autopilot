@@ -62,13 +62,24 @@ impl Pool {
         Ok(pool)
     }
     pub fn tick(&self, cfg: &Settings, store: &mut Store) -> Result<(), String> {
+        self.tick_except(cfg, store, None)
+    }
+    /// As `tick`, but tickets of `busy`, the group the window is reading right now, stay in
+    /// collection: a message still being read in could otherwise restart a ticket already sent
+    /// to the model.
+    pub fn tick_except(
+        &self,
+        cfg: &Settings,
+        store: &mut Store,
+        busy: Option<&str>,
+    ) -> Result<(), String> {
         let time = now();
         let settle = cfg.values["settle_seconds"].as_f64().unwrap_or(20.);
         store
             .connection()
             .execute(
-                "UPDATE questions SET status='READY' WHERE status='COLLECTING' AND updated_at<=?",
-                [time - settle],
+                "UPDATE questions SET status='READY' WHERE status='COLLECTING' AND updated_at<=? AND group_name IS NOT ?",
+                rusqlite::params![time - settle, busy],
             )
             .map_err(|e| e.to_string())?;
         // The marker and the make-up ticket must survive interruption together.
@@ -128,5 +139,42 @@ impl Drop for Pool {
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fs_infra_015_the_group_being_read_keeps_its_tickets_in_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+        for group in ["fixture-busy", "fixture-idle"] {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO questions(group_name,student,status,created_at,updated_at) VALUES(?,'合成学生','COLLECTING','2026-01-01T00:00:00+09:00',1.0)",
+                    [group],
+                )
+                .unwrap();
+        }
+        let cfg = Settings::load(dir.path());
+        let pool = Pool::start(|_, _| Ok(())).unwrap();
+        let status = |store: &Store, group: &str| {
+            store
+                .connection()
+                .query_row(
+                    "SELECT status FROM questions WHERE group_name=?",
+                    [group],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        pool.tick_except(&cfg, &mut store, Some("fixture-busy"))
+            .unwrap();
+        assert_eq!(status(&store, "fixture-busy"), "COLLECTING");
+        assert_ne!(status(&store, "fixture-idle"), "COLLECTING");
+        // Once the read ends, the next ordinary tick settles it as before.
+        pool.tick(&cfg, &mut store).unwrap();
+        assert_ne!(status(&store, "fixture-busy"), "COLLECTING");
     }
 }

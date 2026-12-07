@@ -2,7 +2,7 @@
 use super::{
     fingerprint::{
         ack_name_variant, name_similarity, norm_name, plain, read_address_variant,
-        read_sender_variant,
+        read_own_lines_alone, read_own_lines_variant, read_sender_variant, text_key,
     },
     receipts::same,
 };
@@ -155,6 +155,7 @@ impl Search<'_> {
         let (index, m) = self.current[end];
         let (j, r) = stored[pos];
         read_sender_variant(m, r)
+            || read_own_lines_variant(m, r)
             || end > 0
                 && pos > 0
                 && self.stamps[index].is_some()
@@ -237,10 +238,18 @@ impl Search<'_> {
             let text = streak.iter().any(|(_, r)| r["kind"] == "text");
             // A new nickname variant is evidence for a sequence, not a
             // standalone anchor. Keep the existing single-row evidence rules.
-            let long = ordinary
+            // A long bubble of ours whose readable lines agree is as strong as
+            // a long exact text, provided no other stored bubble agrees too.
+            let lines = !ordinary && read_own_lines_alone(m, last);
+            let long = (ordinary || lines)
                 && m["kind"] == "text"
                 && s(m, "fingerprint").chars().count() >= 15
-                && stored.iter().filter(|(_, r)| same(m, r)).take(2).count() == 1;
+                && stored
+                    .iter()
+                    .filter(|(_, r)| same(m, r) || lines && read_own_lines_variant(m, r))
+                    .take(2)
+                    .count()
+                    == 1;
             let first = ordinary
                 && self.allow_single
                 && stored.len() == 1
@@ -477,6 +486,53 @@ pub fn anchor(
     best.map(|(_, i)| i)
 }
 
+/// Our own bubbles stored from a screen that cut them (the end of a paragraph cut at the top,
+/// or its start cut at the bottom, give or take four stray characters of the line cut through)
+/// are compared by the text we actually sent, when exactly one recent answer paragraph starts
+/// or ends with what was stored. A whole message of ours, or
+/// nearly all of one, is compared as stored. Only the copy used for matching changes; the
+/// stored rows stay as they are.
+pub fn with_sent_text(rows: &[Value], sent: &[Value]) -> Vec<Value> {
+    let keys = sent
+        .iter()
+        .map(|e| (e, plain(&text_key(s(e, "text")))))
+        .collect::<Vec<_>>();
+    rows.iter()
+        .map(|r| {
+            let part = plain(s(r, "fingerprint"));
+            let n = part.chars().count();
+            if r["side"] != "right"
+                || r["kind"] != "text"
+                || n < 6
+                || keys
+                    .iter()
+                    .any(|(_, k)| k.contains(&part) && n * 100 >= k.chars().count() * 92)
+            {
+                return r.clone();
+            }
+            // A line cut through at the edge of the screen leaves a few stray characters.
+            let chars = part.chars().collect::<Vec<_>>();
+            let owns = |k: &str| {
+                (0..=4).filter(|cut| n >= cut + 6).any(|cut| {
+                    k.ends_with(&chars[cut..].iter().collect::<String>())
+                        || k.starts_with(&chars[..n - cut].iter().collect::<String>())
+                })
+            };
+            let mut owners = keys
+                .iter()
+                .filter(|(e, k)| e["kind"] == "answer" && owns(k));
+            match (owners.next(), owners.next()) {
+                (Some((entry, _)), None) => {
+                    let mut copy = r.clone();
+                    copy["fingerprint"] = text_key(s(entry, "text")).into();
+                    copy["text"] = entry["text"].clone();
+                    copy
+                }
+                _ => r.clone(),
+            }
+        })
+        .collect()
+}
 pub fn history_anchor(
     view: &[Value],
     screen: Option<&[Value]>,

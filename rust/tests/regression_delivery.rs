@@ -710,3 +710,117 @@ fn fs_delivery_013_short_ack_ambiguous_or_absent_reader_bubbles_do_not_confirm()
     let (qid, at) = ack_checkpoint(&mut store);
     recover_ack(&mut store, qid, at + 30.0, false);
 }
+
+#[test]
+fn fs_delivery_014_tickets_keep_their_order_in_a_group_and_a_retry_wait_lets_only_acks_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let db = store.connection();
+    let group = |name: &str| vec![name.to_owned()];
+    let started = |id: i64, at: &str| {
+        db.execute(
+            "UPDATE questions SET created_at=? WHERE id=?",
+            params![at, id],
+        )
+        .unwrap();
+    };
+    let ready_in = |name: &str| {
+        queue::schedule(db, &group(name), 2000.0, 300.0, true)
+            .unwrap()
+            .ready
+    };
+    // Within a group tickets keep their order: the earlier answer goes before a later “收到”.
+    let answer = seed_answered(&store, "群A", "合成学生甲", "ANSWERED", "SENT", "第一段。");
+    let other = seed_answered(&store, "群A", "合成学生丙", "ANSWERED", "SENT", "第一段。");
+    let ack = seed_answered(&store, "群A", "合成学生乙", "READY", "DUE", "");
+    let ready = ready_in("群A");
+    assert_eq!(ready["群A"]["kind"], "answer");
+    assert_eq!(ready["群A"]["row"]["id"], answer);
+    // An answer part-way sent goes on first.
+    db.execute(
+        "UPDATE questions SET status='SENDING',sent_segments=1 WHERE id=?",
+        [answer],
+    )
+    .unwrap();
+    assert_eq!(ready_in("群A")["群A"]["row"]["id"], answer);
+    // While it waits to retry, only the “收到” may go out; the other answer does not start.
+    db.execute(
+        "INSERT INTO kv(key,value) VALUES(?,?)",
+        params![
+            format!("delivery_retry:{answer}"),
+            r#"{"attempts":1,"retry_at":2300.0}"#
+        ],
+    )
+    .unwrap();
+    let ready = ready_in("群A");
+    assert_eq!(ready["群A"]["kind"], "ack");
+    assert_eq!(ready["群A"]["row"]["id"], ack);
+    db.execute("UPDATE questions SET ack_state='SENT' WHERE id=?", [ack])
+        .unwrap();
+    assert!(ready_in("群A").is_empty(), "{other} must not start");
+    db.execute("DELETE FROM kv WHERE key LIKE 'delivery_retry:%'", [])
+        .unwrap();
+    db.execute(
+        "UPDATE questions SET status='SENT' WHERE id IN (?,?)",
+        [answer, other],
+    )
+    .unwrap();
+
+    // Across groups: any “收到” first, then the ticket that started earliest.
+    let b = seed_answered(&store, "群B", "合成学生丙", "ANSWERED", "SENT", "第一段。");
+    let c = seed_answered(&store, "群C", "合成学生丁", "ANSWERED", "SENT", "第一段。");
+    started(answer, "2026-12-01T10:05:00+09:00");
+    started(b, "2026-12-01T10:02:00+09:00");
+    started(c, "2026-12-01T10:03:00+09:00");
+    let groups = ["群A", "群B", "群C"].map(str::to_owned);
+    let pick = || {
+        let ready = queue::schedule(db, &groups, 2000.0, 300.0, true)
+            .unwrap()
+            .ready;
+        queue::pick(&ready).map(str::to_owned)
+    };
+    db.execute("UPDATE questions SET ack_state='DUE' WHERE id=?", [ack])
+        .unwrap();
+    assert_eq!(pick().as_deref(), Some("群A"), "the due “收到” goes first");
+    db.execute("UPDATE questions SET ack_state='SENT' WHERE id=?", [ack])
+        .unwrap();
+    assert_eq!(pick().as_deref(), Some("群B"), "then the earliest ticket");
+    // A regenerated answer counts from its restart.
+    let restart = ledger::event_timestamp_value(&json!("2026-12-01T10:04:00+09:00")).unwrap();
+    db.execute(
+        "INSERT INTO kv(key,value) VALUES(?,?)",
+        params![format!("deadline_from:{b}"), restart.to_string()],
+    )
+    .unwrap();
+    assert_eq!(pick().as_deref(), Some("群C"));
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_delivery_015_a_send_turn_goes_to_the_most_urgent_group_and_reads_keep_theirs() {
+    use answer_autopilot::cursor::kernel::urgent_send;
+    let sends = |jobs: &[(&str, &str, f64)]| {
+        jobs.iter()
+            .map(|(g, kind, since)| ((*g).to_owned(), json!({"kind":kind,"since":since,"row":{}})))
+            .collect::<serde_json::Map<String, Value>>()
+    };
+    let ready = sends(&[("群A", "answer", 100.0), ("群B", "ack", 300.0)]);
+    // The rotation chose 群A's turn; the due “收到” in 群B is sent with it.
+    assert_eq!(
+        urgent_send(Some(("send:群A".into(), true)), &ready),
+        Some(("send:群B".into(), true, Some("群A".into())))
+    );
+    let ready = sends(&[("群A", "answer", 300.0), ("群B", "answer", 100.0)]);
+    assert_eq!(
+        urgent_send(Some(("send:群A".into(), true)), &ready),
+        Some(("send:群B".into(), true, Some("群A".into())))
+    );
+    // Reads and context jobs are left as chosen.
+    for job in ["read:群A", "context"] {
+        assert_eq!(
+            urgent_send(Some((job.into(), false)), &ready),
+            Some((job.into(), false, None))
+        );
+    }
+    assert_eq!(urgent_send(None, &ready), None);
+}

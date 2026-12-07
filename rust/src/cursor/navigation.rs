@@ -132,6 +132,8 @@ pub struct NativeNavigation {
     notch: HashMap<String, (f64, bool)>,
     tall_failures: HashMap<(String, String), u8>,
     not_found_cases: HashMap<String, Vec<std::time::Instant>>,
+    /// The first chat screen examined since a send was last clicked, and its group.
+    after_send: Option<(String, Arc<RgbImage>)>,
 }
 impl NativeNavigation {
     pub fn new(mode: String, root: PathBuf, hours: i64, db: Option<PathBuf>) -> Self {
@@ -147,6 +149,7 @@ impl NativeNavigation {
             notch: HashMap::new(),
             tall_failures: HashMap::new(),
             not_found_cases: HashMap::new(),
+            after_send: None,
         }
     }
     fn beat(&mut self) {
@@ -642,6 +645,10 @@ impl Pages for NativePages<'_> {
                 return Err(err("尚未定位到最新消息，稍后重新核对发送边界"));
             }
             self.frames.push(bottom);
+            if self.navigation.after_send.is_none() {
+                self.navigation.after_send =
+                    Some((self.group.clone(), self.frames[0].bitmap.clone()));
+            }
         }
         while self.frames.len() <= i {
             self.started_older = true;
@@ -685,6 +692,9 @@ impl Navigation for NativeNavigation {
     }
     fn open_group(&mut self, d: &mut DesktopWindow, g: &str) -> Result<()> {
         self.select_group(d, g)
+    }
+    fn clicked(&mut self) {
+        self.after_send = None
     }
     fn pages<'a>(&'a mut self, d: &'a mut DesktopWindow, g: &str) -> Result<impl Pages + 'a> {
         let mut step = 5;

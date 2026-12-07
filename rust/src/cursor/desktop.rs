@@ -131,6 +131,8 @@ pub trait Navigation {
         None
     }
     fn open_group(&mut self, window: &mut DesktopWindow, group: &str) -> Result<()>;
+    /// A send was just clicked in the open group.
+    fn clicked(&mut self) {}
     /// Opens at the verified bottom and lazily scrolls older frames. Each page rechecks the group.
     fn pages<'a>(
         &'a mut self,
@@ -226,7 +228,9 @@ impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
         self.desktop.type_text(body)
     }
     fn click_send(&mut self) -> Result<()> {
-        self.desktop.click_send()
+        self.desktop.click_send()?;
+        self.navigation.clicked();
+        Ok(())
     }
     fn wait(&mut self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));

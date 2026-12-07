@@ -1450,6 +1450,136 @@
       "test_name": null,
       "historical_ref": "第399、414单",
       "evidence_gap": "仅有回复无判定的事件，没有原始投票回复，无法判定是 JSON、题号、答案、引文还是理由缺失。不得放宽有效原文证据要求。"
+    },
+    {
+      "case_id": "FS-READ-035",
+      "domain": "reading",
+      "title": "我们发的长讲解在某次读屏时丢了整行（被截掉开头或结尾、中间一行漏读或读花），读到的各行原样对得上就按序列认出这条讲解；单条定位须至少两行对上且占较长一份一半以上，后发讲解重复了旧讲解的某行不算",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_035_long_reply_read_with_lost_lines_still_marks_the_read_position",
+      "historical_ref": "AA-062 12-07 00:28–01:07 测试群十次已读位置找不到（每次翻 15、30、120 屏），合成讲解重建四种丢行形态"
+    },
+    {
+      "case_id": "FS-READ-036",
+      "domain": "reading",
+      "title": "画面里同时出现库里最新的时间标签和它上方更早的标签时，才判定已读位置不可能在更上面；只有一个标签、顺序颠倒、首位数字读丢、零点前存下的旧标签都不停止翻页",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "fs_read_036_paging_up_stops_once_the_screen_is_older_than_the_stored_messages",
+      "historical_ref": "AA-062 找不到已读位置时一直翻到 120 屏前的记录，合成时间标签"
+    },
+    {
+      "case_id": "FS-READ-037",
+      "domain": "reading",
+      "title": "已读位置没认出、画面又已比库里最新消息更早时，不再往上翻页，直接按原有重试与首次读取规则处理",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "fs_read_037_unmatched_read_position_does_not_page_through_older_history",
+      "historical_ref": "AA-062 测试1群 00:35–00:41、测试 00:58–01:06 两次各占窗口 6–8 分钟，合成画面与翻页"
+    },
+    {
+      "case_id": "FS-DELIVERY-014",
+      "domain": "delivery",
+      "title": "同一群里按工单先后发；讲解发到一半等重试时，同群只放行“收到”、不开始另一篇讲解；轮到发送时先发各群的“收到”，再按工单开始时间（或重算起点）先后发讲解",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_014_tickets_keep_their_order_in_a_group_and_a_retry_wait_lets_only_acks_through",
+      "historical_ref": "AA-062 多群同时待发时按群逐段轮转；同群顺序与等重试时只放行“收到”经用户 12-07 确认，合成工单"
+    },
+    {
+      "case_id": "FS-DELIVERY-015",
+      "domain": "delivery",
+      "title": "发送轮次仍按原来的轮转出现，这一轮发最急的那个群；读群和补语境的轮次不受影响",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_015_a_send_turn_goes_to_the_most_urgent_group_and_reads_keep_theirs",
+      "historical_ref": "AA-062 多群同时待发时按群逐段轮转，四个讲解各用 20–26 分钟才发完，合成待发表"
+    },
+    {
+      "case_id": "FS-INFRA-014",
+      "domain": "infrastructure",
+      "title": "窗口任务耗时较长时，另起连接继续把收题完成的工单交给模型，并告知正在读的群；短任务不额外分派，暂停时不分派，窗口任务出错时分派线程照样退出",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::kernel::dispatch_tests::fs_infra_014_model_work_keeps_being_dispatched_while_a_window_job_runs_long",
+      "historical_ref": "AA-062 窗口翻页 6–8 分钟期间没有工单转入待分析，第 547 单 00:41 才开始分析，合成计数",
+      "evidence_gap": "只验证分派节奏与暂停；主循环里与窗口任务并行的那一段（cursor/kernel.rs run）需要企业微信窗口，未离线回放。"
+    },
+    {
+      "case_id": "FS-INFRA-015",
+      "domain": "infrastructure",
+      "title": "窗口正在读的那个群，收题完成判断暂缓到读完，避免读进来的新消息让已交给模型的工单重答",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "worker::pool::tests::fs_infra_015_the_group_being_read_keeps_its_tickets_in_collection",
+      "historical_ref": "AA-062 独立审查：窗口忙时分派可能在读群途中把同一学生的工单提前转为待分析，合成工单"
+    },
+    {
+      "case_id": "FS-READ-038",
+      "domain": "reading",
+      "title": "我们的讲解在库里只存下被截剩的开头或结尾（允许被截断那一行留下至多 4 个零散字）时，若最近发出的讲解段里恰好只有一段以它开头或结尾，就按发出的原文比对；两段都是、太短、学生消息、已是整条或几乎整条（含我们完整的短消息恰是另一段结尾）、取自段落中间、“收到”均不替换",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_038_reply_stored_from_a_cut_bubble_is_matched_by_the_text_we_sent",
+      "historical_ref": "AA-063 12-07 07:26 28E🍊English答疑3群 库里最新一条只存下讲解末行“介词，填with。”，已读位置找不到，合成讲解段"
+    },
+    {
+      "case_id": "FS-READ-039",
+      "domain": "reading",
+      "title": "第一屏没有正面证据在库内最新消息之后（底部未确认且无更晚、不超前的时间标签）、上面也没有已读位置时，先稍后重读，三次后翻一次 15 屏、放行前不再翻，且不从这一屏重建（含超过重同步时限），首次未确认满 10 分钟后从当前画面继续并报错（不看该群此前出错次数）；有证据或第一屏能定位时照常",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "fs_read_039_screen_not_confirmed_latest_is_read_again_before_paging_up",
+      "historical_ref": "AA-063 12-07 02:07 测试1群 画面停在上周五的历史里，翻满 120 屏后按首次读取重建，存下旧画面，之后两次读取都对不上，合成画面"
+    },
+    {
+      "case_id": "FS-READ-040",
+      "domain": "reading",
+      "title": "读群时确实用发出的原文比对库里被截的讲解：有发送账本时第一屏即定位，没有时照旧往上翻",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "fs_read_040_read_loop_compares_a_cut_reply_by_the_text_we_sent",
+      "historical_ref": "AA-063 合成发送账本与画面"
+    },
+    {
+      "case_id": "FS-READ-041",
+      "domain": "reading",
+      "title": "读群出错后的计数与退避经读群自己的记账逐次推进：画面一直未确认时重读 3 次、翻一次 15 屏、再重读 2 次，累计 610 秒后从当前画面继续并报错；轮到翻页那次读取因别的视口问题失败时下一次照样翻；别的视口出错不会让放行提前；满 600 秒且重读过 3 次才放行，隔了 15 分钟以上没再读的旧记录重新计；放行时补读未连上不报错；从未读过的群重读 3 次后照旧从当前画面读；已确认的画面照旧 15、30 屏后按首次读取；两类出错都按 10 秒翻倍、300 秒封顶",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "fs_read_041_unconfirmed_reads_add_up_to_the_overdue_limit_through_the_readers_bookkeeping",
+      "historical_ref": "AA-064 把读群记账拆出后离线串测发现：无证据时翻 15 屏找不到被记成普通出错，重试次数清零，放行要 15 次读取、780 秒并翻 6 次 15 屏；合成画面",
+      "evidence_gap": "run_job 里调用读群并把结果交给记账函数的几行需要企业微信窗口，未离线执行；记账函数本身和已读位置查找都在测试里串起来跑。"
+    },
+    {
+      "case_id": "FS-VISION-030",
+      "domain": "vision_text",
+      "title": "被判成倒置的一行正着、倒着各读一遍，倒着读的把握更大才采用，空白读法不顶替有字的读法：误判成倒置的长英文行不再读成乱码，真倒置的行仍倒过来读；未被判倒置的行只读一次，不启用判别时不判别",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "ocr::tests::fs_vision_030_a_line_judged_upside_down_keeps_its_more_confident_reading",
+      "historical_ref": "AA-064 12-07 值守 13 次发送后确认不上、11 段讲解的读屏文字缺整行（每行 55–99 个字符的英文行，缺行处只剩 0–3 个字）；替身模型与合成行图",
+      "evidence_gap": "判别模型把长行误判成倒置这一现象需要识别模型和真实截图才能重现，仓库测试不带模型；已用本机取证目录的截图离线对照（只读，不入库），测试只核对“两种读法取把握更大者”的流程。"
+    },
+    {
+      "case_id": "FS-DELIVERY-016",
+      "domain": "delivery",
+      "title": "发送点击后当轮确认不上时，把点击后看到的第一屏和当时的发送记录存进本机取证目录；别的群的画面不存，下一次点击后重新计",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::diagnostics::not_found_tests::fs_delivery_016_unconfirmed_send_keeps_its_first_screen_and_pending_record",
+      "historical_ref": "AA-064 12-07 的 13 次确认失败没有留下画面，只有 5 次能从库内读屏文字推断原因；合成画面",
+      "evidence_gap": "“点击后第一屏”由企业微信窗口翻页时记下，点击发送成功后清空上一屏，发送出错后由调度循环触发保存，这三处需要企业微信窗口，未离线执行；测试覆盖保存本身和清空后的行为。"
     }
   ]
 }

@@ -336,6 +336,56 @@ pub(crate) fn read_sender_variant(a: &Value, b: &Value) -> bool {
         .is_some()
 }
 
+/// Lines of two text bubbles of ours that agree, in order: (lines, characters, characters of
+/// the shorter copy, characters of the longer copy). Lines under four characters are noise.
+fn own_lines(a: &Value, b: &Value) -> Option<(usize, usize, usize, usize)> {
+    if [a, b]
+        .iter()
+        .any(|r| r["side"] != "right" || r["kind"] != "text")
+    {
+        return None;
+    }
+    let lines = |r: &Value| {
+        string(r, "text")
+            .lines()
+            .map(|l| plain(&text_key(l)))
+            .filter(|l| l.chars().count() >= 4)
+            .collect::<Vec<_>>()
+    };
+    let size = |v: &[String]| v.iter().map(|l| l.chars().count()).sum::<usize>();
+    let (x, y) = (lines(a), lines(b));
+    let (short, long) = if size(&x) <= size(&y) { (x, y) } else { (y, x) };
+    if long.len() < 2 {
+        return None;
+    }
+    let (mut agreed, mut matched, mut from) = (0, 0, 0);
+    for line in &short {
+        if let Some(k) = long[from..].iter().position(|l| l == line) {
+            agreed += 1;
+            matched += line.chars().count();
+            from += k + 1;
+        }
+    }
+    Some((agreed, matched, size(&short), size(&long)))
+}
+
+// Read-position evidence only: one long bubble of ours read twice, where one pass lost
+// whole lines (dropped, garbled, or cut off at the top or bottom of the screen). The lines
+// both passes did read must agree, in order. Never use it to confirm a delivery.
+pub(crate) fn read_own_lines_variant(a: &Value, b: &Value) -> bool {
+    own_lines(a, b).is_some_and(|(_, matched, short, _)| matched >= 20 && matched * 5 >= short * 4)
+}
+
+// Strong enough to mark the read position on its own: two or more lines agree and make up at
+// least half of the longer copy, so a later reply repeating a line of an older one does not.
+// A short later reply repeating two whole lines of an older one would still pass; the stored
+// copy must then also be unique among stored bubbles (read_anchor).
+pub(crate) fn read_own_lines_alone(a: &Value, b: &Value) -> bool {
+    own_lines(a, b).is_some_and(|(agreed, matched, short, long)| {
+        agreed >= 2 && matched >= 20 && matched * 5 >= short * 4 && matched * 2 >= long
+    })
+}
+
 // Call only at the same known minute with the immediately preceding paired
 // student bubbles. Never use the variant to confirm a delivery or rewrite text.
 pub(crate) fn read_address_variant(

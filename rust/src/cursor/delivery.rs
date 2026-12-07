@@ -37,6 +37,8 @@ impl From<rusqlite::Error> for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+/// A send was clicked and its bubble could not be confirmed in the same turn.
+pub const UNCONFIRMED: &str = "已提交，等待目标群新气泡回读";
 fn nav(s: &str) -> Error {
     Error::Navigation(s.to_owned())
 }
@@ -645,7 +647,7 @@ pub fn send_due(
             recovered
         };
         if confirmed != Some(true) {
-            return Err(nav("已提交，等待目标群新气泡回读"));
+            return Err(nav(UNCONFIRMED));
         }
     }
     if journal::confirm_at(db, row, kind, &body, &ui.now_iso(), ui.now())?

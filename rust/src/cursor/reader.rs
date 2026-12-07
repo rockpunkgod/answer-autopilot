@@ -21,7 +21,7 @@ use crate::{
 };
 use chrono::{Local, SecondsFormat, TimeDelta};
 use rusqlite::{Connection, OptionalExtension, params};
-pub use schedule::ReadJob;
+pub use schedule::{ReadJob, record_read};
 use sequence::{Bubble, records as as_records, wrap};
 use serde_json::{Value, json};
 use std::{

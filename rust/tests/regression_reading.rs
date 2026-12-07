@@ -957,6 +957,291 @@ fn fs_read_017_leading_one_sequence_cannot_bridge_clipped_posts_or_conflicting_m
 }
 
 #[test]
+fn fs_read_035_long_reply_read_with_lost_lines_still_marks_the_read_position() {
+    use answer_autopilot::cursor::{fingerprint::text_key, read_anchor::history_anchor};
+    use serde_json::Value;
+
+    // Synthetic replies. The line losses mirror AA-062 (test groups, 12-07 00:28–01:07).
+    let row = |side: &str, sender: &str, body: &str| {
+        json!({"side":side,"kind":"text","sender":sender,"text":body,
+            "fingerprint":text_key(body),"seen_at":"2026-01-01T00:26:00+09:00"})
+    };
+    let lines = [
+        "先把两段的首句各读一遍，第一段要从主人公半夜醒来",
+        "写起，第二段直接落到比赛当天的后台，中间别跳过准",
+        "备的过程，结尾回到开头那只旧话筒和家里的笑声。",
+    ];
+    let reply = row("right", "", &lines.join("\n"));
+    let label = row("center", "", "0:20");
+    let ask = row("left", "合成学生", "老师这篇读后续写第二段怎么开头");
+    let ack = row("right", "", "@合成学生收到");
+    let first = row(
+        "right",
+        "",
+        "@合成学生 同学，这篇先把故事骨架拆出来，再按段落排顺序，矛盾在爸爸愿不愿意再上台。",
+    );
+    let later = [
+        row("center", "", "0:31"),
+        row("left", "合成学生", "那第一段结尾要不要写爸爸的反应"),
+    ];
+    let mut view = vec![
+        label.clone(),
+        ask.clone(),
+        ack.clone(),
+        first.clone(),
+        reply.clone(),
+    ];
+    view.extend(later.clone());
+    let at = "2026-01-01T00:31:30+09:00";
+    let stored = |newest: &Value| {
+        vec![
+            newest.clone(),
+            first.clone(),
+            ack.clone(),
+            ask.clone(),
+            label.clone(),
+        ]
+    };
+    let find =
+        |view: &[Value], tail: &[Value]| history_anchor(view, None, tail, at, "收到", false).0;
+
+    // The stored copy of the newest reply lost lines; on screen it is whole.
+    for lost in [
+        format!("请精关\n{}", lines[2]), // top cut off, with OCR noise above
+        format!("{}\ny", lines[0]),      // bottom cut off
+        format!("{}\ni   ,\n{}", lines[0], lines[2]), // middle line dropped
+    ] {
+        assert_eq!(
+            find(&view, &stored(&row("right", "", &lost))),
+            Some(4),
+            "{lost}"
+        );
+    }
+    // The stored copy is whole and the screen copy has a garbled line.
+    let mut garbled = view.clone();
+    garbled[4] = row("right", "", &format!("{}\ne   e\n{}", lines[0], lines[2]));
+    assert_eq!(find(&garbled, &stored(&reply)), Some(4));
+    // Earlier replies were never stored: a long reply whose lines agree marks the position alone.
+    let alone = vec![
+        row("right", "", &format!("{}\n{}", lines[1], lines[2])),
+        ack.clone(),
+        ask.clone(),
+        label.clone(),
+    ];
+    assert_eq!(find(&view, &alone), Some(4));
+
+    // A different reply, too little in common, or a student's message: no match.
+    let other = row(
+        "right",
+        "",
+        "这一段换个角度讲人物心理，先写他犹豫时手上的小动作，\n再写台下女儿的眼神，最后一句交代他终于开口唱了。",
+    );
+    assert_eq!(find(&view, &stored(&other)), None);
+    let half = format!("{}\n这里换成了另一段完全不同的讲解内容和例子", lines[0]);
+    assert_eq!(find(&view, &stored(&row("right", "", &half))), None);
+    assert_eq!(
+        find(&view, &stored(&row("right", "", "请精关\n家里的笑声。"))),
+        None
+    );
+    // One short line in common is not enough.
+    let mut short = view.clone();
+    short[4] = row(
+        "right",
+        "",
+        &format!("{}\n{}\n细节挑一两处就够", lines[0], lines[1]),
+    );
+    let tail = stored(&row("right", "", "请精关\n细节挑一两处就够"));
+    assert_eq!(find(&short, &tail), None);
+    let mut student = view.clone();
+    student[4] = row("left", "合成学生", &lines.join("\n"));
+    let partial = row("left", "合成学生", &format!("请精关\n{}", lines[2]));
+    assert_eq!(find(&student, &stored(&partial)), None);
+    // A later reply that repeats a line of an older, partly stored one is not that reply.
+    let ask2 = row("left", "合成学生", "那换个方法再讲一遍可以吗");
+    let again = |more: &str| {
+        vec![
+            row("center", "", "0:40"),
+            ask2.clone(),
+            row("right", "", &format!("{more}\n{}", lines[2])),
+        ]
+    };
+    let one_line = stored(&row("right", "", &format!("请精关\n{}", lines[2])));
+    assert_eq!(
+        find(
+            &again("这次换个说法再讲一遍，先看人物动作的先后顺序"),
+            &one_line
+        ),
+        None
+    );
+    let two_lines = stored(&row("right", "", &format!("{}\n{}", lines[0], lines[1])));
+    let longer = format!(
+        "{}\n{}\n这次另外补三处细节，先写他上台前怎样握紧话筒的手\n再写台下观众渐渐安静下来时孩子们的表情变化\n最后写他开口第一句时声音里的颤抖和家人的笑",
+        lines[0], lines[1]
+    );
+    assert_eq!(find(&again(&longer), &two_lines), None);
+    // Two stored copies agreeing with the one on screen cannot mark it alone.
+    let twice = vec![
+        row("right", "", &format!("请精关\n{}", lines[2])),
+        row("right", "", &format!("{}\ny", lines[0])),
+        ack.clone(),
+        ask.clone(),
+        label.clone(),
+    ];
+    assert_eq!(find(&view, &twice), None);
+}
+
+#[test]
+fn fs_read_038_reply_stored_from_a_cut_bubble_is_matched_by_the_text_we_sent() {
+    use answer_autopilot::cursor::{
+        fingerprint::text_key,
+        read_anchor::{history_anchor, with_sent_text},
+    };
+    use serde_json::Value;
+
+    // Synthetic paragraphs; the stored last line mirrors AA-063 (12-07 07:26).
+    let row = |side: &str, body: &str| {
+        json!({"side":side,"kind":"text","sender":if side == "left" {"合成学生"} else {""},
+            "text":body,"fingerprint":text_key(body),"seen_at":"2026-01-01T07:23:00+09:00"})
+    };
+    let first =
+        "这篇先把没有提示词的空走完，第5空在动词后面，从句主谓宾齐全，缺的是方式，所以填how。";
+    let second = "第7空在in harmony后面，先查介词搭配，harmony与with构成in harmony with，空位是介词，填with。";
+    let sent = |texts: &[&str]| {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| json!({"id": i, "kind": "answer", "text": text}))
+            .collect::<Vec<Value>>()
+    };
+    let ask = row("left", "老师坎儿井这篇语法填空怎么做");
+    let view = vec![
+        ask.clone(),
+        row("right", first),
+        row("right", second),
+        row("left", "谢谢老师"),
+    ];
+    let at = "2026-01-01T07:30:00+09:00";
+    let find = |tail: &[Value]| history_anchor(&view, None, tail, at, "收到", false).0;
+    // The newest stored copy is only the last line of the second paragraph.
+    let tail = vec![
+        row("right", "介词，填with。"),
+        row("right", first),
+        ask.clone(),
+    ];
+    assert_eq!(find(&tail), None);
+    assert_eq!(
+        find(&with_sent_text(&tail, &sent(&[first, second]))),
+        Some(2)
+    );
+    // A line cut through at the top of the screen leaves a few stray characters before it.
+    let noisy = vec![
+        row("right", "请精关\n介词，填with。"),
+        row("right", first),
+        ask.clone(),
+    ];
+    assert_eq!(
+        find(&with_sent_text(&noisy, &sent(&[first, second]))),
+        Some(2)
+    );
+    let too_noisy = vec![
+        row("right", "甲乙丙丁戊\n介词，填with。"),
+        row("right", first),
+        ask.clone(),
+    ];
+    assert_eq!(
+        find(&with_sent_text(&too_noisy, &sent(&[first, second]))),
+        None
+    );
+    // Two sent paragraphs end with it: left as stored.
+    let other = "第9空同样考固定搭配，in line with表示与什么一致，空位是介词，填with。";
+    assert_eq!(
+        find(&with_sent_text(&tail, &sent(&[first, second, other]))),
+        None
+    );
+    // Too short a part, a student's message or a whole stored paragraph stay as stored.
+    let unchanged =
+        |r: Value| with_sent_text(std::slice::from_ref(&r), &sent(&[first, second]))[0] == r;
+    assert!(unchanged(row("right", "填with。")));
+    assert!(unchanged(row("left", "介词，填with。")));
+    assert!(unchanged(row("right", second.trim_end_matches('。'))));
+    // Only the start or the end of a paragraph is what a cut leaves; text from its middle,
+    // such as a teacher quoting it, stays as stored.
+    assert!(unchanged(row("right", "harmony与with构成in harmony with")));
+    // A whole short message of ours stays as stored even if another paragraph ends with it.
+    let closing = "有不懂的地方再问我。";
+    let longer = "这题就先讲到这里，后面几空照这个思路自己试一遍，有不懂的地方再问我。";
+    let whole = row("right", closing);
+    let mine = sent(&[first, second, closing, longer]);
+    assert!(with_sent_text(std::slice::from_ref(&whole), &mine)[0] == whole);
+    // Acknowledgements are not answer paragraphs.
+    let acks = vec![json!({"id": 9, "kind": "ack", "text": second})];
+    assert!(with_sent_text(&tail, &acks)[0] == tail[0]);
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_read_036_paging_up_stops_once_the_screen_is_older_than_the_stored_messages() {
+    use answer_autopilot::cursor::{
+        chat::ChatMessage,
+        fingerprint::text_key,
+        reader::sequence::{passed_read_position, wrap},
+    };
+    use serde_json::Value;
+
+    let message = |side: &'static str, text: &str| ChatMessage {
+        side,
+        sender: String::new(),
+        kind: "text",
+        text: text.into(),
+        bounds: [0, 0, 0, 0],
+        thumb: None,
+        fingerprint: text_key(text),
+        cut: false,
+        sender_cut: false,
+        extra: Value::Null,
+    };
+    let row = |side: &str, text: &str| {
+        json!({"side":side,"kind":"text","sender":"","text":text,"fingerprint":text_key(text),
+            "seen_at":"2026-01-01T00:43:00+09:00"})
+    };
+    // Stored newest first: the reply sits below the 0:42 label.
+    let tail = [
+        row("right", "这一段先看第一段的伏笔"),
+        row("center", "0:42"),
+        row("center", "0:20"),
+    ];
+    let at = "2026-01-01T00:50:00+09:00";
+    let passed = |labels: &[&str], tail: &[Value]| {
+        let page = labels
+            .iter()
+            .map(|l| message("center", l))
+            .chain([message("right", "别的讲解")]);
+        passed_read_position(&wrap(page.collect(), 0), tail, at)
+    };
+    // The stored label is on screen with an earlier one above it: stop.
+    assert!(passed(&["0:13", "0:42"], &tail));
+    assert!(passed(&["昨天 23:50", "0:42"], &tail));
+    // Only one of the two, or in the wrong order: keep paging.
+    assert!(!passed(&["0:42"], &tail));
+    assert!(!passed(&["0:42", "0:13"], &tail));
+    assert!(!passed(&["0:58"], &tail));
+    assert!(!passed(
+        &["来自微信的合成学生撤回了一条消息", "0:42"],
+        &tail
+    ));
+    // A label read with its first digit lost (10:13 as 0:13) cannot stop the search alone.
+    assert!(!passed(&["0:13"], &tail));
+    // A label stored just before midnight that the screen had not yet redrawn as “昨天”.
+    let stale = [
+        row("right", "这一段先看第一段的伏笔"),
+        row("center", "23:58"),
+    ];
+    assert!(!passed(&["0:13", "0:42"], &stale));
+    // No stored label to compare with: keep paging as before.
+    assert!(!passed(&["0:13", "0:42"], &tail[..1]));
+}
+
+#[test]
 fn fs_read_003_boundary_rejects_bottom_cut_tall_bubble_and_matches_stable_tail() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
@@ -1053,4 +1338,755 @@ fn fs_read_005_mixed_text_acknowledgements_and_question_range_parsing() {
     let settled = settled_numbers("第12题明白了。第15题还是不懂为什么选B？").unwrap();
     assert!(settled.contains(&12));
     assert!(!settled.contains(&15));
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+mod paging {
+    use super::*;
+    use answer_autopilot::cursor::{
+        cases::CaseRecorder,
+        chat::ChatMessage,
+        delivery::Result,
+        fingerprint::text_key,
+        navigation::BottomEvidence,
+        read_anchor::Changes,
+        reader::{
+            history::{History, Older, Request, view},
+            sequence::{Bubble, wrap},
+        },
+    };
+    use serde_json::Value;
+
+    pub const STORED: &str = "这一段先看第一段的伏笔怎么埋下去";
+    pub fn message(side: &'static str, sender: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            side,
+            sender: sender.into(),
+            kind: "text",
+            text: text.into(),
+            bounds: [0, 0, 0, 0],
+            thumb: None,
+            fingerprint: text_key(text),
+            cut: false,
+            sender_cut: false,
+            extra: Value::Null,
+        }
+    }
+    struct Pages {
+        older: Vec<Vec<Bubble>>,
+        asked: usize,
+    }
+    impl History for Pages {
+        fn next(&mut self) -> Result<Option<Older>> {
+            self.asked += 1;
+            Ok(self.older.pop().map(|rows| Older {
+                rows,
+                shift: None,
+                at: "2026-01-01T00:50:00+09:00".into(),
+            }))
+        }
+        fn restore(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn clip(&mut self) -> Result<Option<image::RgbImage>> {
+            Ok(None)
+        }
+        fn cases(&mut self) -> Option<&mut CaseRecorder> {
+            None
+        }
+    }
+    /// Reads a synthetic group whose newest stored reply, after the 0:42 label, is `STORED`.
+    /// Returns the outcome ("ok:<new rows>" or the error) and how many older screens were paged in.
+    pub fn read(latest: Vec<ChatMessage>, confirmed: bool, retries: u64) -> (String, usize) {
+        read_with(
+            &[("center", "0:42"), ("right", STORED)],
+            &[],
+            latest,
+            (confirmed, retries, 0),
+        )
+    }
+    /// As `read`, with the stored rows (oldest first) and the answer paragraphs we sent.
+    pub fn read_with(
+        stored: &[(&str, &str)],
+        sent: &[&str],
+        latest: Vec<ChatMessage>,
+        (confirmed, retries, errors): (bool, u64, u64),
+    ) -> (String, usize) {
+        read_seen(
+            stored,
+            sent,
+            latest,
+            (confirmed, retries, errors),
+            "2026-01-01T00:43:00+09:00",
+        )
+    }
+    /// As `read_with`, with the time the stored rows were seen. `reads` is how many reads in
+    /// a row have already found the screen unconfirmed, each made when its retry came due.
+    pub fn read_seen(
+        stored: &[(&str, &str)],
+        sent: &[&str],
+        latest: Vec<ChatMessage>,
+        (confirmed, reads, errors): (bool, u64, u64),
+        seen: &str,
+    ) -> (String, usize) {
+        read_seeded(stored, sent, latest, confirmed, seen, &|db| {
+            if reads > 0 {
+                // Retries wait 10, 20, 40, 80, 160 and 300 seconds; the search is the fourth read.
+                let step = (reads as usize).min(6);
+                let now = utc("2026-01-01T00:50:00+09:00").timestamp();
+                unconfirmed(
+                    db,
+                    now - [0, 10, 30, 70, 150, 310, 610][step],
+                    now - [0, 10, 20, 40, 80, 160, 300][step],
+                    reads,
+                    reads > 3,
+                );
+            }
+            db.execute(
+                "UPDATE groups SET error_count=? WHERE name=?",
+                rusqlite::params![errors, GROUP],
+            )
+            .unwrap();
+        })
+    }
+    /// Leaves the count of unconfirmed reads as a round of them would: when the first and the
+    /// last were (epoch seconds), how many, and whether the search has been made.
+    pub fn unconfirmed(
+        db: &rusqlite::Connection,
+        since: i64,
+        last: i64,
+        reads: u64,
+        searched: bool,
+    ) {
+        db.execute(
+            "INSERT INTO kv(key,value) VALUES(?,?)",
+            rusqlite::params![
+                format!("unconfirmed_reads:{GROUP}"),
+                json!({"since": since, "last": last, "reads": reads, "searched": searched})
+                    .to_string()
+            ],
+        )
+        .unwrap();
+    }
+    /// One read of the fixture group at 0:50 after `seed` has prepared its database.
+    pub fn read_seeded(
+        stored: &[(&str, &str)],
+        sent: &[&str],
+        latest: Vec<ChatMessage>,
+        confirmed: bool,
+        seen: &str,
+        seed: &dyn Fn(&rusqlite::Connection),
+    ) -> (String, usize) {
+        read_expecting(stored, sent, latest, confirmed, seen, 0, seed)
+    }
+    /// As `read_seeded`, with the unread count the sidebar badge showed.
+    pub fn read_expecting(
+        stored: &[(&str, &str)],
+        sent: &[&str],
+        latest: Vec<ChatMessage>,
+        confirmed: bool,
+        seen: &str,
+        expected: usize,
+        seed: &dyn Fn(&rusqlite::Connection),
+    ) -> (String, usize) {
+        let (outcome, asked, _) =
+            read_counted(stored, sent, latest, confirmed, seen, expected, seed);
+        (outcome, asked)
+    }
+    /// As `read_expecting`, also returning how many unconfirmed reads the count holds afterwards.
+    pub fn read_counted(
+        stored: &[(&str, &str)],
+        sent: &[&str],
+        latest: Vec<ChatMessage>,
+        confirmed: bool,
+        seen: &str,
+        expected: usize,
+        seed: &dyn Fn(&rusqlite::Connection),
+    ) -> (String, usize, u64) {
+        let (dir, mut store) = fixture(stored, sent, seen);
+        seed(store.connection());
+        let (outcome, asked) = attempt_at(&dir, &mut store, latest, confirmed, 0, expected)
+            .map_err(|(e, asked)| (e.to_string(), asked))
+            .unwrap_or_else(|e| e);
+        let db = store.connection();
+        let alerts: i64 = db
+            .query_row("SELECT COUNT(*) FROM events WHERE level='ERROR'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let alert = if alerts > 0 { " +alert" } else { "" };
+        let count: String = db
+            .query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE key=?),'{}')",
+                [format!("unconfirmed_reads:{GROUP}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let reads = serde_json::from_str::<Value>(&count).unwrap()["reads"]
+            .as_u64()
+            .unwrap_or(0);
+        (format!("{outcome}{alert}"), asked, reads)
+    }
+    pub const GROUP: &str = "fixture-group";
+    /// A group read before, with the stored rows (oldest first) and the paragraphs we sent.
+    fn fixture(stored: &[(&str, &str)], sent: &[&str], seen: &str) -> (tempfile::TempDir, Store) {
+        use answer_autopilot::cursor::ledger::{Receipt, append_at};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+        let tx = store.connection_mut().transaction().unwrap();
+        for (i, text) in sent.iter().enumerate() {
+            let receipt = Receipt {
+                group: GROUP,
+                text,
+                question_id: Some(1),
+                index: Some(i as i64),
+                kind: "answer",
+            };
+            append_at(&tx, &receipt, "2026-01-01T00:42:00+09:00").unwrap();
+        }
+        tx.commit().unwrap();
+        let db = store.connection();
+        db.execute(
+            "INSERT INTO groups(name,enabled,initialized) VALUES(?,1,1)",
+            [GROUP],
+        )
+        .unwrap();
+        for &(side, text) in stored {
+            db.execute(
+                "INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,seen_at) VALUES(?,?,'','text',?,?,'teacher',?)",
+                rusqlite::params![GROUP, side, text_key(text), text, seen],
+            )
+            .unwrap();
+        }
+        (dir, store)
+    }
+    /// One read of the fixture group `later` seconds after 0:50, with the counts the database
+    /// holds and `expected` unread messages. Ok and Err both carry the screens paged; Err is a
+    /// failed read, with the error kept for `record_read` by `ladder`.
+    fn attempt_at(
+        dir: &tempfile::TempDir,
+        store: &mut Store,
+        latest: Vec<ChatMessage>,
+        confirmed: bool,
+        later: i64,
+        expected: usize,
+    ) -> std::result::Result<(String, usize), (answer_autopilot::cursor::delivery::Error, usize)>
+    {
+        let latest = wrap(latest, 0);
+        let older = (1..=20)
+            .map(|i| {
+                wrap(
+                    vec![message("left", "合成学生", &format!("更早的第{i}条消息"))],
+                    i,
+                )
+            })
+            .collect();
+        let mut pages = Pages { older, asked: 0 };
+        let st = Settings::load(dir.path());
+        let saved = json!({});
+        let state = answer_autopilot::store::rows(
+            store.connection(),
+            "SELECT initialized,error_count,last_error FROM groups WHERE name=?",
+            [GROUP],
+        )
+        .unwrap()
+        .remove(0);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:50:00+09:00").unwrap()
+            + chrono::TimeDelta::seconds(later);
+        let at = now.to_rfc3339();
+        let request = Request {
+            st: &st,
+            group: GROUP,
+            latest: &latest,
+            at: &at,
+            epoch: now.timestamp() as f64,
+            expected,
+            signature: "",
+            bottom: BottomEvidence {
+                confirmed,
+                stable: confirmed,
+                jump: false,
+                gap: None,
+                rounds: 1,
+            },
+            saved: &saved,
+            previous: 0,
+            group_state: &state,
+        };
+        match view(
+            store.connection_mut(),
+            &request,
+            &mut pages,
+            &mut Changes::default(),
+        ) {
+            Ok((rows, _)) => Ok((format!("ok:{}", rows.len()), pages.asked)),
+            Err(e) => Err((e, pages.asked)),
+        }
+    }
+    /// The reader's bookkeeping after a run of reads: `Some(true)` failed on the viewport,
+    /// `Some(false)` failed otherwise, `None` completed. Returns the seconds until the next
+    /// read after each, the WARN notices left, and the final retry and error counts.
+    pub fn outcomes(reads: &[Option<bool>]) -> (Vec<i64>, i64, u64, u64) {
+        use answer_autopilot::cursor::{delivery::Error, reader::record_read};
+        let (_dir, store) = fixture(&[], &[], "2026-01-01T00:43:00+09:00");
+        let db = store.connection();
+        let waits = reads
+            .iter()
+            .map(|kind| {
+                let e = kind.map(|viewport| {
+                    if viewport {
+                        Error::Viewport("合成：视口未确认".into())
+                    } else {
+                        Error::Navigation("合成：读取出错".into())
+                    }
+                });
+                record_read(db, GROUP, e.as_ref(), 1000., "2026-01-01T00:50:00+09:00").unwrap();
+                let at: f64 = db
+                    .query_row("SELECT retry_at FROM groups WHERE name=?", [GROUP], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                if at > 0. { at as i64 - 1000 } else { 0 }
+            })
+            .collect();
+        let warns = db
+            .query_row("SELECT COUNT(*) FROM events WHERE level='WARN'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let (retries, errors) = counts(db);
+        (waits, warns, retries, errors)
+    }
+    fn counts(db: &rusqlite::Connection) -> (u64, u64) {
+        let retries = db
+            .query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE key=?),'0')",
+                [format!("viewport_retries:{GROUP}")],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+            .parse()
+            .unwrap();
+        let errors = db
+            .query_row(
+                "SELECT error_count FROM groups WHERE name=?",
+                [GROUP],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (retries, errors)
+    }
+    /// Successive reads of the fixture group, each followed by the reader's own bookkeeping
+    /// (`record_read`) and started when the retry it set comes due. Per read: outcome, screens
+    /// paged, viewport retries counted, the group's error count, and seconds until the next read.
+    pub fn ladder(
+        latest: fn() -> Vec<ChatMessage>,
+        confirmed: bool,
+        reads: usize,
+        interrupted: Option<usize>,
+    ) -> Vec<(String, usize, u64, u64, i64)> {
+        use answer_autopilot::cursor::{delivery::Error, reader::record_read};
+        let (dir, mut store) = fixture(
+            &[("center", "0:42"), ("right", STORED)],
+            &[],
+            "2026-01-01T00:43:00+09:00",
+        );
+        let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:50:00+09:00").unwrap();
+        let mut later = 0;
+        let mut out = vec![];
+        for read in 1..=reads {
+            // The `interrupted` read fails elsewhere on the viewport before it looks at the screen.
+            let result = if interrupted == Some(read) {
+                Err((Error::Viewport("合成：超高消息未能复位".into()), 0))
+            } else {
+                attempt_at(&dir, &mut store, latest(), confirmed, later, 0)
+            };
+            let now = start + chrono::TimeDelta::seconds(later);
+            let (outcome, asked, failure) = match result {
+                Ok((outcome, asked)) => (outcome, asked, None),
+                Err((e, asked)) => (e.to_string(), asked, Some(e)),
+            };
+            let db = store.connection();
+            record_read(
+                db,
+                GROUP,
+                failure.as_ref(),
+                now.timestamp() as f64,
+                &now.to_rfc3339(),
+            )
+            .unwrap();
+            let (retries, errors) = counts(db);
+            let retry_at: f64 = db
+                .query_row("SELECT retry_at FROM groups WHERE name=?", [GROUP], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let wait = if retry_at > 0. {
+                retry_at as i64 - now.timestamp()
+            } else {
+                0
+            };
+            let alerts: i64 = db
+                .query_row("SELECT COUNT(*) FROM events WHERE level='ERROR'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let alert = if alerts > 0 { " +alert" } else { "" };
+            out.push((format!("{outcome}{alert}"), asked, retries, errors, wait));
+            later += wait;
+        }
+        out
+    }
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_read_037_unmatched_read_position_does_not_page_through_older_history() {
+    use paging::{message, read};
+    // The newest screen shows the stored 0:42 label with an earlier one above it, but the stored
+    // reply below it is not recognised (read differently this time).
+    let latest = vec![
+        message("center", "", "0:13"),
+        message("left", "合成学生", "老师这题我还是没懂"),
+        message("center", "", "0:42"),
+        message("right", "", "这一段先看第二段的结尾怎么收"),
+        message("left", "合成学生", "那这里要怎么改"),
+    ];
+    let (outcome, asked) = read(latest, true, 0);
+    assert!(outcome.contains("已查找 0 页"), "{outcome}");
+    assert_eq!(asked, 0, "no older screen is paged in");
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_read_041_unconfirmed_reads_add_up_to_the_overdue_limit_through_the_readers_bookkeeping() {
+    use paging::{
+        GROUP, STORED, ladder, message, outcomes, read_counted, read_expecting, read_seeded,
+        unconfirmed,
+    };
+    fn unmatched() -> Vec<answer_autopilot::cursor::chat::ChatMessage> {
+        vec![
+            message("left", "合成学生", "老师这题我还是没懂"),
+            message("right", "", "这一段先看第二段的结尾怎么收"),
+            message("left", "合成学生", "那这里要怎么改"),
+        ]
+    }
+    // Each read is followed by the reader's own bookkeeping and starts when its retry is due.
+    // Screen never confirmed as latest and without the read position: three quick re-reads, one
+    // search of 15 screens, two more re-reads, then about ten minutes on it reads from the screen
+    // with an alert. The retries are never counted from zero again on the way. That completed
+    // read clears the count: the next unconfirmed screen is the first of a new round.
+    let reads = ladder(unmatched, false, 8, None);
+    let brief = reads
+        .iter()
+        .map(|(_, asked, retries, errors, wait)| (*asked, *retries, *errors, *wait))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        brief,
+        [
+            (0, 1, 0, 10),
+            (0, 2, 0, 20),
+            (0, 3, 0, 40),
+            (15, 4, 0, 80),
+            (0, 5, 0, 160),
+            (0, 6, 0, 300),
+            (15, 0, 0, 0),
+            (0, 1, 0, 10),
+        ],
+        "{reads:?}"
+    );
+    assert!(
+        reads[..6]
+            .iter()
+            .all(|r| r.0.contains("最新位置未确认") && !r.0.ends_with("+alert")),
+        "{reads:?}"
+    );
+    assert!(
+        reads[6].0.starts_with("ok") && reads[6].0.ends_with("+alert"),
+        "{reads:?}"
+    );
+    assert_eq!(brief[..7].iter().map(|r| r.3).sum::<i64>(), 610);
+    // A read that fails elsewhere on the viewport just when the search is due does not use it
+    // up: the next read searches, and the release still comes 610 seconds after the first read.
+    let reads = ladder(unmatched, false, 7, Some(4));
+    let brief = reads
+        .iter()
+        .map(|(_, asked, retries, errors, wait)| (*asked, *retries, *errors, *wait))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        brief,
+        [
+            (0, 1, 0, 10),
+            (0, 2, 0, 20),
+            (0, 3, 0, 40),
+            (0, 4, 0, 80),
+            (15, 5, 0, 160),
+            (0, 6, 0, 300),
+            (15, 0, 0, 0),
+        ],
+        "{reads:?}"
+    );
+    assert!(
+        reads[6].0.starts_with("ok") && reads[6].0.ends_with("+alert"),
+        "{reads:?}"
+    );
+    // Viewport errors of other kinds do not bring the release forward: after six of them the
+    // first unconfirmed screen is read again like any other, without an alert.
+    let stored = [("center", "0:42"), ("right", STORED)];
+    let seen = "2026-01-01T00:43:00+09:00";
+    let (outcome, asked) = read_seeded(&stored, &[], unmatched(), false, seen, &|db| {
+        db.execute(
+            "INSERT INTO kv(key,value) VALUES(?,'6')",
+            [format!("viewport_retries:{GROUP}")],
+        )
+        .unwrap();
+    });
+    assert!(
+        outcome.contains("最新位置未确认") && !outcome.ends_with("+alert") && asked == 0,
+        "{outcome} {asked}"
+    );
+    let now = utc("2026-01-01T00:50:00+09:00").timestamp();
+    let seeded = |seen: &str, since: i64, last: i64, reads: u64, searched: bool| {
+        read_seeded(&stored, &[], unmatched(), false, seen, &|db| {
+            unconfirmed(db, since, last, reads, searched)
+        })
+    };
+    // The release comes at ten minutes, not before.
+    let (outcome, asked) = seeded(seen, now - 599, now - 300, 6, true);
+    assert!(
+        outcome.contains("最新位置未确认") && !outcome.ends_with("+alert") && asked == 0,
+        "{outcome} {asked}"
+    );
+    let (outcome, asked) = seeded(seen, now - 600, now - 300, 6, true);
+    assert!(
+        outcome.starts_with("ok") && outcome.ends_with("+alert") && asked == 15,
+        "{outcome} {asked}"
+    );
+    // A count left by a read ten hours ago (duty ended, group off, service stopped) was not being
+    // retried: the round starts again, also when the stored messages are past the resync time.
+    let old = "2025-12-31T14:00:00+09:00";
+    for tail_seen in [seen, old] {
+        let (outcome, asked) = seeded(tail_seen, now - 36000, now - 36000, 1, false);
+        assert!(
+            outcome.contains("最新位置未确认") && !outcome.ends_with("+alert") && asked == 0,
+            "{outcome} {asked}"
+        );
+        let (outcome, _) = seeded(tail_seen, now - 36000, now - 35700, 6, true);
+        assert!(
+            outcome.contains("最新位置未确认") && !outcome.ends_with("+alert"),
+            "{outcome}"
+        );
+    }
+    // The old count is replaced, not carried on: this read is the first of the new round.
+    let (outcome, _, reads) = read_counted(&stored, &[], unmatched(), false, seen, 0, &|db| {
+        unconfirmed(db, now - 36000, now - 35700, 6, true)
+    });
+    assert!(
+        outcome.contains("最新位置未确认") && reads == 1,
+        "{outcome} {reads}"
+    );
+    // A count lapses once its last read is more than fifteen minutes old, not at fifteen.
+    let (outcome, _) = seeded(seen, now - 1500, now - 900, 6, true);
+    assert!(
+        outcome.starts_with("ok") && outcome.ends_with("+alert"),
+        "{outcome}"
+    );
+    let (outcome, asked) = seeded(seen, now - 1500, now - 901, 6, true);
+    assert!(
+        outcome.contains("最新位置未确认") && !outcome.ends_with("+alert") && asked == 0,
+        "{outcome} {asked}"
+    );
+    // One such read and then twelve minutes without another (a pause): the three quick
+    // re-reads still come first.
+    let (outcome, asked) = seeded(seen, now - 720, now - 720, 1, false);
+    assert!(
+        outcome.contains("最新位置未确认") && !outcome.ends_with("+alert") && asked == 0,
+        "{outcome} {asked}"
+    );
+    // The alert says the read went on from the screen, so it is not raised when the release
+    // gives up because the unread count could not be joined across screens.
+    let (outcome, _) = read_expecting(&stored, &[], unmatched(), false, seen, 9, &|db| {
+        unconfirmed(db, now - 610, now - 300, 6, true)
+    });
+    assert!(
+        outcome.contains("两屏之间未能连上") && !outcome.ends_with("+alert"),
+        "{outcome}"
+    );
+    // A group never read before is read again three times, then read from the screen as before,
+    // without paging or an alert.
+    let never_read = |reads: u64| {
+        read_seeded(&stored, &[], unmatched(), false, seen, &|db| {
+            db.execute("UPDATE groups SET initialized=0", []).unwrap();
+            if reads > 0 {
+                unconfirmed(db, now - 70, now - 40, reads, false);
+            }
+        })
+    };
+    let (outcome, asked) = never_read(0);
+    assert!(
+        outcome.contains("最新位置未确认") && asked == 0,
+        "{outcome}"
+    );
+    let (outcome, asked) = never_read(3);
+    assert!(outcome.starts_with("ok") && asked == 0, "{outcome} {asked}");
+    // A confirmed screen keeps the earlier ladder: 15 screens, then 30 (all 20 the fixture has),
+    // then the first-read rule, with the group's error count going 1, 2, 0 and no alert.
+    let reads = ladder(unmatched, true, 3, None);
+    let brief = reads
+        .iter()
+        .map(|(_, asked, retries, errors, wait)| (*asked, *retries, *errors, *wait))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        brief,
+        [(15, 0, 1, 10), (21, 0, 2, 20), (21, 0, 0, 0)],
+        "{reads:?}"
+    );
+    assert!(reads[0].0.contains("已查找 15 页"), "{reads:?}");
+    assert!(
+        reads[2].0.starts_with("ok") && !reads[2].0.ends_with("+alert"),
+        "{reads:?}"
+    );
+    // Both kinds of failure wait 10 seconds doubling to 300. Viewport failures count retries
+    // and leave one notice at the third; other failures count against the group, one notice each.
+    let waits = vec![10, 20, 40, 80, 160, 300, 300];
+    assert_eq!(outcomes(&[Some(true); 7]), (waits.clone(), 1, 7, 0));
+    assert_eq!(outcomes(&[Some(false); 7]), (waits, 7, 0, 7));
+    // Another kind of failure starts the viewport retries again; a completed read clears both.
+    assert_eq!(
+        outcomes(&[Some(true), Some(true), Some(false)]),
+        (vec![10, 20, 10], 1, 0, 1)
+    );
+    assert_eq!(
+        outcomes(&[Some(false), Some(true), None]),
+        (vec![10, 10, 0], 1, 0, 0)
+    );
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_read_040_read_loop_compares_a_cut_reply_by_the_text_we_sent() {
+    use paging::{message, read_with};
+    let first =
+        "这篇先把没有提示词的空走完，第5空在动词后面，从句主谓宾齐全，缺的是方式，所以填how。";
+    let second = "第7空在in harmony后面，先查介词搭配，harmony与with构成in harmony with，空位是介词，填with。";
+    let stored = [
+        ("center", "0:42"),
+        ("right", first),
+        ("right", "介词，填with。"),
+    ];
+    let latest = || {
+        vec![
+            message("center", "", "0:42"),
+            message("right", "", first),
+            message("right", "", second),
+            message("left", "合成学生", "那第8空呢"),
+        ]
+    };
+    // With the paragraph in the send ledger the read position is found on the first screen.
+    assert_eq!(
+        read_with(&stored, &[first, second], latest(), (true, 0, 0)),
+        ("ok:1".into(), 0)
+    );
+    // Without it the stored line cannot be matched and the read pages up as before.
+    assert_eq!(read_with(&stored, &[], latest(), (true, 0, 0)).1, 15);
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_read_039_screen_not_confirmed_latest_is_read_again_before_paging_up() {
+    use paging::{STORED, message, read, read_seen, read_with};
+    let unmatched = || {
+        vec![
+            message("left", "合成学生", "老师这题我还是没懂"),
+            message("right", "", "这一段先看第二段的结尾怎么收"),
+            message("left", "合成学生", "那这里要怎么改"),
+        ]
+    };
+    // Not confirmed to be the latest and no read position on it: read again shortly, no paging.
+    let (outcome, asked) = read(unmatched(), false, 0);
+    assert!(outcome.contains("最新位置未确认"), "{outcome}");
+    assert_eq!(asked, 0);
+    let (outcome, asked) = read(unmatched(), false, 2);
+    assert!(
+        outcome.contains("最新位置未确认") && asked == 0,
+        "{outcome}"
+    );
+    // After three such retries it searches up to 15 screens, once, and stays unconfirmed.
+    let (outcome, asked) = read(unmatched(), false, 3);
+    assert!(outcome.contains("最新位置未确认"), "{outcome}");
+    assert_eq!(asked, 15);
+    assert_eq!(read(unmatched(), false, 4).1, 0);
+    // A confirmed latest screen pages up as before.
+    assert_eq!(read(unmatched(), true, 0).1, 15);
+    // Not confirmed, but a time label later than the stored ones shows the screen is past them.
+    let mut later = unmatched();
+    later.insert(0, message("center", "", "0:48"));
+    assert_eq!(read(later, false, 0).1, 15);
+    // Without that evidence the read position is never rebuilt from the screen: after repeated
+    // failures the search stays at 15 screens (not 120) and is retried instead of rebuilt.
+    let stored = [("center", "0:42"), ("right", STORED)];
+    let (outcome, asked) = read_with(&stored, &[], unmatched(), (false, 3, 2));
+    assert!(
+        outcome.contains("最新位置未确认") && asked == 15,
+        "{outcome} {asked}"
+    );
+    // A confirmed screen escalates as before: all 20 older screens, then the first-read rule.
+    let (outcome, asked) = read_with(&stored, &[], unmatched(), (true, 3, 2));
+    assert!(
+        outcome.starts_with("ok") && asked == 21,
+        "{outcome} {asked}"
+    );
+    // Nor when the stored messages are past the resync time: retried until confirmed.
+    let old = "2025-12-31T20:00:00+09:00";
+    let (outcome, asked) = read_seen(&stored, &[], unmatched(), (false, 0, 0), old);
+    assert!(
+        outcome.contains("最新位置未确认") && asked == 0,
+        "{outcome}"
+    );
+    let (outcome, _) = read_seen(&stored, &[], unmatched(), (false, 3, 0), old);
+    assert!(outcome.contains("最新位置未确认"), "{outcome}");
+    let (outcome, _) = read_seen(&stored, &[], unmatched(), (true, 0, 0), old);
+    assert!(outcome.starts_with("ok"), "{outcome}");
+    // About ten minutes on (six retries) it reads from the screen as it is, with an alert.
+    let (outcome, asked) = read_with(&stored, &[], unmatched(), (false, 5, 2));
+    assert!(
+        outcome.contains("最新位置未确认") && asked == 0,
+        "{outcome}"
+    );
+    // Whatever the group's error count.
+    let (outcome, asked) = read_with(&stored, &[], unmatched(), (false, 6, 0));
+    assert!(
+        outcome.starts_with("ok") && outcome.ends_with("+alert") && asked == 15,
+        "{outcome}"
+    );
+    let (outcome, asked) = read_with(&stored, &[], unmatched(), (false, 6, 2));
+    assert!(
+        outcome.starts_with("ok") && outcome.ends_with("+alert") && asked == 15,
+        "{outcome}"
+    );
+    let (outcome, _) = read_seen(&stored, &[], unmatched(), (false, 6, 0), old);
+    assert!(
+        outcome.starts_with("ok") && outcome.ends_with("+alert"),
+        "{outcome}"
+    );
+    assert!(
+        !read_with(&stored, &[], unmatched(), (true, 3, 2))
+            .0
+            .ends_with("+alert")
+    );
+    // A label far ahead of now is an old one not yet redrawn as “昨天”: no evidence.
+    let mut stale_label = unmatched();
+    stale_label.insert(0, message("center", "", "23:50"));
+    let (outcome, asked) = read(stale_label, false, 0);
+    assert!(
+        outcome.contains("最新位置未确认") && asked == 0,
+        "{outcome}"
+    );
+    // Not confirmed but showing the read position: read normally.
+    let shown = vec![
+        message("center", "", "0:42"),
+        message("right", "", STORED),
+        message("left", "合成学生", "那这里要怎么改"),
+    ];
+    assert_eq!(read(shown, false, 0).0, "ok:1");
 }

@@ -174,7 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     std::thread::sleep(Duration::from_millis(650));
                     stop.store(true, Ordering::Release)
                 });
-                kernel::run(root, z, |_, _| {
+                kernel::run(root, z, |_, _, _| {
                     Err("unexpected model tick in a paused worker".into())
                 })?;
                 timer.join().unwrap();

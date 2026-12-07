@@ -74,7 +74,7 @@ COLLECTING ──静默满 settle_seconds──▶ READY ──意图与规划�
 ```
 
 **核心不变量：**
-1. **单窗口互斥 + 局部退避 + 乐观锁串行**：`read:{group}` 失败仅退避该群读取；`send:{group}` 失败仅退避该题（`delivery_retry:{id}`），不拖垮其他群；同一学生严格串行处理，模型结果写库一律使用条件写 `WHERE status=?` 丢弃补发后的过期结果。`ack_state` 独立流转（`PENDING → DUE → SENT/FAILED/SKIPPED`），“收到”失败不阻断讲解；重生成/重判通过 `deadline_from:{id}` 重算时限。
+1. **单窗口互斥 + 局部退避 + 乐观锁串行**：`read:{group}` 失败仅退避该群读取；`send:{group}` 失败仅退避该题（`delivery_retry:{id}`），不拖垮其他群；同一学生严格串行处理，模型结果写库一律使用条件写 `WHERE status=?` 丢弃补发后的过期结果。`ack_state` 独立流转（`PENDING → DUE → SENT/FAILED/SKIPPED`），“收到”失败不阻断讲解；重生成/重判通过 `deadline_from:{id}` 重算时限。发送轮次仍按各群轮转出现（读群所占窗口份额不变），轮到发送时先发各群到期的“收到”，再按工单开始时间（或 `deadline_from`）先后发讲解（`queue::pick`、`kernel::urgent_send`）；同一群里仍按工单先后；讲解发到一半等重试时，同群只放行“收到”，不开始另一篇讲解。窗口任务超过 5 秒时，另起连接每 3 秒把收题完成的工单交给模型线程池（暂停时不分派，窗口正在读的群读完再转待分析），模型侧不等窗口。
 2. **发送安全两条铁律**（`rust/src/cursor/delivery.rs` + `ledger.rs` + `receipts.rs`）：
    - 打开/打字/提交前必须核对当前群标题，标题变化立即中止（`GROUP_CHANGED_DURING_DELIVERY`）；清空输入框仅定位草稿末尾按 `Backspace`，严禁用 `↓`/`End`/`Home` 避免误切会话；
    - 输入前检测已有非本段草稿须保留（`COMPOSER_DRAFT_PRESERVED`）；提交前落盘 `delivery_pending:{id}`，中断重启按三态回读（最多查 12 屏：已找到 / 连续两次 ≥20s 确证不在则重发 / 600s 仍未知时讲解段按未发补发、“收到”不再补发）和发送账本（`send_ledger:{group}`，每群留 300 条并滚动归档）决定续发或跳过。
@@ -89,7 +89,8 @@ COLLECTING ──静默满 settle_seconds──▶ READY ──意图与规划�
 | 子系统 | Trait / 纯函数入口 | 离线回归用途 |
 | --- | --- | --- |
 | 发送与恢复 | `cursor::delivery::WindowDelivery`、`cursor::receipts::Pages` | 模拟群切换、草稿冲突、崩溃恢复、多段续发与账本落盘 |
-| 归题与队列 | `intake::record_student`、`cursor::queue::{schedule,next_job,yielded}` | 工单合并、追问、静默致谢、补发中断、多群轮转公平性 |
-| 游标与值守 | `cursor::read_anchor::{minute,recall}`、`duty::{in_duty,group_on}` | 跨天时间锚、撤回过滤、跨午夜值守与测试模式隔离 |
+| 归题与队列 | `intake::record_student`、`cursor::queue::{schedule,pick,next_job,yielded}`、`cursor::kernel::urgent_send` | 工单合并、追问、静默致谢、补发中断、发送轮次轮转与按急迫度选发 |
+| 游标与值守 | `cursor::read_anchor::{minute,recall,history_anchor}`、`cursor::reader::sequence::passed_read_position`、`cursor::reader::record_read`、`duty::{in_duty,group_on}` | 跨天时间锚、撤回过滤、本账号长讲解丢行仍可定位、库内被截讲解按发送账本原文比对、第一屏无证据在最新处时稍后重读且不从该画面重建（重读 3 次、翻一次 15 屏、再重读 2 次，首次未确认满 10 分钟后带报错继续；未确认次数记在 `unconfirmed_reads:{group}`，读群出错的计数与退避由 `record_read` 记账）、画面出现库内最新时间标签及其上方更早标签即停止翻页、跨午夜值守与测试模式隔离 |
+| 截图识别 | `answer_vision::ocr::LineModels`、`recognize_lines` | 逐行识别的分批与倒置核对：被判成倒置的行正着、倒着各读一遍，取把握更大者 |
 | 答案核验 | `answer_flow::Models`、`answer_flow::verdict::check`、`segments::*` | 汇总一致性、三票多数决、七选五防重选、重写失败兜底 |
 | 基础设施 | `service::keeper::Actions`、`workbench_router::Host`、`service::mail::*` | 外部服务假死拉起、LAN 路由拦截、邮件分类与 PII 脱敏 |

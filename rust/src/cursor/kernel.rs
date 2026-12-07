@@ -388,6 +388,23 @@ pub fn select_job(
         .next()
         .map(|(_, _, _, name, send)| (name, send))
 }
+/// A send turn comes round exactly as before; what it sends is the most urgent due job
+/// (`queue::pick`). Returns the job to run, whether it is a send, and for a send the group
+/// whose place in the rotation the turn used.
+pub fn urgent_send(
+    selected: Option<(String, bool)>,
+    sends: &serde_json::Map<String, Value>,
+) -> Option<(String, bool, Option<String>)> {
+    let (name, send) = selected?;
+    let slot = name
+        .strip_prefix("send:")
+        .filter(|_| send)
+        .map(str::to_owned);
+    Some(match queue::pick(sends).filter(|_| slot.is_some()) {
+        Some(g) => (format!("send:{g}"), send, slot),
+        None => (name, send, slot),
+    })
+}
 impl State {
     fn turn(
         &mut self,
@@ -413,7 +430,7 @@ impl State {
             number(st, "answer_delay_seconds", 300.),
             true,
         )?;
-        let selected = select_job(&ready, &sends.ready, &self.sends);
+        let selected = urgent_send(select_job(&ready, &sends.ready, &self.sends), &sends.ready);
         let (mut table, mut idle) = self.reader.table(db, st, time, on, &ready)?;
         for group in groups {
             let g = s(group, "name");
@@ -456,7 +473,7 @@ impl State {
             }
             table.push(json!({"name":name,"kind":"send","group":g,"state":state,"priority":3,"wait":wake.map(|w|(w-time).round_ties_even()as i64),"last_run":last,"runs":runs,"note":note}));
         }
-        if let Some((name, _)) = &selected
+        if let Some((name, _, _)) = &selected
             && let Some(t) = table.iter_mut().find(|t| t["name"] == *name)
         {
             t["state"] = "RUNNING".into()
@@ -488,17 +505,21 @@ impl State {
                 )?;
                 Ok(idle.max(0.3))
             }
-            Some((name, false)) => {
+            Some((name, false, _)) => {
                 let job = ready.iter().find(|j| j.name == name).unwrap();
                 self.reader
                     .run_job(db, &mut ui.desktop, &mut ui.navigation, st, job, stop)?;
                 Ok(0.)
             }
-            Some((name, true)) => {
+            Some((name, true, slot)) => {
                 let g = name.strip_prefix("send:").unwrap();
-                let entry = self.sends.entry(g.to_string()).or_default();
-                entry.0 = time;
-                entry.1 += 1;
+                // The turn is charged to the group whose place in the rotation it used, so
+                // reads keep the share of the window they had.
+                self.sends
+                    .entry(slot.unwrap_or_else(|| g.to_owned()))
+                    .or_default()
+                    .0 = time;
+                self.sends.entry(g.to_string()).or_default().1 += 1;
                 let job = &sends.ready[g];
                 let row = &job["row"];
                 if sends.ready.len() > 1 {
@@ -539,7 +560,18 @@ impl State {
                     segment_interval: number(st, "segment_interval_seconds", 2.),
                 };
                 if let Err(e) = delivery::send_due(db, ui, g, &cfg, Some(job)) {
-                    send_failed(db, row, &e.to_string(), epoch())?
+                    let msg = e.to_string();
+                    // Keep the first screen examined after a clicked send that could not be
+                    // confirmed, with its pending record, so the reason can be told afterwards.
+                    if msg.starts_with(delivery::UNCONFIRMED) {
+                        let pending = row["id"]
+                            .as_i64()
+                            .and_then(|q| ledger::kv(db, &super::journal::pending_key(q)).ok())
+                            .flatten()
+                            .unwrap_or(Value::Null);
+                        ui.navigation.record_unconfirmed_send(g, &pending);
+                    }
+                    send_failed(db, row, &msg, epoch())?
                 } else {
                     db.execute(
                         "DELETE FROM kv WHERE key=?",
@@ -552,11 +584,67 @@ impl State {
         }
     }
 }
+/// Tells the dispatch helper to stop when the window job ends, including by a panic, so the
+/// scope never waits on it.
+struct Finish<'a>(&'a AtomicBool, thread::Thread);
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        self.1.unpark();
+    }
+}
+/// While a window job runs long (paging through history, a slow send), keep moving settled
+/// tickets to the model workers on a connection of their own. Short jobs never start a tick.
+fn keep_dispatching(
+    done: &AtomicBool,
+    stop: &AtomicBool,
+    st: &Settings,
+    tick: &mut impl FnMut(&Settings, &mut Store, Option<&str>) -> std::result::Result<(), String>,
+    store: &mut Store,
+    (first, every): (Duration, Duration),
+) {
+    let mut next = std::time::Instant::now() + first;
+    let mut warned = false;
+    loop {
+        let left = next.saturating_duration_since(std::time::Instant::now());
+        if !left.is_zero() {
+            thread::park_timeout(left);
+        }
+        if done.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+            return;
+        }
+        if std::time::Instant::now() < next {
+            continue;
+        }
+        next = std::time::Instant::now() + every;
+        let db = store.connection();
+        if ledger::kv(db, "paused")
+            .ok()
+            .flatten()
+            .as_ref()
+            .is_some_and(truthy)
+        {
+            continue;
+        }
+        // Tickets of the group the window is reading stay in collection until the read ends.
+        let busy = ledger::kv(db, "activity:window")
+            .ok()
+            .flatten()
+            .and_then(|v| v["group"].as_str().map(str::to_owned));
+        if let Err(e) = tick(st, store, busy.as_deref())
+            && !std::mem::replace(&mut warned, true)
+        {
+            let msg = format!("窗口忙时分派模型任务出错：{e}");
+            let _ = event(store.connection(), "WARN", &msg, &Value::Null);
+        }
+    }
+}
 /// Starts the production worker. Isolated shadow/replay programs use Reader or the pure state transitions directly.
 pub fn run(
     home: &Path,
     stop: Arc<AtomicBool>,
-    mut model_tick: impl FnMut(&Settings, &mut Store) -> std::result::Result<(), String>,
+    mut model_tick: impl FnMut(&Settings, &mut Store, Option<&str>) -> std::result::Result<(), String>
+    + Send,
 ) -> std::result::Result<(), String> {
     let mut st = Settings::load(home);
     let mut store = Store::open(&home.join("autopilot.db")).map_err(|e| e.to_string())?;
@@ -590,6 +678,7 @@ pub fn run(
     let mut state = State::default();
     let mut background = Background::default();
     let mut window: Option<WindowService> = None;
+    let mut side: Option<Store> = None;
     let config_file = home.join("config.json");
     let mtime = || fs::metadata(&config_file).and_then(|m| m.modified()).ok();
     let mut stamp = mtime();
@@ -650,20 +739,33 @@ pub fn run(
                     background.archive(db, &st, time)?
                 }
             }
-            model_tick(&st, &mut store).map_err(error)?;
+            model_tick(&st, &mut store, None).map_err(error)?;
             let db = store.connection_mut();
             if window.is_none() {
                 window = Some(open_window(&st, &stop)?)
             }
-            state.turn(
-                db,
-                window.as_mut().unwrap(),
-                &st,
-                &groups,
-                &names,
-                on,
-                &stop,
-            )
+            if side.is_none() {
+                side = Some(Store::open(&home.join("autopilot.db")).map_err(error)?)
+            }
+            let (ui, other) = (window.as_mut().unwrap(), side.as_mut().unwrap());
+            let done = AtomicBool::new(false);
+            let pace = (Duration::from_secs(5), Duration::from_secs(3));
+            thread::scope(|scope| {
+                let helper = scope
+                    .spawn(|| keep_dispatching(&done, &stop, &st, &mut model_tick, other, pace));
+                let finish = Finish(&done, helper.thread().clone());
+                let result = state.turn(db, ui, &st, &groups, &names, on, &stop);
+                drop(finish);
+                if helper.join().is_err() {
+                    let _ = event(
+                        db,
+                        "WARN",
+                        "窗口忙时分派模型任务的线程异常退出",
+                        &Value::Null,
+                    );
+                }
+                result
+            })
         })();
         match result {
             Ok(delay) => wait(&stop, delay),
@@ -681,4 +783,72 @@ pub fn run(
         }
     }
     Ok(())
+}
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    fn run_for(store: &mut Store, busy: Duration) -> usize {
+        let st = Settings::load(Path::new("."));
+        let (done, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut ticks = 0;
+        let mut tick = |_: &Settings, _: &mut Store, busy: Option<&str>| {
+            ticks += 1;
+            assert_eq!(busy, Some("fixture-busy"));
+            Ok::<(), String>(())
+        };
+        let pace = (Duration::from_millis(60), Duration::from_millis(20));
+        thread::scope(|scope| {
+            let helper =
+                scope.spawn(|| keep_dispatching(&done, &stop, &st, &mut tick, store, pace));
+            let finish = Finish(&done, helper.thread().clone());
+            thread::sleep(busy);
+            drop(finish);
+            helper.join().unwrap();
+        });
+        ticks
+    }
+    #[test]
+    fn fs_infra_014_model_work_keeps_being_dispatched_while_a_window_job_runs_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+        // The group the window is reading is passed on so its tickets stay in collection.
+        put(
+            store.connection(),
+            "activity:window",
+            &json!({"what":"读取","group":"fixture-busy"}),
+        )
+        .unwrap();
+        // A short window job never starts a tick of its own: the loop already ticked before it.
+        assert_eq!(run_for(&mut store, Duration::from_millis(10)), 0);
+        // A long one keeps dispatching at the set pace until the job ends.
+        let long = run_for(&mut store, Duration::from_millis(300));
+        assert!((2..=20).contains(&long), "{long} ticks");
+        // A pause set while the job runs stops the extra ticks, as it stops the main loop's.
+        put(store.connection(), "paused", &json!(true)).unwrap();
+        assert_eq!(run_for(&mut store, Duration::from_millis(300)), 0);
+        // A window job that panics still releases the helper; the panic reaches the caller.
+        let st = Settings::load(Path::new("."));
+        let (done, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut tick = |_: &Settings, _: &mut Store, _: Option<&str>| Ok::<(), String>(());
+        let pace = (Duration::from_secs(60), Duration::from_secs(60));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            thread::scope(|scope| {
+                let helper = scope
+                    .spawn(|| keep_dispatching(&done, &stop, &st, &mut tick, &mut store, pace));
+                // Should the guard fail, stop the helper after a while so the test fails, not hangs.
+                let (waker, finished, halt) = (helper.thread().clone(), &done, &stop);
+                scope.spawn(move || {
+                    let until = std::time::Instant::now() + Duration::from_secs(3);
+                    while !finished.load(Ordering::Acquire) && std::time::Instant::now() < until {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    halt.store(true, Ordering::Release);
+                    waker.unpark();
+                });
+                let _finish = Finish(&done, helper.thread().clone());
+                panic!("window job failed");
+            })
+        }));
+        assert!(caught.is_err() && done.load(Ordering::Acquire));
+    }
 }

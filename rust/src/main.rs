@@ -134,7 +134,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let jobs = Pool::start(move |job, settings| {
                 routed::run_native(settings, job, &executable).map_err(|e| e.to_string())
             })?;
-            kernel::run(&home, std::sync::Arc::default(), |settings, store| jobs.tick(settings, store))?;
+            kernel::run(&home, std::sync::Arc::default(), |settings, store, busy| jobs.tick_except(settings, store, busy))?;
             Ok(())
         }
         #[cfg(all(windows,feature="native-ocr"))]

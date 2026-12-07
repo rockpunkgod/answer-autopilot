@@ -65,6 +65,46 @@ impl NativeNavigation {
     }
 }
 
+impl NativeNavigation {
+    /// Keep the first chat screen examined after a send was clicked and could not be confirmed,
+    /// with the pending send record, only in the local case folder, so the reason (bubble not
+    /// drawn yet, read differently, or not matched) can be told afterwards. Best effort: a
+    /// failed save never changes how the send itself is handled.
+    pub fn record_unconfirmed_send(&self, group: &str, pending: &serde_json::Value) {
+        let Some(data) = self.db_path.as_deref().and_then(std::path::Path::parent) else {
+            return;
+        };
+        let Some((_, bitmap)) = self.after_send.as_ref().filter(|(name, _)| name == group) else {
+            return;
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let mut recorder = CaseRecorder::open(data)?;
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new_with_quality(
+                &mut png,
+                image::codecs::png::CompressionType::Fast,
+                image::codecs::png::FilterType::Adaptive,
+            )
+            .write_image(
+                bitmap.as_raw(),
+                bitmap.width(),
+                bitmap.height(),
+                image::ExtendedColorType::Rgb8,
+            )?;
+            recorder.remember_page(Some(&png))?;
+            recorder.record(
+                group,
+                "send_unconfirmed",
+                &json!({"note":"发送点击后看到的第一屏","decision":{"outcome":"send_unconfirmed","pending":pending}}),
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("发送未确认记录无法保存（{error}）");
+        }
+    }
+}
+
 /// Group-selection captures kept per group within this long a window.
 const NOT_FOUND_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
 const NOT_FOUND_PER_WINDOW: usize = 3;
@@ -174,5 +214,46 @@ mod not_found_tests {
                 .count(),
             4
         );
+    }
+    #[test]
+    fn fs_delivery_016_unconfirmed_send_keeps_its_first_screen_and_pending_record() {
+        // AA-064: sends that could not be confirmed in their own turn left nothing to examine.
+        let data = tempfile::tempdir().unwrap();
+        let mut nav = NativeNavigation::new(
+            "default".into(),
+            data.path().join("originals"),
+            72,
+            Some(data.path().join("autopilot.db")),
+        );
+        let folder = data.path().join("cursor-cases");
+        let saved = || std::fs::read_dir(&folder).map_or(0, |d| d.count());
+        let pending = serde_json::json!({"kind":"answer","index":2,"text":"合成：第三段讲解"});
+        // Nothing was examined after a click yet: nothing to save.
+        nav.record_unconfirmed_send("1群", &pending);
+        assert_eq!(saved(), 0);
+        let screen = std::sync::Arc::new(image::RgbImage::from_pixel(60, 120, image::Rgb([90; 3])));
+        nav.after_send = Some(("1群".to_owned(), screen.clone()));
+        // The screen belongs to another group's send.
+        nav.record_unconfirmed_send("2群", &pending);
+        assert_eq!(saved(), 0);
+        nav.record_unconfirmed_send("1群", &pending);
+        let cases = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(cases.len(), 1);
+        let case = CaseRecorder::load(&cases[0]).unwrap();
+        assert_eq!(case["kind"], "send_unconfirmed");
+        assert_eq!(case["group"], "1群");
+        assert_eq!(case["decision"]["pending"], pending);
+        let frame = image::open(cases[0].join("frames/00.png"))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(frame, *screen);
+        // The next click starts afresh: the screen of the earlier send is not saved for it.
+        use crate::cursor::desktop::Navigation;
+        nav.clicked();
+        nav.record_unconfirmed_send("1群", &pending);
+        assert_eq!(saved(), 1);
     }
 }

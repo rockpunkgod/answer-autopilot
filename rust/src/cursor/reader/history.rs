@@ -4,6 +4,39 @@ use crate::cursor::{cases::CaseRecorder, locator, record_cards, state};
 use image::RgbImage;
 use rusqlite::OptionalExtension;
 pub(super) const GAP: &str = "补读未读数时两屏之间未能连上，保留读位并缩小步幅重试";
+const UNCONFIRMED: &str = "最新位置未确认，保留已读位置";
+/// Seconds after the first unconfirmed read at which the read goes on from the screen as it is.
+const OVERDUE: f64 = 600.;
+/// Retries come at most 300 seconds apart. A count whose last unconfirmed read is older than
+/// this starts again: reading had stopped (off duty, paused, group off, service stopped) or
+/// kept failing in other ways.
+const LAPSED: f64 = 900.;
+/// Where the reads that found the screen unconfirmed are counted: `since` (when the first was),
+/// `last`, `reads`, and `searched` once the one search of older screens has found nothing. A
+/// completed read clears it (`record_read`); other failures leave it as it is.
+pub(crate) fn unconfirmed_key(g: &str) -> String {
+    format!("unconfirmed_reads:{g}")
+}
+/// Counts one more unconfirmed read and keeps the read position for a retry.
+fn unconfirmed<T>(
+    db: &Connection,
+    g: &str,
+    waiting: &Value,
+    now: f64,
+    searched: bool,
+) -> Result<T> {
+    put(
+        db,
+        &unconfirmed_key(g),
+        &json!({
+            "since": waiting["since"].as_f64().unwrap_or(now),
+            "last": now,
+            "reads": waiting["reads"].as_u64().unwrap_or(0) + 1,
+            "searched": searched,
+        }),
+    )?;
+    Err(Error::Viewport(UNCONFIRMED.into()))
+}
 pub struct Older {
     pub rows: Vec<Bubble>,
     pub shift: Option<i32>,
@@ -220,6 +253,15 @@ fn select_view(
     let empty = json!({});
     let state = state::from_legacy(if screen_tail.is_some() { saved } else { &empty }, &tail);
     let ledger = ledger::recent(db, g, 60)?;
+    // Our bubbles stored only in part are compared by the text we sent.
+    let sent_tail = read_anchor::with_sent_text(&tail, &ledger);
+    let sent_screen = screen_tail.map(|t| read_anchor::with_sent_text(t, &ledger));
+    // Reads since the last completed one that had no such evidence and no read position.
+    let waiting = crate::cursor::ledger::kv(db, &unconfirmed_key(g))?
+        .filter(|w| w["last"].as_f64().is_some_and(|t| r.epoch - t <= LAPSED))
+        .unwrap_or(Value::Null);
+    let unconfirmed_reads = waiting["reads"].as_u64().unwrap_or(0);
+    let searched = waiting["searched"] == true;
     let mode = if configured == "active" && r.previous != 0 && (truthy(saved) || !tail.is_empty()) {
         "shadow"
     } else {
@@ -232,7 +274,32 @@ fn select_view(
         .unwrap_or_default();
     let initialized = truthy(&r.group_state["initialized"]);
     let fail = r.group_state["error_count"].as_u64().unwrap_or(0);
-    let limit = if active || fail == 0 {
+    // The first screen is known to be at or past the stored messages: the bottom was confirmed,
+    // or it shows a time label later than the newest stored one. Without that it may be old
+    // history, so the search stays short and the read position is never rebuilt from it.
+    let evidence = active || r.bottom.confirmed || sequence::newer_label(r.latest, &tail, r.at);
+    // Ten minutes after the first such read (its retries wait 10+20+40+80+160+300 s), and never
+    // before the three quick re-reads, the read goes on from the screen as it is, with an alert,
+    // so a group whose bottom is never confirmed is not left unread. Other viewport errors
+    // neither start nor shorten that wait.
+    let overdue = !evidence
+        && unconfirmed_reads >= 3
+        && waiting["since"]
+            .as_f64()
+            .is_some_and(|first| r.epoch - first >= OVERDUE);
+    let alert = |db: &Connection| {
+        notice(
+            db,
+            g,
+            None,
+            r.at,
+            "ERROR",
+            &format!(
+                "{g}：约 10 分钟仍无法确认已在最新消息处，按当前画面重建已读位置，请人工核对有没有漏收或重复收题"
+            ),
+        )
+    };
+    let limit = if active || fail == 0 || !evidence {
         15
     } else if fail == 1 {
         30
@@ -296,8 +363,8 @@ fn select_view(
         if !active {
             (anchor, candidate_changes) = read_anchor::history_anchor(
                 &visible,
-                screen_tail,
-                &tail,
+                sent_screen.as_deref(),
+                &sent_tail,
                 r.at,
                 ack,
                 truthy(&saved["resynced"]),
@@ -307,6 +374,20 @@ fn select_view(
             tail.first()
                 .is_some_and(|v| sequence::impossible(&all, i, s(v, "seen_at")))
         });
+        // Such a first screen without the read position on it is read again shortly instead of
+        // paging up or reading from it. After three such reads it searches up to 15 screens; once
+        // a search has found nothing it is not repeated, and the read position is not rebuilt
+        // from the screen until it is overdue (below). A group never read before reads from the
+        // screen after the three reads.
+        if pages == 0
+            && anchor.is_none()
+            && !evidence
+            && !overdue
+            && (unconfirmed_reads < 3 || searched)
+        {
+            h.restore()?;
+            return unconfirmed(db, g, &waiting, r.epoch, searched);
+        }
         if anchor.is_none() && !initialized && !active {
             h.restore()?;
             return Ok((fresh(db, r, h, false, true, None)?, true));
@@ -407,6 +488,10 @@ fn select_view(
                 }
             }
         }
+        if old_first && !evidence && !overdue {
+            h.restore()?;
+            return unconfirmed(db, g, &waiting, r.epoch, searched);
+        }
         if old_first {
             record!(
                 if date { "false_match" } else { "stale" },
@@ -432,17 +517,19 @@ fn select_view(
             if date && gap {
                 return Err(Error::Viewport(GAP.into()));
             }
-            return Ok((
-                fresh(
-                    db,
-                    r,
-                    h,
-                    !date,
-                    true,
-                    (date && pages > 0).then_some(unread_pool),
-                )?,
+            let rows = fresh(
+                db,
+                r,
+                h,
+                !date,
                 true,
-            ));
+                (date && pages > 0).then_some(unread_pool),
+            )?;
+            // The alert says the read went on from this screen, so only once it has.
+            if overdue {
+                alert(db)?;
+            }
+            return Ok((rows, true));
         }
         if let Some(i) = anchor {
             if pages > 0 || active {
@@ -468,7 +555,9 @@ fn select_view(
             changes.reloaded.append(&mut candidate_changes.reloaded);
             return Ok((all.split_off(i + 1), false));
         }
-        if pages >= limit {
+        // Once the screen shows the newest stored time label with an earlier one above it, the
+        // read position can only be in the pages already seen: stop instead of paging on.
+        if pages >= limit || sequence::passed_read_position(&all, &tail, r.at) {
             break;
         }
         pages += 1;
@@ -485,7 +574,13 @@ fn select_view(
             "已读位置并跑分歧：原算法稍后重试，新算法按首次读取继续",
         )?
     }
-    if active || fail >= 2 {
+    // Without evidence a search that found nothing is one more unconfirmed read, whatever the
+    // group's error count, and is not made again before the read is overdue.
+    if !evidence && !overdue {
+        record!("anchor_not_found", "retry", true);
+        return unconfirmed(db, g, &waiting, r.epoch, true);
+    }
+    if active || fail >= 2 || overdue {
         record!(
             if veto {
                 "false_match"
@@ -513,7 +608,11 @@ fn select_view(
         if gap {
             return Err(Error::Viewport(GAP.into()));
         }
-        return Ok((fresh(db, r, h, false, true, Some(unread_pool))?, true));
+        let rows = fresh(db, r, h, false, true, Some(unread_pool))?;
+        if overdue {
+            alert(db)?;
+        }
+        return Ok((rows, true));
     }
     record!("anchor_not_found", "retry", true);
     Err(Error::Navigation(format!(

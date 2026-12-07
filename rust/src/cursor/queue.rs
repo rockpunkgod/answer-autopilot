@@ -41,15 +41,18 @@ pub fn schedule(
     }
     let saved = state(db)?;
     let columns = if summary_only {
-        "q.id,q.group_name,q.student,q.status,q.ack_state,q.ack_at,q.sent_segments"
+        "q.id,q.group_name,q.student,q.status,q.ack_state,q.ack_at,q.sent_segments,q.created_at"
     } else {
         "q.*"
     };
     let marks = std::iter::repeat_n("?", enabled.len())
         .collect::<Vec<_>>()
         .join(",");
-    let sql=format!("SELECT {columns},review.value AS review_json,retry.value AS retry_json FROM questions q
+    // Within a group tickets keep their order. While an answer is part-way sent (also while it
+    // waits to retry) no other answer starts there; only a "收到" may go out.
+    let sql=format!("SELECT {columns},review.value AS review_json,retry.value AS retry_json,restart.value AS restart_json FROM questions q
         LEFT JOIN kv review ON review.key='review:' || q.id LEFT JOIN kv retry ON retry.key='delivery_retry:' || q.id
+        LEFT JOIN kv restart ON restart.key='deadline_from:' || q.id
         WHERE q.group_name IN ({marks}) AND ({OUTSTANDING}) ORDER BY (q.status='SENDING') DESC,q.id");
     let mut st = db.prepare(&sql)?;
     let names = st
@@ -57,9 +60,14 @@ pub fn schedule(
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let fields = names.len() - 2;
+    let fields = names.len() - 3;
     let mut rows = st.query(params_from_iter(enabled.iter()))?;
+    let mut sending = HashSet::new();
     while let Some(row) = rows.next()? {
+        // An answer part-way sent holds its group even while it is under review.
+        if row.get::<_, String>("status")? == "SENDING" {
+            sending.insert(row.get::<_, String>("group_name")?);
+        }
         if let Some(raw) = row.get::<_, Option<String>>(fields)?
             && !raw.is_empty()
             && truth(&decode(&raw)?)
@@ -92,6 +100,9 @@ pub fn schedule(
         } else {
             "answer"
         };
+        if obj["status"] != "SENDING" && kind == "answer" && sending.contains(&group) {
+            continue;
+        }
         let mut due_at = saved["not_before"]
             .get(&group)
             .and_then(Value::as_f64)
@@ -114,10 +125,33 @@ pub fn schedule(
             .min(due_at);
         due.insert(group.clone(), earliest.into());
         if due_at <= now && !ready.contains_key(&group) {
-            ready.insert(group, json!({"kind":kind,"row":obj}));
+            // Both deadlines run from the ticket's start, or from a regeneration restart.
+            let restart = match row.get::<_, Option<String>>(fields + 2)? {
+                Some(raw) if !raw.is_empty() => decode(&raw)?.as_f64().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            let since = super::ledger::event_timestamp_value(&obj["created_at"])
+                .unwrap_or(now)
+                .max(restart);
+            ready.insert(group, json!({"kind":kind,"row":obj,"since":since}));
         }
     }
     Ok(Schedule { ready, due })
+}
+
+/// The group to send to on a send turn: any due "收到" before any answer paragraph, then the
+/// ticket that started earliest (its deadlines come first), then the group name.
+pub fn pick(ready: &Map<String, Value>) -> Option<&str> {
+    let since = |job: &Value| job["since"].as_f64().unwrap_or(f64::INFINITY);
+    ready
+        .iter()
+        .min_by(|(a, x), (b, y)| {
+            (x["kind"] != "ack")
+                .cmp(&(y["kind"] != "ack"))
+                .then(since(x).total_cmp(&since(y)))
+                .then(a.cmp(b))
+        })
+        .map(|(group, _)| group.as_str())
 }
 
 pub fn jobs(

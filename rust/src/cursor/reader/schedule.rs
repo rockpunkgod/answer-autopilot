@@ -58,6 +58,86 @@ impl ReadJob {
         }
     }
 }
+/// What one read of a group leaves for the next one: a viewport error keeps the read position
+/// and counts a retry (10 seconds doubling to 300), any other error counts against the group,
+/// and a completed read clears both, along with the count of unconfirmed reads.
+pub fn record_read(
+    db: &Connection,
+    g: &str,
+    failure: Option<&Error>,
+    when: f64,
+    at: &str,
+) -> Result<()> {
+    let key = format!("viewport_retries:{g}");
+    let Some(e) = failure else {
+        db.execute(
+            "UPDATE groups SET last_ok_at=?,last_error=NULL,error_count=0,retry_at=0 WHERE name=?",
+            params![at, g],
+        )?;
+        db.execute(
+            "DELETE FROM kv WHERE key IN (?,?)",
+            [key, history::unconfirmed_key(g)],
+        )?;
+        return Ok(());
+    };
+    let msg = e.to_string();
+    if matches!(e, Error::Viewport(_)) {
+        let n = ledger::kv(db, &key)?.and_then(|r| r.as_u64()).unwrap_or(0) + 1;
+        let delay = (10u64 << (n - 1).min(5)).min(300);
+        put(db, &key, &json!(n))?;
+        db.execute(
+            "UPDATE groups SET last_error=?,retry_at=? WHERE name=?",
+            params![msg, when + delay as f64, g],
+        )?;
+        if n == 3 {
+            notice(
+                db,
+                g,
+                None,
+                at,
+                "WARN",
+                &format!("连续三次未能确认视口，保留原读位：{msg}"),
+            )?
+        }
+    } else {
+        db.execute("DELETE FROM kv WHERE key=?", [key])?;
+        let count = db.query_row(
+            "SELECT COALESCE(error_count,0)+1 FROM groups WHERE name=?",
+            [g],
+            |row| row.get::<_, u64>(0),
+        )?;
+        let delay = (10u64 << count.saturating_sub(1).min(5)).min(300);
+        db.execute(
+            "UPDATE groups SET last_error=?,error_count=?,retry_at=? WHERE name=?",
+            params![
+                msg.chars().take(300).collect::<String>(),
+                count,
+                when + delay as f64,
+                g
+            ],
+        )?;
+        let why = if msg.starts_with("GROUP_NOT_FOUND") {
+            let shown = msg
+                .split_once('（')
+                .map(|(_, s)| s.trim_end_matches('）'))
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("（{s}）"))
+                .unwrap_or_default();
+            format!("在企业微信中找不到这个群{shown}，请核对配置群名和当前会话名称")
+        } else {
+            msg
+        };
+        notice(
+            db,
+            g,
+            None,
+            at,
+            "WARN",
+            &format!("{g}：{why}，{delay} 秒后再读"),
+        )?
+    }
+    Ok(())
+}
 impl Reader {
     pub fn mark_sent(&mut self, g: &str) {
         self.scheduling.current = g.into();
@@ -343,76 +423,15 @@ impl Reader {
             )?
         }
         activity(db, g, None, &format!("读取 {g} 的新消息"))?;
-        let key = format!("viewport_retries:{g}");
-        if let Err(e) = self.read_group(db, d, nav, st, g, stop) {
+        let failure = self.read_group(db, d, nav, st, g, stop).err();
+        if failure.is_some() {
             cancelled(stop)?;
-            let msg = e.to_string();
-            let interrupted = matches!(e, Error::Viewport(_));
-            let when = epoch();
-            let at = now();
-            if interrupted {
-                let n = ledger::kv(db, &key)?.and_then(|r| r.as_u64()).unwrap_or(0) + 1;
-                let delay = (10u64 << (n - 1).min(5)).min(300);
-                put(db, &key, &json!(n))?;
-                db.execute(
-                    "UPDATE groups SET last_error=?,retry_at=? WHERE name=?",
-                    params![msg, when + delay as f64, g],
-                )?;
-                if n == 3 {
-                    notice(
-                        db,
-                        g,
-                        None,
-                        &at,
-                        "WARN",
-                        &format!("连续三次未能确认视口，保留原读位：{msg}"),
-                    )?
-                }
-            } else {
-                db.execute("DELETE FROM kv WHERE key=?", [key])?;
-                let count = db.query_row(
-                    "SELECT COALESCE(error_count,0)+1 FROM groups WHERE name=?",
-                    [g],
-                    |row| row.get::<_, u64>(0),
-                )?;
-                let delay = (10u64 << count.saturating_sub(1).min(5)).min(300);
-                db.execute(
-                    "UPDATE groups SET last_error=?,error_count=?,retry_at=? WHERE name=?",
-                    params![
-                        msg.chars().take(300).collect::<String>(),
-                        count,
-                        when + delay as f64,
-                        g
-                    ],
-                )?;
-                let why = if msg.starts_with("GROUP_NOT_FOUND") {
-                    let shown = msg
-                        .split_once('（')
-                        .map(|(_, s)| s.trim_end_matches('）'))
-                        .filter(|s| !s.is_empty())
-                        .map(|s| format!("（{s}）"))
-                        .unwrap_or_default();
-                    format!("在企业微信中找不到这个群{shown}，请核对配置群名和当前会话名称")
-                } else {
-                    msg
-                };
-                notice(
-                    db,
-                    g,
-                    None,
-                    &at,
-                    "WARN",
-                    &format!("{g}：{why}，{delay} 秒后再读"),
-                )?
-            }
+        }
+        record_read(db, g, failure.as_ref(), epoch(), &now())?;
+        if failure.is_some() {
             return Ok(false);
         }
         let now_time = epoch();
-        db.execute(
-            "UPDATE groups SET last_ok_at=?,last_error=NULL,error_count=0,retry_at=0 WHERE name=?",
-            params![now(), g],
-        )?;
-        db.execute("DELETE FROM kv WHERE key=?", [key])?;
         let poll = st.values["poll_seconds"].as_f64().unwrap_or(15.).max(1.);
         let task = self.scheduling.tasks.get_mut(&job.name).unwrap();
         if task.release <= now_time {

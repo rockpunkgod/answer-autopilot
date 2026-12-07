@@ -501,6 +501,49 @@ pub fn impossible(view: &[Bubble], anchor: usize, seen: &str) -> bool {
                 .is_some_and(|date| date < day - TimeDelta::days(2))
         })
 }
+type Clock = (NaiveDate, u32, u32);
+/// Clock of the newest stored time label, and the clocks of the labels in the view, in order.
+fn label_clocks(view: &[Bubble], tail: &[Value], at: &str) -> Option<(Clock, Vec<Clock>)> {
+    use crate::cursor::read_anchor::minute;
+    let newest = tail
+        .iter()
+        .filter(|v| v["side"] == "center")
+        .find_map(|v| minute(v["text"].as_str()?, v["seen_at"].as_str()?))?;
+    let clocks = view
+        .iter()
+        .filter(|m| m.side == "center")
+        .filter_map(|m| minute(&m.text, at))
+        .collect();
+    Some((newest, clocks))
+}
+fn minutes((day, hour, minute): Clock) -> i64 {
+    i64::from(day.num_days_from_ce()) * 1440 + i64::from(hour * 60 + minute)
+}
+/// True when the view shows a time label later than the newest stored one: the screen is past
+/// every stored message, so reading on from it is safe even when the bottom was not confirmed.
+/// A label more than five minutes ahead of now is an old one not yet redrawn as "昨天".
+pub fn newer_label(view: &[Bubble], tail: &[Value], at: &str) -> bool {
+    let now = at
+        .get(11..16)
+        .and_then(|time| crate::cursor::read_anchor::minute(time, at));
+    label_clocks(view, tail, at).is_some_and(|(newest, clocks)| {
+        clocks.iter().any(|clock| {
+            *clock > newest && now.is_none_or(|now| minutes(*clock) <= minutes(now) + 5)
+        })
+    })
+}
+/// True once the view shows the newest stored time label with an earlier label above it. The
+/// stored messages all sit below that label, already on screen, so paging further up cannot
+/// reach the read position. Needing both labels keeps one misread label from stopping the search.
+pub fn passed_read_position(view: &[Bubble], tail: &[Value], at: &str) -> bool {
+    let Some((newest, clocks)) = label_clocks(view, tail, at) else {
+        return false;
+    };
+    clocks
+        .iter()
+        .rposition(|clock| *clock == newest)
+        .is_some_and(|j| clocks[..j].iter().any(|clock| *clock < newest))
+}
 pub(super) struct Batch<'a> {
     pub db: &'a Connection,
     pub st: &'a Settings,
