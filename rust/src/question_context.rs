@@ -80,12 +80,13 @@ pub fn before_photo_reviews(
         .and_then(|sec| Local.timestamp_opt(sec.floor() as i64, 0).single())
         .unwrap_or_else(Local::now);
     let since = (start - TimeDelta::hours(24)).to_rfc3339_opts(SecondsFormat::Secs, false);
+    let names = crate::cursor::reader_roles::history_names(db, group, s(&row["student"]))?;
     let mut history = rows(
         db,
         &format!(
-            "SELECT {HISTORY_FIELDS} FROM questions WHERE group_name=? AND student=? AND id<? AND created_at>=? ORDER BY id DESC LIMIT 50"
+            "SELECT {HISTORY_FIELDS} FROM questions WHERE group_name=? AND student IN (SELECT value FROM json_each(?)) AND id<? AND created_at>=? ORDER BY id DESC LIMIT 50"
         ),
-        params![group, s(&row["student"]), id, since],
+        params![group, json!(names).to_string(), id, since],
     )?;
     let mut have: BTreeSet<i64> = history.iter().filter_map(|r| r["id"].as_i64()).collect();
     let mut own_ids = have.clone();
@@ -138,7 +139,7 @@ pub fn before_photo_reviews(
         {
             asked = sources(db, &source, false)?;
         }
-        if old["student"] != row["student"] || old["group_name"] != row["group_name"] {
+        if !names.iter().any(|n| n == s(&old["student"])) || old["group_name"] != row["group_name"] {
             asked.clear();
         }
         if linked.contains(&qid) && !asked.iter().any(|p| p["kind"] == "image") {

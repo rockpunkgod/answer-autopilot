@@ -171,6 +171,61 @@ fn seed_answered(
 }
 
 #[test]
+fn fs_delivery_020_alias_salutation() {
+    for (student, frozen, expected) in [
+        ("甲C", None, "＠甲 "),
+        ("甲C", Some("＠甲C "), "＠甲 "),
+        ("甲💭", Some("＠甲💭 "), "＠甲 "),
+        ("💭", None, "＠💭 "),
+        ("乙C", None, "＠乙C "),
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let group = "合成群";
+        let id = seed_answered(&store, group, student, "ANSWERED", "SENT", "合成讲解。");
+        store
+            .connection()
+            .execute(
+                "INSERT INTO kv VALUES(?,?)",
+                params![
+                    format!("sender_aliases:{group}"),
+                    json!({"甲":"甲💭","甲C":"甲💭"}).to_string()
+                ],
+            )
+            .unwrap();
+        if let Some(old) = frozen {
+            store
+                .connection()
+                .execute(
+                    "UPDATE questions SET answer_messages=? WHERE id=?",
+                    params![
+                        json!([format!("{old}合成讲解。"), "原有的第二段。"]).to_string(),
+                        id
+                    ],
+                )
+                .unwrap();
+        }
+        let mut ui = MockWindow::new(2000.);
+        ui.recovered.push_back(Some(true));
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+        assert_eq!(ui.typed, [format!("{expected}合成讲解。")]);
+        if frozen.is_some() {
+            let saved: String = store
+                .connection()
+                .query_row(
+                    "SELECT answer_messages FROM questions WHERE id=?",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&saved).unwrap(),
+                json!([ui.typed[0], "原有的第二段。"])
+            );
+        }
+    }
+}
+
+#[test]
 fn fs_delivery_001_wrong_group_title_aborts_before_typing_or_sending() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();

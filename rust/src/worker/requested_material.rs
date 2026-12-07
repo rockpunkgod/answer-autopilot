@@ -1,5 +1,6 @@
 use super::{items, s};
 use crate::cursor::{controls::name_matches, fingerprint::text_key};
+use crate::cursor::reader_roles::history_names;
 use crate::store::rows;
 use crate::{config::truthy, intake_text::bare_ack};
 use regex::Regex;
@@ -22,6 +23,10 @@ static MATERIAL_POINTER: LazyLock<Regex> = LazyLock::new(|| {
 fn is_pointer(text: &str) -> bool {
     let words = text.trim();
     words.chars().count() <= 40 && MATERIAL_POINTER.is_match(words)
+}
+
+fn without_address<'a>(text: &'a str, prefixes: &[String]) -> &'a str {
+    prefixes.iter().find_map(|p| text.strip_prefix(p)).unwrap_or(text)
 }
 
 pub(super) fn student_pointer(part: &Value, student: &str) -> bool {
@@ -64,12 +69,12 @@ pub(super) fn pointer_source(
         return Ok(None);
     }
     db.query_row(
-        "SELECT id FROM questions WHERE group_name=?1 AND student=?2 AND id<?3
+        "SELECT id FROM questions WHERE group_name=?1 AND student IN (SELECT value FROM json_each(?2)) AND id<?3
          AND julianday(created_at) BETWEEN julianday(?4,'-1 day') AND julianday(?4)
          AND status NOT IN ('IGNORED','SKIPPED') ORDER BY id DESC LIMIT 1",
         params![
             row["group_name"].as_str(),
-            row["student"].as_str(),
+            json!(history_names(db, s(&row["group_name"]), s(&row["student"]))?).to_string(),
             row["id"].as_i64(),
             row["created_at"].as_str()
         ],
@@ -224,9 +229,11 @@ pub(super) fn supplied(db: &Connection, row: &Value, q: &Value) -> rusqlite::Res
     if terms.is_empty() && examples.is_empty() && unlabelled.is_empty() {
         return Ok(None);
     }
+    let names = history_names(db, s(&row["group_name"]), s(&row["student"]))?;
+    let names_json = json!(names).to_string();
     let Some((previous,frozen)): Option<(i64,Option<String>)> = db.query_row(
-        "SELECT id,answer_messages FROM questions WHERE group_name=? AND student=? AND id<? ORDER BY id DESC LIMIT 1",
-        params![row["group_name"].as_str(),row["student"].as_str(),id], |r| Ok((r.get(0)?,r.get(1)?))
+        "SELECT id,answer_messages FROM questions WHERE group_name=? AND student IN (SELECT value FROM json_each(?)) AND id<? ORDER BY id DESC LIMIT 1",
+        params![row["group_name"].as_str(),names_json,id], |r| Ok((r.get(0)?,r.get(1)?))
     ).optional()? else {return Ok(None)};
     let Some(prior) = items(&q["history"]).iter().find(|h| {
         h["id"] == previous
@@ -234,7 +241,10 @@ pub(super) fn supplied(db: &Connection, row: &Value, q: &Value) -> rusqlite::Res
     }) else {
         return Ok(None);
     };
-    let prefix = format!("＠{} ", s(&row["student"]));
+    // A quoted invitation may carry the address frozen before the alias was learned.
+    let prefixes: Vec<_> = names.iter().flat_map(|n| {
+        [format!("＠{n} "), format!("＠{} ", crate::cursor::reader_roles::mention_name(n))]
+    }).collect();
     let delivered = frozen
         .as_deref()
         .filter(|_| prior["status"] == "SENT" && !truthy(&prior["partial"]))
@@ -243,7 +253,7 @@ pub(super) fn supplied(db: &Connection, row: &Value, q: &Value) -> rusqlite::Res
         .map(|segments| {
             segments
                 .iter()
-                .map(|v| v.strip_prefix(&prefix).unwrap_or(v))
+                .map(|v| without_address(v, &prefixes))
                 .collect::<Vec<_>>()
                 .join("\n")
         });
@@ -287,12 +297,12 @@ pub(super) fn supplied(db: &Connection, row: &Value, q: &Value) -> rusqlite::Res
     let delivered_key = text_key(answer);
     if quoted_invitations.iter().any(|quote| {
         let quoted = s(&quote["text"]);
-        let key = text_key(quoted.strip_prefix(&prefix).unwrap_or(quoted));
+        let key = text_key(without_address(quoted, &prefixes));
         quote["question_id"] != previous
             || key.is_empty()
             || !delivered_key.contains(&key)
             || !invitations.iter().any(|invite| {
-                let invite = text_key(invite.strip_prefix(&prefix).unwrap_or(invite));
+                let invite = text_key(without_address(invite, &prefixes));
                 !invite.is_empty() && key.contains(&invite)
             })
     }) {
@@ -315,11 +325,11 @@ pub(super) fn supplied(db: &Connection, row: &Value, q: &Value) -> rusqlite::Res
     }
     let sources = rows(
         db,
-        "SELECT id,kind,text,quote FROM messages WHERE question_id=? AND group_name=? AND sender=? AND side='left' AND role='student' AND kind IN ('text','image') AND id<? ORDER BY id",
+        "SELECT id,kind,text,quote FROM messages WHERE question_id=? AND group_name=? AND sender IN (SELECT value FROM json_each(?)) AND side='left' AND role='student' AND kind IN ('text','image') AND id<? ORDER BY id",
         params![
             previous,
             row["group_name"].as_str(),
-            row["student"].as_str(),
+            names_json,
             materials.first().and_then(|p| p["id"].as_i64())
         ],
     )?;
@@ -365,6 +375,60 @@ pub(super) fn supplied(db: &Connection, row: &Value, q: &Value) -> rusqlite::Res
         json!({"source_question_id":previous,"student_requests":student_requests,
         "invitation":invitations.join("\n"),"materials":materials,"source_passages":passages,"terms_without_source":missing_terms,"requires_passage":requires_passage}),
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn fs_ticket_053_emoji_history() {
+    use crate::{cursor::reader_roles::remember_aliases, intake::{record_student, StudentMessage}, store::Store};
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let db = store.connection();
+    let group = "合成甲群";
+    let name = "甲💭";
+    let seen = |ocr: &str, corrected: &str| json!({
+        "side":"left","sender":corrected,"extra":{"sender_alias":ocr}
+    });
+    let mut cut = seen("甲K", name);
+    cut["sender_cut"] = true.into();
+    remember_aliases(db, group, &[seen("甲", name), seen("甲Q", name), seen("甲C", name),
+        seen("甲O", name), seen("Q", "💭"), seen("乙Q", name), cut]).unwrap();
+    // The same spelling observed for a second owner is ambiguous from then on.
+    remember_aliases(db, group, &[seen("甲O", "甲🌞"), seen("甲O", name)]).unwrap();
+    remember_aliases(db, "合成乙群", &[seen("甲K", name)]).unwrap();
+    let aliases = store.get(&format!("sender_aliases:{group}")).unwrap().unwrap();
+    assert_eq!(aliases, json!({"甲":name,"甲C":name,"甲Q":name,"甲O":""}));
+    let at = "2026-03-01T09:00:00+09:00";
+    for (id, sender) in [(1,"甲"), (2,"甲C"), (3,"甲Q"), (4,"甲O"), (5,"甲K"), (6,"乙")] {
+        db.execute("INSERT INTO questions(id,group_name,student,created_at,status,answer)
+            VALUES(?,?,?,?,'SENT','请把想问的单词发给我。')", params![id,group,sender,at]).unwrap();
+        db.execute("INSERT INTO messages(id,question_id,group_name,sender,role,side,kind,text,seen_at)
+            VALUES(?1,?1,?2,?3,'student','left','text','请解释文中的词。',?4)", params![id,group,sender,at]).unwrap();
+    }
+    for current in [name, "甲C"] {
+        let row = json!({"id":7,"group_name":group,"student":current,"created_at":at});
+        let history = crate::question_context::before_photo_reviews(&store,&row,"助教",100).unwrap();
+        assert_eq!(history.own_ids.into_iter().collect::<Vec<_>>(), [1,2,3,7]);
+        assert!(history.history.iter().all(|h| items(&h["parts"]).len() == 1));
+        let mut q = json!({"parts":[{"id":8,"question_id":7,"role":"student","kind":"text","text":"下面是材料"}],
+            "history":[{"id":3,"status":"SENT","partial":false,"answer":"请把想问的单词发给我。"}]});
+        assert_eq!(pointer_source(db, &row, &q).unwrap(), Some(3));
+        q["parts"][0]["text"] = "glimmer".into();
+        db.execute("UPDATE questions SET answer_messages=? WHERE id=3",
+            [json!(["＠甲 请把想问的单词发给我。"]).to_string()]).unwrap();
+        q["parts"][0]["student_text"] = "glimmer".into();
+        q["parts"][0]["quoted"] = json!({"source":"answer","exact":true,"question_id":3,
+            "text":"＠甲Q 请把想问的单词发给我。"});
+        let material = supplied(db, &row, &q).unwrap().unwrap();
+        assert_eq!(material["source_question_id"], 3);
+        assert_eq!(material["student_requests"][0]["id"], 3);
+    }
+    let mut opened = vec![];
+    for sender in ["甲Q", name] {
+        let msg = StudentMessage { group, sender, kind:"text", text:"请解释短语。",
+            image_path:None, fingerprint:"sample", quoted_json:None };
+        opened.push(record_student(store.connection_mut(), &msg, false, 1., at).unwrap().0);
+    }
+    assert_ne!(opened[0], opened[1]);
 }
 
 /// Both model stages see the same evidence. Historical exam pages are outside this

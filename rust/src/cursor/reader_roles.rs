@@ -14,8 +14,108 @@ use std::{
     sync::LazyLock,
 };
 use unicode_normalization::UnicodeNormalization;
+
+// Match a whole displayed emoji, including flags, keycaps, modifiers and joined glyphs.
+static NAME_EMOJI: LazyLock<Regex> = LazyLock::new(|| {
+    let glyph = r"\p{Extended_Pictographic}[\u{fe0e}\u{fe0f}]?\p{Emoji_Modifier}?(?:[\u{e0020}-\u{e007e}]+\u{e007f})?";
+    Regex::new(&format!(r"{glyph}(?:\u{{200d}}{glyph})*|\p{{Regional_Indicator}}{{2}}|[0-9#*]\u{{fe0f}}?\u{{20e3}}")).unwrap()
+});
+
+pub(crate) fn mention_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let plain = NAME_EMOJI.replace_all(name, "");
+    if matches!(plain, std::borrow::Cow::Borrowed(_)) || plain.chars().any(char::is_alphanumeric) {
+        plain
+    } else {
+        name.into()
+    }
+}
+
+// Literal stretches must match in order. One pictured emoji can disappear in OCR,
+// be read verbatim, or account for a single guessed character at that position.
+pub(crate) fn matches_emoji_read(ocr: &str, name: &str) -> bool {
+    let Some(symbol) = NAME_EMOJI.find(name) else { return ocr == name };
+    let Some(rest) = ocr.strip_prefix(&name[..symbol.start()]) else { return false };
+    let tail = &name[symbol.end()..];
+    matches_emoji_read(rest, tail)
+        || rest.strip_prefix(symbol.as_str()).is_some_and(|s| matches_emoji_read(s, tail))
+        || rest.chars().next().is_some_and(|c| matches_emoji_read(&rest[c.len_utf8()..], tail))
+}
+
+pub(crate) fn is_emoji_alias(ocr: &str, name: &str) -> bool {
+    ocr != name && read_name(ocr) && mention_name(name) != name && matches_emoji_read(ocr, name)
+}
+
+pub(crate) fn remember_aliases(db: &Connection, group: &str, view: &[Value]) -> rusqlite::Result<()> {
+    let mut observed = BTreeSet::new();
+    for m in view {
+        if m["side"] == "left" && m["sender_cut"] != true && m["extra"]["sender_verified_overlap"] != true
+            && let Some(ocr) = m["extra"]["sender_alias"].as_str()
+            && is_emoji_alias(ocr, s(m, "sender"))
+        {
+            observed.insert((ocr, s(m, "sender")));
+        }
+    }
+    for (ocr, name) in observed {
+        // A conflicting spelling becomes a tombstone. At capacity evict the oldest
+        // unambiguous spelling first so a replay cannot silently reuse a known conflict.
+        db.execute("INSERT INTO kv(key,value) VALUES(?1,json_object(?2,?3))
+            ON CONFLICT(key) DO UPDATE SET value=(
+              SELECT json_group_object(key,value ORDER BY id) FROM (
+                SELECT key,value,id FROM json_each(json_patch(kv.value, CASE
+                  WHEN EXISTS(SELECT 1 FROM json_each(kv.value) WHERE key=?2) THEN json_object(?2,'')
+                  ELSE excluded.value END))
+                ORDER BY (value='') DESC,id DESC LIMIT 300))
+            WHERE NOT EXISTS(SELECT 1 FROM json_each(kv.value) WHERE key=?2 AND value IN ('',?3))",
+            params![format!("sender_aliases:{group}"), ocr, name])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn history_names(db: &Connection, group: &str, student: &str) -> rusqlite::Result<Vec<String>> {
+    let Some(Value::Object(aliases)) = ledger::kv(db, &format!("sender_aliases:{group}"))? else {
+        return Ok(vec![student.to_owned()]);
+    };
+    let mut edges = HashMap::<&str, Vec<&str>>::new();
+    for (alias, owner) in &aliases {
+        let Some(owner) = owner.as_str().filter(|s| !s.is_empty()) else { continue };
+        if aliases.get(owner).is_some_and(|v| v == "") {
+            continue;
+        }
+        edges.entry(alias).or_default().push(owner);
+        edges.entry(owner).or_default().push(alias);
+    }
+    let mut found = BTreeSet::new();
+    let mut pending = vec![student];
+    while let Some(name) = pending.pop() {
+        if found.insert(name) && let Some(neighbors) = edges.get(name) {
+            pending.extend(neighbors.iter().copied());
+        }
+    }
+    // Prefer the fully resolved spelling when formatting a salutation.
+    let mut names: Vec<_> = found.into_iter().collect();
+    names.sort_by_key(|name| aliases.contains_key(*name));
+    Ok(names.into_iter().map(str::to_owned).collect())
+}
 pub(super) fn s<'a>(r: &'a Value, k: &str) -> &'a str {
     r[k].as_str().unwrap_or_default()
+}
+
+#[cfg(test)]
+#[test]
+fn fs_ticket_054_alias_class() {
+    let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+    let db = store.connection();
+    let seen = |ocr, name| json!({"side":"left","sender":name,"extra":{"sender_alias":ocr}});
+    remember_aliases(db, "合成群", &[seen("甲CQ", "甲💭Q"), seen("甲💭Q", "甲💭🌞"),
+        seen("甲", "甲💭🌞"), seen("甲QQ", "甲💭🌞")]).unwrap();
+    let expected = ["甲💭🌞", "甲", "甲CQ", "甲QQ", "甲💭Q"];
+    for member in expected {
+        assert_eq!(history_names(db, "合成群", member).unwrap(), expected);
+        assert_eq!(history_names(db, "隔壁群", member).unwrap(), [member]);
+    }
+    remember_aliases(db, "合成群", &[seen("甲💭Q", "甲💭⭐")]).unwrap();
+    assert_eq!(history_names(db, "合成群", "甲CQ").unwrap(), ["甲CQ"]);
+    assert_eq!(history_names(db, "合成群", "甲💭Q").unwrap(), ["甲💭Q"]);
 }
 pub(super) fn notice(
     db: &Connection,
@@ -107,12 +207,14 @@ pub fn canonical(db: &Connection, g: &str, sender: &str, uncertain: bool) -> Res
     let n = sender.chars().count();
     let name = norm_name(sender);
     let exact_only = exact_unicode_name_key(&name);
+    let mixed = mention_name(sender) != sender;
     let fuller = clean
         .iter()
         .filter(|k| {
             !exact_only
                 && n >= 2
                 && k.chars().count() == n + 1
+                && !mixed && mention_name(k) == **k
                 && k.char_indices()
                     .any(|(i, c)| format!("{}{}", &k[..i], &k[i + c.len_utf8()..]) == sender)
         })
@@ -133,7 +235,7 @@ pub fn canonical(db: &Connection, g: &str, sender: &str, uncertain: bool) -> Res
     if let Some(known) = clean
         .iter()
         .copied()
-        .find(|&k| k == sender || exact_only && norm_name(k) == name)
+        .find(|&k| k == sender || exact_only && !mixed && mention_name(k) == k && norm_name(k) == name)
     {
         return Ok(known.into());
     }
@@ -144,9 +246,13 @@ pub fn canonical(db: &Connection, g: &str, sender: &str, uncertain: bool) -> Res
         db.execute("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,Value::Array(names).to_string()])?;
         return Ok(sender.into());
     }
+    if mixed {
+        return Ok(sender.into());
+    }
     let mut ranked = clean
         .iter()
         .filter(|k| k.chars().count().abs_diff(n) <= 1)
+        .filter(|k| mention_name(k) == **k)
         .map(|k| (name_similarity(&norm_name(k), &name), *k))
         .collect::<Vec<_>>();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(a.1)));
@@ -324,6 +430,36 @@ pub fn open(status: &str) -> bool {
             | "ANSWERING"
             | "ANSWERED"
     )
+}
+
+#[cfg(test)]
+#[test]
+fn fs_read_046_emoji_address_and_readback() {
+    use crate::store::Store;
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let db = store.connection();
+    for name in ["甲", "甲C", "甲Q"] {
+        assert_eq!(canonical(db, "合成群", name, false).unwrap(), name);
+    }
+    assert_eq!(canonical(db, "合成群", "甲💭", true).unwrap(), "甲💭");
+    for name in ["甲💭", "甲🌞", "甲乙💭", "甲乙"] {
+        assert_eq!(canonical(db, "合成群", name, false).unwrap(), name);
+    }
+    for name in ["甲💭", "甲乙", "甲🌞"] {
+        assert_eq!(canonical(db, "合成群", name, true).unwrap(), name);
+    }
+    for (name, expected) in [
+        ("X💭", "＠X "), ("💭", "＠💭 "), ("甲👩🏽‍🏫乙", "＠甲乙 "), ("1️⃣", "＠1️⃣ "),
+        ("A.", "＠A. "), ("ξ.💭", "＠ξ. "), ("🌨️.", "＠🌨️. "),
+    ] {
+        assert_eq!(delivery::prefix("＠{name} ", name).unwrap(), expected);
+    }
+    for (sent, observed) in [
+        ("＠X💭 收到", "@XQ收到"),
+        ("＠💭 同学先读最后一句。", "@Q同学先读最后一句。"),
+    ] {
+        assert!(delivery::is_ours(&text_key(observed), &text_key(sent)));
+    }
 }
 fn takeover(status: &str) -> bool {
     open(status) || matches!(status, "SKIPPED" | "FAILED")

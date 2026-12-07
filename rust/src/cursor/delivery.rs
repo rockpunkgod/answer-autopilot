@@ -102,6 +102,10 @@ pub(crate) fn prefix(setting: &str, name: &str) -> Result<String> {
     if super::fingerprint::is_visual_sender(name) {
         return Ok(String::new());
     }
+    render_prefix(setting, &super::reader_roles::mention_name(name))
+}
+
+fn render_prefix(setting: &str, name: &str) -> Result<String> {
     let mut out = String::new();
     let mut i = setting.chars().peekable();
     while let Some(ch) = i.next() {
@@ -453,7 +457,14 @@ pub fn send_due(
     let key = journal::pending_key(q);
     let pending = kv(db, &key)?.unwrap_or(Value::Null);
     let existing = !pending.is_null();
-    let prefix = prefix(settings.reply_prefix, s(row, "student"))?;
+    let student = s(row, "student");
+    let names = if !existing && done == 0 {
+        super::reader_roles::history_names(db, group, student)?
+    } else {
+        Vec::new()
+    };
+    let addressed = names.iter().find(|n| super::reader_roles::mention_name(n) != n.as_str());
+    let prefix = prefix(settings.reply_prefix, addressed.map_or(student, String::as_str))?;
     let mut parts: Vec<String> = if answer {
         serde_json::from_value(
             segments::answer_messages(row, settings.limit)
@@ -464,7 +475,8 @@ pub fn send_due(
         vec![]
     };
     let frozen = !s(row, "answer_messages").is_empty();
-    let freeze = answer && row["status"] == "ANSWERED" && done == 0 && !existing && !frozen;
+    let first_answer = answer && row["status"] == "ANSWERED" && done == 0 && !existing;
+    let mut freeze = first_answer && !frozen;
     if freeze {
         parts = segments::freeze_messages(
             &parts.into_iter().map(|p| (false, p)).collect::<Vec<_>>(),
@@ -472,6 +484,15 @@ pub fn send_due(
             settings.limit,
         )
         .map_err(|e| Error::Input(e.into()))?;
+    } else if first_answer && frozen && names.len() > 1 && addressed.is_some() {
+        // Writing and workbench edits may have frozen the old salutation before this read.
+        let old = [render_prefix(settings.reply_prefix, student)?, self::prefix(settings.reply_prefix, student)?];
+        if let Some(first) = parts.first_mut()
+            && let Some(body) = old.iter().filter(|p| *p != &prefix).find_map(|p| first.strip_prefix(p))
+        {
+            *first = format!("{prefix}{body}");
+            freeze = true;
+        }
     }
     if existing && (pending["kind"] != kind || pending["index"] != done as u64) {
         return Err(nav("发送记录与当前游标不一致，保留记录待核对"));

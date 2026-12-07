@@ -406,11 +406,7 @@ impl Reader {
         let (mut page, _) = nav.latest(d, g, false)?;
         let since =
             (Local::now() - TimeDelta::hours(24)).to_rfc3339_opts(SecondsFormat::Secs, false);
-        let known = rows(
-            db,
-            "SELECT m.kind,m.side,m.fingerprint FROM messages m JOIN questions q ON q.id=m.question_id WHERE q.group_name=? AND q.student=? AND q.created_at>=?",
-            params![g, student, since],
-        )?;
+        let mut scanned = Vec::new();
         let mut found: Vec<Bubble> = vec![];
         let mut after = false;
         let mut scrolled = false;
@@ -436,22 +432,8 @@ impl Reader {
                 };
                 page = p;
             }
-            for m in wrap(nav.page_messages(d, g, &page, 0)?, i) {
-                if m.cut
-                    || m.side != "left"
-                    || !matches!(m.kind, "image" | "text")
-                    || roles::canonical(db, g, m.name(), m.name_cut())? != student
-                {
-                    continue;
-                }
-                let row = m.record();
-                if known.iter().any(|r| receipts::same(&row, r))
-                    || found.iter().any(|b| receipts::same(&row, &b.record()))
-                {
-                    continue;
-                }
-                found.push(m)
-            }
+            let messages = wrap(nav.page_messages(d, g, &page, 0)?, i);
+            found = context_page(db, g, student, &since, &mut scanned, messages)?;
             if found.iter().any(|m| m.kind == "image") {
                 if after {
                     break;
@@ -518,4 +500,62 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+fn context_page(
+    db: &Connection, group: &str, student: &str, since: &str,
+    scanned: &mut Vec<(String, Bubble)>, page: Vec<Bubble>,
+) -> Result<Vec<Bubble>> {
+    let evidence: Vec<_> = page.iter().filter(|m| m.extra["sender_alias"].is_string())
+        .map(|m| m.message.record()).collect();
+    roles::remember_aliases(db, group, &evidence)?;
+    for m in page {
+        if !m.cut && m.side == "left" && matches!(m.kind, "image" | "text") {
+            scanned.push((roles::canonical(db, group, m.name(), m.name_cut())?, m));
+        }
+    }
+    // Evidence on a later page can identify a photo already seen on the way back.
+    let names = roles::history_names(db, group, student)?;
+    let known = rows(
+        db,
+        "SELECT m.kind,m.side,m.fingerprint FROM messages m JOIN questions q ON q.id=m.question_id WHERE q.group_name=? AND q.student IN (SELECT value FROM json_each(?)) AND q.created_at>=?",
+        params![group, json!(names).to_string(), since],
+    )?;
+    let mut found: Vec<Bubble> = Vec::new();
+    for (_, m) in scanned.iter().filter(|(sender, _)| names.contains(sender)) {
+        let row = m.record();
+        if !known.iter().any(|r| receipts::same(&row, r))
+            && !found.iter().any(|b| receipts::same(&row, &b.record()))
+        {
+            found.push(m.clone());
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+#[test]
+fn fs_read_048_alias_context_pages() {
+    let store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+    let db = store.connection();
+    let message = |name: &str, text: &str, alias: Option<&str>| ChatMessage {
+        side: "left", sender: name.into(), kind: "text", text: text.into(),
+        fingerprint: text.into(), bounds: [0; 4], thumb: None, cut: false, sender_cut: false,
+        extra: json!({"sender_alias":alias}),
+    };
+    let first = wrap(vec![
+        message("甲", "甲先问上段的转折。", None),
+        message("乙", "乙问另一本练习。", None),
+        message("甲Q", "再看末段的动词。", None),
+    ], 0);
+    let mut scanned = Vec::new();
+    assert!(context_page(db, "合成群", "甲C", "", &mut scanned, first).unwrap().is_empty());
+    let mut photo = message("甲💭", "", Some("甲Q"));
+    photo.kind = "image";
+    photo.fingerprint = "f".repeat(64);
+    let next = wrap(vec![message("甲💭", "同一篇合成材料。", Some("甲C")),
+        photo, message("甲💭", "请看印好的题目。", Some("甲"))], 1);
+    let found = context_page(db, "合成群", "甲C", "", &mut scanned, next).unwrap();
+    assert_eq!(found.iter().map(|m| m.name()).collect::<Vec<_>>(), ["甲","甲Q","甲💭","甲💭","甲💭"]);
+    assert!(found.iter().any(|m| m.kind == "image"));
 }

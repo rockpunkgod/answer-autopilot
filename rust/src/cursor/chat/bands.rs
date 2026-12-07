@@ -103,9 +103,7 @@ fn recheck_wechat_name(
         .then(|| first.to_string())
 }
 
-// What OCR returns for an emoji is a guessed symbol ("☁", "①"), never a
-// letter, a Han character or a digit. A nickname made only of such guesses and
-// punctuation is not a read name, even where the symbol folds to a digit.
+// Symbol-only OCR guesses ("☁", "①") go through the original unread-name path.
 fn symbol_guess(name: &str) -> bool {
     static PUNCTUATION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[\p{P}\p{Z}\s]$").unwrap());
@@ -174,6 +172,10 @@ fn wechat_label_x(
     if read_name(guess) && !symbol_guess(guess) {
         return None;
     }
+    green_wechat_x(rows, region, bounds, background)
+}
+
+fn green_wechat_x(rows: &[Row], region: &RgbImage, bounds: Box4, background: [u8; 3]) -> Option<u32> {
     let label_start =
         label_row_x(rows, bounds).or_else(|| green_label_start(region, background))?;
     region
@@ -310,6 +312,10 @@ fn visual_wechat_name(
             .then_some(region.width())
         })
     })?;
+    visual_glyph(region, background, label_x)
+}
+
+fn visual_glyph(region: &RgbImage, background: [u8; 3], label_x: u32) -> Option<String> {
     let (mut left, mut top, mut right, mut bottom) = (label_x, region.height(), 0, 0);
     let mut pixels = 0;
     for (x, y, p) in region.enumerate_pixels().filter(|(x, _, _)| *x < label_x) {
@@ -356,6 +362,31 @@ fn line_sender<'t>(
     let name = glyphs::name(text);
     let guessed = symbol_guess(&name);
     if read_name(&name) && !guessed {
+        if !cut && text.rsplit_once(['@', '＠']).is_some_and(|(_, tag)| {
+            tag.chars().filter(|c| !c.is_whitespace()).eq("微信".chars())
+        })
+            && let Some(x) = green_wechat_x(inside, region, bounds, background)
+            && x >= 6
+        {
+            let strip = image::imageops::crop_imm(region, 0, 0, x - 2, region.height()).to_image();
+            let candidates = emoji_names::candidates(&strip, background);
+            if candidates.any() {
+                let single = name.chars().count() == 1 && name.chars().any(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ' | '０'..='９')
+                });
+                let mixed = emoji_names::mixed(&strip, background, templates(), &mut |p| {
+                    part_text(p, background, name_ocr)
+                }, Some(&candidates));
+                if let Some(mixed) = mixed {
+                    use crate::cursor::reader_roles::{matches_emoji_read, mention_name};
+                    if (single || mention_name(&mixed) != mixed) && matches_emoji_read(&name, &mixed) {
+                        return mixed;
+                    }
+                } else if single && candidates.single_symbol {
+                    return visual_glyph(region, background, x).unwrap_or_default();
+                }
+            }
+        }
         if !cut
             && let Some(checked) = recheck_wechat_name(&name, text, region, background, name_ocr)
         {
@@ -381,6 +412,10 @@ fn line_sender<'t>(
     }
     visual_wechat_name(text, inside, region, bounds, background).unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "bands/thought_balloon_test.rs"]
+mod thought_balloon_test;
 
 #[cfg(test)]
 mod tests {
@@ -494,6 +529,86 @@ mod tests {
             }
         }
         im
+    }
+
+    #[test]
+    fn fs_read_045_emoji_over_ocr() {
+        super::thought_balloon_test::check_joined();
+        let bg = [245; 3];
+        let mut bubble = symbol();
+        for (x, y, p) in bubble.enumerate_pixels_mut() {
+            if p[3] != 0 {
+                let shade = if (x as i32 - 18).pow(2) + (y as i32 - 18).pow(2) > 170 { 160 } else { 227 };
+                *p = image::Rgba([shade, shade, shade, 255]);
+            }
+        }
+        let sun = symbol();
+        let templates = [
+            emoji_names::Template::new("💭".into(), bubble.clone(), true).unwrap(),
+            emoji_names::Template::new("🌞".into(), sun.clone(), true).unwrap(),
+        ];
+        let strip = |han: bool, glyph: Option<&image::RgbaImage>| {
+            let mut im = RgbImage::from_pixel(122, 44, Rgb(bg));
+            if han || glyph.is_none() {
+                for y in 8..36 {
+                    im.put_pixel(5, y, Rgb([55; 3]));
+                    im.put_pixel(15, y, Rgb([60; 3]));
+                }
+                for x in 5..16 { im.put_pixel(x, 17, Rgb([65; 3])); }
+            }
+            if let Some(g) = glyph {
+                for (x, y, p) in g.enumerate_pixels().filter(|(_, _, p)| p[3] > 0) {
+                    im.put_pixel(x + if han { 20 } else { 4 }, y + 4, Rgb([p[0], p[1], p[2]]));
+                }
+            }
+            for x in 60..119 {
+                for y in 14..32 { im.put_pixel(x, y, Rgb([22, 160, 71])); }
+            }
+            im
+        };
+        let read = |name: &str, im: &RgbImage, known: &[emoji_names::Template], part: &str| {
+            let text = format!("{name}@微信");
+            let bounds = [0, 0, 121, 43];
+            line_sender(&text, &[(bounds, text.clone(), 0.99)], im, im, bounds, bg, false,
+                || known, &mut |_| Some(vec![([0;4], part.into(), 0.99)]))
+        };
+        let mixed = strip(true, Some(&bubble));
+        for name in ["甲C", "甲Q", "甲"] {
+            assert_eq!(read(name, &mixed, &templates, "甲"), "甲💭");
+        }
+        let small = image::imageops::resize(&mixed, 61, 22, image::imageops::FilterType::Triangle);
+        let rows = [([1, 0, 29, 21], "甲C".into(), 0.95), ([30, 0, 60, 21], "@微信".into(), 0.99)];
+        assert_eq!(line_sender("甲C @微信", &rows, &small, &small, [0,0,60,21], bg, false,
+            || &templates, &mut |_| Some(vec![([0;4], "甲".into(), 0.99)])), "甲💭");
+        assert_eq!(read("甲Q", &mixed, &templates, "乙"), "甲Q");
+        assert_eq!(read("Q甲", &mixed, &templates, "甲"), "Q甲");
+        let black = strip(false, None);
+        for name in ["小B", "D的四次方", "lalimo", "Q", "1"] {
+            assert_eq!(read(name, &black, &templates, ""), name);
+        }
+        assert!(!emoji_names::candidates(&sub(&black, [0, 0, 57, 43]), bg).any());
+        let mut ring = strip(false, Some(&image::RgbaImage::new(1, 1)));
+        for y in 8..36 {
+            for x in 6..28 {
+                if x == 6 || x == 27 || y == 8 || y == 35 {
+                    ring.put_pixel(x, y, Rgb([80;3]));
+                }
+            }
+        }
+        ring.put_pixel(7, 15, Rgb([237;3])); // antialiasing next to an otherwise empty counter
+        assert_eq!(read("Q", &ring, &[], ""), "Q");
+        for (image, emoji) in [(&bubble, "💭"), (&sun, "🌞")] {
+            let only = strip(false, Some(image));
+            assert_eq!(read("Q", &only, &templates, ""), emoji);
+        }
+        let mut unknown = strip(false, Some(&bubble));
+        unknown.put_pixel(41, 37, Rgb([155;3]));
+        let first = read("Ｑ", &unknown, &[], "");
+        let second = read("Q", &strip(false, Some(&sun)), &[], "");
+        assert_eq!(read("☁", &unknown, &[], ""), first);
+        assert!(crate::cursor::fingerprint::is_visual_sender(&first));
+        assert!(crate::cursor::fingerprint::is_visual_sender(&second));
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -1089,18 +1204,23 @@ pub(super) fn read(
     }
     let mut sender = String::new();
     let mut sender_cut = false;
+    let mut alias = None;
     let mut result = vec![];
     for mut m in combine(messages, im, layout, rows) {
         if m.kind == "name" {
             sender = m.sender;
             sender_cut = m.cut;
+            let ocr = glyphs::name(&m.text);
+            alias = (!m.cut && crate::cursor::reader_roles::is_emoji_alias(&ocr, &sender)).then_some(ocr);
             continue;
         }
         if m.side == "left" {
             m.sender = sender.clone();
             m.sender_cut = sender_cut;
+            if let Some(ocr) = &alias { m.extra["sender_alias"] = json!(ocr); }
         } else if m.side == "center" || crate::cursor::fingerprint::is_visual_sender(&sender) {
             sender.clear();
+            alias = None;
             sender_cut = false;
         }
         if let Some(thumb) = &m.thumb {

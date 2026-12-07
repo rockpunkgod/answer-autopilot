@@ -1791,6 +1791,71 @@
       "historical_ref": "合成混合题型图组、漏项规划及旧判读记录"
     },
     {
+      "case_id": "FS-READ-045",
+      "domain": "reading",
+      "title": "绿色微信标签前的混排昵称按字形复核，未知表情保留独立视觉身份",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::bands::tests::fs_read_045_emoji_over_ocr",
+      "historical_ref": "合成浅灰、彩色模板及文本笔画条"
+    },
+    {
+      "case_id": "FS-READ-046",
+      "domain": "reading",
+      "title": "混排名独立于已知短名，称呼取文字，纯表情称呼及回读正常",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader_roles::fs_read_046_emoji_address_and_readback",
+      "historical_ref": "合成昵称、已发文字和回读文字"
+    },
+    {
+      "case_id": "FS-TICKET-053",
+      "domain": "ticket",
+      "title": "旧读法与表情名都可接上同群历史提问和补充材料，排除他人及歧义别名",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "worker::requested_material::fs_ticket_053_emoji_history",
+      "historical_ref": "合成跨群和多名学生的历史单"
+    },
+    {
+      "case_id": "FS-READ-047",
+      "domain": "reading",
+      "title": "已读画面、收题和校准都登记同一行的别名证据，重复读屏不重写，每群最多三百条",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader_data::reload_tests::fs_read_047_aliases_on_already_read_rows",
+      "historical_ref": "合成已读画面与空新增集"
+    },
+    {
+      "case_id": "FS-READ-048",
+      "domain": "reading",
+      "title": "往前找题面时，后翻一屏确认的别名也能找回前一屏的同一学生消息",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::fs_read_048_alias_context_pages",
+      "historical_ref": "合成跨页文字与图行"
+    },
+    {
+      "case_id": "FS-TICKET-054",
+      "domain": "ticket",
+      "title": "同群别名双向传递，歧义节点隔离，跨群互不关联",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader_roles::fs_ticket_054_alias_class",
+      "historical_ref": "合成混排昵称的连续识别证据"
+    },
+    {
+      "case_id": "FS-DELIVERY-020",
+      "domain": "delivery",
+      "title": "旧读法工单首段按同群表情名称呼，已预分段的正文保留",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_020_alias_salutation",
+      "historical_ref": "合成别名、冻结段和模拟输入框"
+    },
+    {
       "case_id": "FS-VISION-033",
       "domain": "vision_text",
       "title": "合并看图结果的学生点题标记，忽略批改符号和重复标记",

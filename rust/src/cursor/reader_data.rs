@@ -67,6 +67,7 @@ pub fn ingest(
     material: &mut impl Material,
     changes: &mut Changes,
 ) -> Result<bool> {
+    roles::remember_aliases(db, g, view)?;
     let mut skip = 0;
     let mut old = 0;
     let mut replay = false;
@@ -229,6 +230,7 @@ pub fn reset(
     at: &str,
 ) -> Result<()> {
     let tx = db.transaction()?;
+    roles::remember_aliases(&tx, g, view)?;
     for m in view {
         let sender = if m["side"] == "left" {
             roles::canonical(&tx, g, s(m, "sender"), m["sender_cut"] == true)?
@@ -392,6 +394,8 @@ pub fn refresh_reloaded(
     at: &str,
     epoch: f64,
 ) -> Result<()> {
+    // The verified visible page also contains rows before the saved unread boundary.
+    roles::remember_aliases(db, g, shown)?;
     const ROW: &str = "SELECT m.role,m.image_path,m.question_id,q.status,q.student \
         FROM messages m LEFT JOIN questions q ON q.id=m.question_id \
         WHERE m.id=? AND m.group_name=? AND m.kind='image'";
@@ -567,6 +571,38 @@ mod reload_tests {
             .reloaded
             .extend(pairs.iter().map(|(id, fp)| (*id, fp.to_string())));
         changes
+    }
+
+    #[test]
+    fn fs_read_047_aliases_on_already_read_rows() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let db = store.connection_mut();
+        let g = "合成群";
+        let row = |ocr: &str, name: &str| json!({"kind":"text","side":"left","sender":name,
+            "fingerprint":"合成文字","text":"合成文字","extra":{"sender_alias":ocr}});
+        let mut material = cache(None);
+        let page = [row("甲C", "甲💭")];
+        refresh_reloaded(db, g, &Changes::default(), &page, &mut material, AT, 0.).unwrap();
+        assert_eq!(roles::history_names(db, g, "甲C").unwrap(), ["甲💭", "甲C"]);
+        let changed = db.total_changes();
+        refresh_reloaded(db, g, &Changes::default(), &page, &mut material, AT, 0.).unwrap();
+        assert_eq!(db.total_changes(), changed);
+        assert_eq!(db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+
+        let anchor = json!({"kind":"text","side":"right","fingerprint":"右侧合成回复",
+            "text":"右侧合成回复"});
+        reset(db, g, &[row("甲Q", "甲💭"), anchor.clone()], &Value::Null, AT).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let replay = ingest(db, &mut TeacherMemory::default(), &Settings::load(home.path()), g,
+            &[row("甲", "甲💭"), anchor], true, AT, 0., &mut material, &mut Changes::default()).unwrap();
+        assert!(replay);
+        for name in ["甲", "甲C", "甲Q", "甲💭"] {
+            assert_eq!(roles::history_names(db, g, name).unwrap(), ["甲💭", "甲", "甲C", "甲Q"]);
+        }
+        let many: Vec<_> = (0..310).map(|i| row(&format!("名{i}Q"), &format!("名{i}💭"))).collect();
+        roles::remember_aliases(db, g, &many).unwrap();
+        let aliases = ledger::kv(db, &format!("sender_aliases:{g}")).unwrap().unwrap();
+        assert_eq!(aliases.as_object().unwrap().len(), 300);
     }
     fn shown(fingerprints: &[&str]) -> Vec<Value> {
         fingerprints

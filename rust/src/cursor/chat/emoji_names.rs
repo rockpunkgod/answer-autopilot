@@ -197,16 +197,155 @@ pub(super) fn read_mixed(
     templates: &[Template],
     text: &mut dyn FnMut(&RgbImage) -> Option<String>,
 ) -> Option<String> {
+    mixed(glyphs, background, templates, text, None)
+}
+
+// For a legible OCR name, only search runs with a filled patch. Thin text strokes
+// and single-pixel ClearType fringes do not provide evidence for a visual identity.
+pub(super) struct Candidates {
+    spans: Vec<(u32, u32, u32)>,
+    columns: Vec<u32>,
+    joined_starts: Vec<u32>,
+    pub single_symbol: bool,
+}
+impl Candidates {
+    pub fn any(&self) -> bool { !self.columns.is_empty() }
+    fn within(&self, left: u32, right: u32) -> bool {
+        self.columns.iter().any(|x| (left..=right).contains(x))
+    }
+}
+
+// Walk left through the fill that supplied the candidate. A text column at the
+// join can be quite faint (71–72 levels on the supplied crops). Require a
+// legible stretch on its left and several filled columns on its right.
+fn joined_start(view: &RgbImage, bg: [u8; 3], left: u32, patch: u32, fill: [u8; 3]) -> Option<u32> {
+    let filled = |x| {
+        let mut consecutive = 0;
+        for y in 0..view.height() {
+            let p = view.get_pixel(x, y).0;
+            if contrast(p, bg) >= 6 && contrast(p, fill) <= 12 {
+                consecutive += 1;
+                if consecutive >= 2 { return true; }
+            } else {
+                consecutive = 0;
+            }
+        }
+        false
+    };
+    // Common darkening across RGB separates a grey stroke from a ClearType fringe.
+    const STROKE_DEPTH: u8 = 64;
+    let darkness = |p: [u8; 3]| (0..3).map(|c| bg[c].saturating_sub(p[c])).min().unwrap();
+    let stroke = |x, min_depth| (0..view.height()).any(|y| {
+        let p = view.get_pixel(x, y).0;
+        p.iter().max().unwrap() - p.iter().min().unwrap() < 36 && darkness(p) >= min_depth
+    });
+    let mut start = patch;
+    while start > left && filled(start - 1) { start -= 1; }
+    // Of 59 white-balloon lines, 40 had a direct join and 19 had four
+    // transition columns (depth <= 60, next to strokes of depth 108–131).
+    let max_columns = if (0..3).all(|c| fill[c] >= bg[c]) { 4 } else { 2 };
+    let mut darkest_transition = 0;
+    for _ in 0..max_columns {
+        if start == left || stroke(start - 1, STROKE_DEPTH) { break; }
+        let x = start - 1;
+        let depth = (0..view.height())
+            .map(|y| darkness(view.get_pixel(x, y).0)).max().unwrap_or(0);
+        if depth >= STROKE_DEPTH || filled(x) { return None; }
+        darkest_transition = darkest_transition.max(depth);
+        start -= 1;
+    }
+    if start < left + 4 || !stroke(start - 1, STROKE_DEPTH.max(darkest_transition + 16))
+        || filled(start - 1) || (left..start).filter(|&x| stroke(x, STROKE_DEPTH)).take(3).count() < 3 {
+        return None;
+    }
+    let [l, t, r, b] = ink_box(view, bg, left, start - 1)?;
+    // A solid side of a two-colour emoji is not a separate text glyph.
+    let ink = (l..=r).map(|x| (t..=b).filter(|&y| contrast(view.get_pixel(x, y).0, bg) >= INK).count())
+        .sum::<usize>();
+    (ink * 3 < ((r - l + 1) * (b - t + 1)) as usize * 2).then_some(start)
+}
+
+pub(super) fn candidates(view: &RgbImage, bg: [u8; 3]) -> Candidates {
+    let mut found = Candidates {
+        spans: runs(view, bg), columns: Vec::new(), joined_starts: Vec::new(), single_symbol: false,
+    };
+    if found.spans.len() > MAX_MIXED_RUNS { return found; }
+    for &(l, r, _) in &found.spans {
+        let Some([_, t, _, b]) = ink_box(view, bg, l, r) else { continue };
+        if (b - t + 1) * 2 < view.height() { continue; }
+        let mut dark_symbol = None;
+        let core_width = (r - l + 1).div_ceil(2).max(5);
+        let core_height = (b - t + 1).div_ceil(2).max(5);
+        'scan: for y in t..=b - 2 {
+            for x in l..=r - 2 {
+                let p = view.get_pixel(x, y).0;
+                let delta = contrast(p, bg);
+                if delta < 6 || !(y..y+3).all(|yy| (x..x+3).all(|xx| {
+                    let px = view.get_pixel(xx, yy).0;
+                    contrast(px, bg) >= 6 && contrast(px, p) <= 12
+                })) { continue; }
+                let coloured = p.iter().max().unwrap() - p.iter().min().unwrap() >= 36;
+                // White fill differs from the chat background by 10 levels; its
+                // pale grey rim by 26. Ink darker than the background keeps the old gap.
+                let gap = if (0..3).all(|c| p[c] >= bg[c]) { 16 } else { 24 };
+                let rim = |xx| contrast(view.get_pixel(xx, y+1).0, bg) >= delta.saturating_add(gap);
+                if coloured || delta <= 110 && (l..x).any(rim) && (x+3..=r).any(rim) {
+                    found.columns.push(x + 1);
+                    if let Some(start) = joined_start(view, bg, l, x + 1, p) {
+                        found.joined_starts.push(start);
+                    }
+                    let width = found.spans.last().unwrap().1 - found.spans[0].0 + 1;
+                    found.single_symbol = width <= view.height() && found.spans.iter().all(|&(a, _, ink)| {
+                        a == l || ink <= MIN_RUN_INK
+                    });
+                    dark_symbol = None;
+                    break 'scan;
+                }
+                // Keep solid dark symbols eligible for template matching. Their
+                // core must cover half the glyph in both directions, not just a thick stroke.
+                if dark_symbol.is_none() && delta > 110 && x + core_width <= r + 1 && y + core_height <= b + 1
+                    && (y..y + core_height).all(|yy| (x..x + core_width).all(|xx| contrast(view.get_pixel(xx, yy).0, p) <= 12))
+                {
+                    dark_symbol = Some(x);
+                }
+            }
+        }
+        found.columns.extend(dark_symbol);
+    }
+    found
+}
+
+pub(super) fn mixed(
+    glyphs: &RgbImage, background: [u8; 3], templates: &[Template],
+    text: &mut dyn FnMut(&RgbImage) -> Option<String>, candidates: Option<&Candidates>,
+) -> Option<String> {
     if templates.is_empty() {
         return None;
     }
-    let raw = runs(glyphs, background);
-    if raw.len() > MAX_MIXED_RUNS {
+    let detected;
+    let layout = match candidates {
+        Some(c) => c,
+        None => {
+            detected = self::candidates(glyphs, background);
+            &detected
+        }
+    };
+    if layout.spans.len() > MAX_MIXED_RUNS {
         return None;
     }
-    let split: Vec<_> = raw
-        .into_iter()
-        .flat_map(|run| nickname_parts(glyphs, background, run, templates))
+    let split: Vec<_> = layout.spans
+        .iter().copied()
+        .flat_map(|run| {
+            if let Some(&start) = layout.joined_starts.iter().find(|x| (run.0..=run.1).contains(x)) {
+                let mut parts = vec![(run.0, start - 1, false)];
+                parts.extend(nickname_parts(glyphs, background, (start, run.1, 0), templates));
+                parts
+            } else if candidates.is_none_or(|c| c.within(run.0, run.1)) {
+                nickname_parts(glyphs, background, run, templates)
+            } else {
+                vec![(run.0, run.1, false)]
+            }
+        })
         .collect();
     let n = split.len();
     if n == 0 || n > MAX_MIXED_RUNS {
@@ -215,7 +354,8 @@ pub(super) fn read_mixed(
     let runs: Vec<(u32, u32)> = split.iter().map(|r| (r.0, r.1)).collect();
     // Emoji fill the line's height, and never take in a mark split off them.
     let tall = |s: usize, e: usize| {
-        if split[s..=e].iter().any(|r| r.2) {
+        if split[s..=e].iter().any(|r| r.2)
+            || candidates.is_some_and(|c| !c.within(runs[s].0, runs[e].1)) {
             return None;
         }
         ink_box(glyphs, background, runs[s].0, runs[e].1)
@@ -234,7 +374,16 @@ pub(super) fn read_mixed(
         for e in i..n.min(i + MAX_EMOJI_RUNS) {
             let symbol = memo[i][e]
                 .get_or_insert_with(|| {
-                    tall(i, e).and_then(|b| identify(glyphs, background, b, templates))
+                    let b = tall(i, e)?;
+                    let start = runs[i].0;
+                    if layout.joined_starts.contains(&start) {
+                        // The three-pixel scoring margin must not include the touching Han strokes.
+                        let symbol = image::imageops::crop_imm(glyphs, start, 0,
+                            glyphs.width() - start, glyphs.height()).to_image();
+                        identify(&symbol, background, [b[0]-start,b[1],b[2]-start,b[3]], templates)
+                    } else {
+                        identify(glyphs, background, b, templates)
+                    }
                 })
                 .clone();
             if let Some(symbol) = symbol {
@@ -668,6 +817,53 @@ mod tests {
             template("🔵", disc([40, 110, 230], [40, 110, 230], (0, 0))),
         ];
         (templates, snow, sun)
+    }
+
+    #[test]
+    fn joined_colour_and_white_rim() {
+        let bg = [245, 247, 250];
+        let mut patch = RgbImage::from_pixel(20, 22, image::Rgb(bg));
+        for rim_delta in [25, 26] {
+            for y in 3..18 {
+                for x in 3..17 {
+                    let rim = x == 3 || x == 16 || y == 3 || y == 17;
+                    let rgb = if rim { bg.map(|c| c - rim_delta) } else { [255; 3] };
+                    patch.put_pixel(x, y, image::Rgb(rgb));
+                }
+            }
+            assert_eq!(candidates(&patch, bg).any(), rim_delta == 26);
+        }
+
+        let icon = RgbaImage::from_fn(14, 15, |x, y| {
+            if (5..9).contains(&x) && (4..8).contains(&y) {
+                Rgba([246, 188, 45, 255])
+            } else {
+                Rgba([36, 121, 202, 255])
+            }
+        });
+        let mut line = RgbImage::from_pixel(32, 22, image::Rgb(bg));
+        for x in 2..16 {
+            for y in 3..18 {
+                if matches!(x, 2 | 8 | 15) || matches!(y, 3 | 9 | 17) {
+                    line.put_pixel(x, y, image::Rgb(bg.map(|c| c - 72)));
+                }
+            }
+        }
+        for (x, y, p) in icon.enumerate_pixels() {
+            line.put_pixel(16 + x, 3 + y, image::Rgb([p[0], p[1], p[2]]));
+        }
+        let marked = candidates(&line, bg);
+        assert_eq!(marked.joined_starts, [16]);
+        let templates = [template("🔷", icon)];
+        assert_eq!(mixed(&line, bg, &templates, &mut |text| {
+            (text.width() == 14).then(|| "甲".to_owned())
+        }, Some(&marked)).as_deref(), Some("甲🔷"));
+        for x in 2..16 {
+            for y in 3..18 { line.put_pixel(x, y, image::Rgb([39; 3])); }
+        }
+        assert!(candidates(&line, bg).joined_starts.is_empty());
+        let dark = image::imageops::crop_imm(&line, 2, 0, 14, 22).to_image();
+        assert!(candidates(&dark, bg).any());
     }
 
     #[test]
