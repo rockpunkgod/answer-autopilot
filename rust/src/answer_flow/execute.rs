@@ -72,6 +72,13 @@ pub fn run<T: Transport>(
         .cloned()
         .collect::<Vec<_>>();
     let sheet_note = binding::separate_prompt_sheet(q, &mut tasks, &writing::words(q), &photos);
+    if tasks.iter().filter(|t| is_writing(s(t, "type"))).count() > 1 {
+        let draft_ids: Vec<_> = list(&q["image_catalog"]).iter()
+            .filter(|page| tasks.iter().any(|task| crate::brain::turns::draft_page(task, page)))
+            .filter_map(|page| page["id"].as_i64())
+            .collect();
+        q["batch_draft_ids"] = json!(draft_ids);
+    }
     let total = tasks.len();
     let mut bodies = Vec::new();
     let mut summaries = Vec::new();
@@ -182,6 +189,7 @@ pub fn run<T: Transport>(
         summary = "无".into();
     }
     let gaps = [
+        ("原图", truthy(&q["missing_originals"])),
         ("作文材料", !missing.is_empty()),
         ("看不清", !request.is_empty()),
         ("待定", summary.contains("待定")),

@@ -138,8 +138,8 @@ pub fn writing_intent(q: &Value) -> bool {
     truthy(&q["reading"]["draft_language_review"])
         || WRITING.is_match(&own)
         || current_photos(q)
-            .iter()
-            .any(|p| WRITING.is_match(s(&p["text"])))
+            .into_iter()
+            .any(super::marking::writing_page)
 }
 
 #[cfg(test)]

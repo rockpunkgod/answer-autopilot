@@ -227,6 +227,9 @@ impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
     fn type_text(&mut self, body: &str) -> Result<()> {
         self.desktop.type_text(body)
     }
+    fn erase_typed(&mut self, count: usize) -> Result<()> {
+        self.desktop.window.key("back", count).map_err(|e| Error::Navigation(e.into()))
+    }
     fn click_send(&mut self) -> Result<()> {
         self.desktop.click_send()?;
         self.navigation.clicked();

@@ -20,6 +20,10 @@ struct MockWindow {
     before: Value,
     fail_on: Option<&'static str>,
     withdraw_on_type: Option<(std::path::PathBuf, i64)>,
+    withdraw_on_inspect: Option<(usize, std::path::PathBuf, i64)>,
+    inspections: Vec<bool>,
+    editor: Vec<u16>,
+    erasures: Vec<usize>,
     typed: Vec<String>,
     sent_clicks: usize,
 }
@@ -39,6 +43,10 @@ impl MockWindow {
             before: json!({"version": 4, "tail": [], "observed_edge": {}, "confirmed_edge": ""}),
             fail_on: None,
             withdraw_on_type: None,
+            withdraw_on_inspect: None,
+            inspections: vec![],
+            editor: vec![],
+            erasures: vec![],
             typed: vec![],
             sent_clicks: 0,
         }
@@ -72,10 +80,20 @@ impl WindowDelivery for MockWindow {
             after_anchor: self.find.after_anchor,
         })
     }
-    fn inspect(&mut self, _: &str, _: bool) -> delivery::Result<Composer> {
+    fn inspect(&mut self, _: &str, open_group: bool) -> delivery::Result<Composer> {
+        self.inspections.push(open_group);
+        if let Some((at, path, q)) = &self.withdraw_on_inspect
+            && *at == self.inspections.len()
+        {
+            Store::open(path)
+                .unwrap()
+                .connection()
+                .execute("UPDATE questions SET status='SKIPPED' WHERE id=?", [q])
+                .unwrap();
+        }
         self.views.pop_front().unwrap_or(Ok(Composer {
-            blank: true,
-            enabled: false,
+            blank: self.editor.is_empty(),
+            enabled: !self.editor.is_empty(),
         }))
     }
     fn focus_editor(&mut self) -> delivery::Result<()> {
@@ -86,6 +104,11 @@ impl WindowDelivery for MockWindow {
     }
     fn type_text(&mut self, body: &str) -> delivery::Result<()> {
         self.typed.push(body.to_owned());
+        self.editor.extend(
+            body.replace("\r\n", "\n")
+                .replace('\n', "\u{2028}")
+                .encode_utf16(),
+        );
         if let Some((db_path, qid)) = self.withdraw_on_type.take() {
             let other = Store::open(&db_path).unwrap();
             other
@@ -98,11 +121,20 @@ impl WindowDelivery for MockWindow {
         }
         Ok(())
     }
+    fn erase_typed(&mut self, count: usize) -> delivery::Result<()> {
+        self.erasures.push(count);
+        if self.fail_on != Some("erase") {
+            self.editor
+                .truncate(self.editor.len().saturating_sub(count));
+        }
+        Ok(())
+    }
     fn click_send(&mut self) -> delivery::Result<()> {
         self.sent_clicks += 1;
         if self.fail_on == Some("click_send") {
             return Err(Error::Navigation("crash right after click_send".into()));
         }
+        self.editor.clear();
         Ok(())
     }
     fn wait(&mut self, ms: u64) {
@@ -169,7 +201,7 @@ fn fs_delivery_001_wrong_group_title_aborts_before_typing_or_sending() {
 fn fs_delivery_002_existing_unrelated_draft_is_preserved_without_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
-    seed_answered(&store, "测试", "学生甲", "ANSWERED", "SENT", "第一段解析。");
+    let q = seed_answered(&store, "测试", "学生甲", "ANSWERED", "SENT", "第一段解析。");
 
     let mut ui = MockWindow::new(2000.0);
     // Composer is NOT blank -> human draft exists.
@@ -182,6 +214,122 @@ fn fs_delivery_002_existing_unrelated_draft_is_preserved_without_overwrite() {
     assert!(err.to_string().contains("COMPOSER_DRAFT_PRESERVED"));
     assert!(ui.typed.is_empty());
     assert_eq!(ui.sent_clicks, 0);
+    let warnings = |store: &Store| {
+        store.connection().query_row(
+        "SELECT COUNT(*) FROM events WHERE question_id=? AND level='WARN' AND text LIKE '%输入框里有草稿挡住发送，需要老师清空%'",
+        [q], |r| r.get::<_,i64>(0)).unwrap()
+    };
+    assert_eq!(warnings(&store), 1);
+    ui.views.push_back(Ok(Composer {
+        blank: false,
+        enabled: true,
+    }));
+    let err =
+        delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None).unwrap_err();
+    assert!(err.to_string().contains("COMPOSER_DRAFT_PRESERVED"));
+    assert_eq!(warnings(&store), 1);
+    assert!(ui.erasures.is_empty());
+}
+
+#[test]
+fn fs_delivery_019_withdrawn_draft() {
+    let body = "甲\r\n🌱\n乙"; // 1 + 1 line separator + 2 UTF-16 units + 1 separator + 1
+    for case in [
+        "typed",
+        "submitting",
+        "restored",
+        "erase failed",
+        "wrong title",
+        "normal",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("autopilot.db");
+        let mut store = Store::open(&db_path).unwrap();
+        let group = "合成练习群";
+        let q = seed_answered(&store, group, "同学乙", "ANSWERED", "SENT", body);
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET answer_messages=? WHERE id=?",
+                params![json!([body]).to_string(), q],
+            )
+            .unwrap();
+        let mut ui = MockWindow::new(2000.);
+        match case {
+            "restored" => {
+                store
+                    .put(
+                        &format!("delivery_pending:{q}"),
+                        &json!({"kind":"answer","index":0,"text":body,
+                    "phase":"prepared","composer_posted":true,"before":{"tail":[]},"at":1900.}),
+                    )
+                    .unwrap();
+                ui.editor.extend(body.encode_utf16());
+                ui.recovered.push_back(Some(false));
+                ui.withdraw_on_inspect = Some((2, db_path, q));
+            }
+            "submitting" => ui.withdraw_on_inspect = Some((3, db_path, q)),
+            "normal" => ui.recovered.push_back(Some(true)),
+            _ => {
+                ui.withdraw_on_type = Some((db_path, q));
+                if case == "wrong title" {
+                    let blank = Composer {
+                        blank: true,
+                        enabled: false,
+                    };
+                    ui.views.extend([
+                        Ok(blank),
+                        Ok(blank),
+                        Err(Error::Navigation(
+                            "GROUP_CHANGED_DURING_DELIVERY:别群".into(),
+                        )),
+                    ]);
+                } else if case == "erase failed" {
+                    ui.fail_on = Some("erase");
+                }
+            }
+        }
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+        let sent: i64 = store
+            .connection()
+            .query_row("SELECT sent_segments FROM questions WHERE id=?", [q], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(sent, i64::from(case == "normal"), "{case}");
+        assert_eq!(ui.sent_clicks, usize::from(case == "normal"), "{case}");
+        assert_eq!(
+            ui.erasures,
+            if matches!(case, "typed" | "submitting" | "erase failed") {
+                vec![6]
+            } else {
+                vec![]
+            },
+            "{case}"
+        );
+        if case == "normal" {
+            continue;
+        }
+        let cleared = matches!(case, "typed" | "submitting");
+        assert_eq!(ui.editor.is_empty(), cleared, "{case}");
+        if cleared {
+            assert!(ui.inspections.ends_with(&[false, false]));
+        }
+        if case == "restored" {
+            assert!(ui.typed.is_empty());
+        }
+        let (level, note) = if cleared {
+            ("INFO", "已清掉输入框里没发出的这段".into())
+        } else {
+            (
+                "WARN",
+                format!("{group}输入框里还留着 #{q} 没发出的草稿，请老师手动删掉，不要按回车"),
+            )
+        };
+        let logged:bool=store.connection().query_row("SELECT EXISTS(SELECT 1 FROM events WHERE question_id=? AND level=? AND instr(text,?)>0)",
+            params![q,level,note],|r|r.get(0)).unwrap();
+        assert!(logged, "{case}");
+    }
 }
 
 #[test]

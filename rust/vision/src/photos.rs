@@ -402,7 +402,7 @@ pub fn signature(image: &RgbImage, size: (usize, usize)) -> Vec<f32> {
     values
 }
 
-pub(crate) fn distance(a: &[f32], b: &[f32]) -> f32 {
+pub fn distance(a: &[f32], b: &[f32]) -> f32 {
     mean(
         &a.iter()
             .zip(b)

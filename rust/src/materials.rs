@@ -85,6 +85,13 @@ fn reading_scope<'a>(q: &Value, verified: &'a Value) -> Option<&'a Value> {
     (first["passage_label"] == label && photos.all(|v| v == Some(first))).then_some(first)
 }
 
+pub(crate) fn page_grade<'a>(q: &'a Value, page: &Value) -> Option<&'a Value> {
+    list(&q["grading"]["images"]).iter().find(|r| {
+        r["status"] == "GRADED" && (r["question_id"].is_null() || r["question_id"] == q["id"])
+            && if !r["message_id"].is_null() { r["message_id"] == page["id"] }
+               else { !page["image_number"].is_null() && r["image"] == page["image_number"] }
+    })
+}
 fn wrong_numbers(q: &Value, scope: Option<&Value>) -> String {
     let numbers: HashMap<_, _> = list(&q["image_catalog"])
         .iter()
@@ -369,6 +376,20 @@ pub fn material(
     let wrong = wrong_numbers(q, scope);
     if !wrong.is_empty() {
         lines.push(format!("{GRADE}\n{wrong}"));
+    }
+    let mut marks = Vec::new();
+    for page in list(&q["image_catalog"]).iter().filter(|p| p["question_id"] == q["id"]) {
+        if let Some(record) = page_grade(q, page) {
+            let selected: Vec<_> = list(&record["student_marks"]).iter()
+                .filter(|m| matches!(txt(&m["style"]), "划线" | "圈出" | "打点" | "星标"))
+                .map(|m| format!("{}（{}）", display(&m["number"]), txt(&m["style"]))).collect();
+            if !selected.is_empty() {
+                marks.push(format!("图{}：{}", display(&page["image_number"]), selected.join("、")));
+            }
+        }
+    }
+    if !marks.is_empty() {
+        lines.push(format!("【学生标出的题号】\n{}", marks.join("\n")));
     }
     for p in list(&q["cleaned_images"]) {
         lines.push(format!(

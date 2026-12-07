@@ -44,6 +44,10 @@ struct Group<'a> {
     numbers: BTreeSet<u32>,
 }
 fn groups(q: &Value) -> Vec<Group<'_>> {
+    photo_groups(q).into_iter().filter(|g| g.ink.is_some()
+        || !g.numbers.is_empty() && g.words.contains(['题', '空'])).collect()
+}
+fn photo_groups(q: &Value) -> Vec<Group<'_>> {
     let catalog = items(&q["image_catalog"]);
     let mut pages = Vec::new();
     let mut complete = true;
@@ -90,7 +94,7 @@ fn groups(q: &Value) -> Vec<Group<'_>> {
         if let Ok(skipped) = crate::intake_text::settled_numbers(words) {
             numbers.retain(|n| !skipped.contains(n));
         }
-        if ink.is_some() || !numbers.is_empty() && words.contains(['题', '空']) {
+        if !words.trim().is_empty() {
             out.push(Group {
                 id,
                 words,
@@ -102,6 +106,8 @@ fn groups(q: &Value) -> Vec<Group<'_>> {
     }
     out
 }
+
+pub(crate) mod requests;
 
 pub(super) struct Point<'a> {
     group: Group<'a>,

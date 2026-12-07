@@ -13,6 +13,8 @@ use std::{
     sync::LazyLock,
 };
 pub mod essays;
+mod overlap;
+mod photo_conflicts;
 pub struct Resources<'a> {
     pub thumbs: &'a Path,
     pub verified: &'a Value,
@@ -222,10 +224,15 @@ fn classified(
     )?;
     let start = now();
     let mut plan = stages.classify(ocr, q)?;
+    let omissions = crate::planning::requests::bind(q, &mut plan);
     let supplement = store
         .get(&format!("supplement_of:{id}"))?
         .unwrap_or_default();
     if !truthy(&plan["needs_answer"]) && pending.is_empty() && !truthy(&supplement) {
+        if truthy(&q["missing_originals"]) {
+            photo_conflicts::request_only(store, row, "CLASSIFYING", truthy(&st.values["ack_text"]))?;
+            return Ok(false);
+        }
         if db.execute("UPDATE questions SET status='IGNORED',reason=? WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",params![s(&plan["reason"]),id,row["updated_at"].as_f64()])?!=0{event(db,&iso(),"INFO",&format!("DeepSeek 判断不需要讲解：{}",s(&plan["reason"])),row)?;}
         return Ok(false);
     }
@@ -271,7 +278,7 @@ fn classified(
             t["focus"]=format!("（学生在讲解发送途中补发了之前缺的内容。下面这些已经发给学生了，不要重复：开头先说一句“收到你补发的了，接着讲”，再讲之前没法讲、现在补全的部分；已经讲过的最多一句带过。已发出的讲解：{}）{}",crate::brain::tail(&delivered,3000),s(&t["focus"])).into();
         }
     }
-    let missing = truthy(&plan["context_missing"]);
+    let missing = truthy(&plan["context_missing"]) && !truthy(&q["missing_originals"]);
     let searched = truthy(&row["context_searched"]);
     if missing && searched {
         ctx["question_text_missing"] = true.into()
@@ -287,6 +294,9 @@ fn classified(
     }
     if db.execute("UPDATE questions SET status='CLASSIFIED',kind=?,targets=?,reason=?,plan=?,context_plan=?,ack_state=CASE WHEN ack_state IN ('SENT','FAILED') THEN ack_state ELSE ? END WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",params![s(&plan["type"]),s(&plan["targets"]),s(&plan["reason"]),json!(ts).to_string(),ctx.to_string(),if truthy(&st.values["ack_text"]){"DUE"}else{"SKIPPED"},id,row["updated_at"].as_f64()])?==0{return Ok(false)}
     q["context_plan"] = ctx;
+    for warning in omissions {
+        event(db, &iso(), "WARN", &warning, row)?;
+    }
     let parts = if ts.len() > 1 {
         format!(
             "，拆成 {} 个讲解任务：{}",
@@ -338,11 +348,35 @@ pub fn model_job(
     };
     let mut phase = s(&row["status"]).to_owned();
     let out = (|| -> WorkResult<()> {
+        if !photo_conflicts::check(store, &mut row, res.thumbs, &st.home,
+            Path::new(s(&st.values["wecom_cache_root"])),
+            st.values["image_lookback_hours"].as_f64().unwrap_or(72.) as i64,
+            |path| answer_vision::paper::original_text(ocr, path).unwrap_or_default())? {
+            return Ok(());
+        }
+        phase = s(&row["status"]).into();
         if phase == "READY" {
             resolve_documents(store, st, &row)?
         }
         let mut q = question_payload(store, &row, st, res.thumbs, ocr, res.verified, res.cloze)?;
-        let decision = begin(store, st, &mut row, &mut q, local, now());
+        photo_conflicts::exclude_missing(store, &mut q)?;
+        let lost = truthy(&q["missing_originals"]);
+        if lost && !items(&q["parts"]).iter().any(|m| m["question_id"] == id && m["role"] == "student"
+            && (m["kind"] == "image" || m["kind"] == "text" && !s(&m["text"]).trim().is_empty())) {
+            photo_conflicts::request_only(store, &row, &phase, truthy(&st.values["ack_text"]))?;
+            return Ok(());
+        }
+        let decision = if lost && phase == "READY" {
+            // Plan with the remaining pages even if the incomplete batch looks
+            // like a reminder or an acknowledgement to the local text router.
+            let claimed = store.connection().execute("UPDATE questions SET status='CLASSIFYING'
+                WHERE id=? AND status='READY' AND updated_at IS ?",params![id,row["updated_at"].as_f64()])?;
+            Ok(if claimed != 0 { IntakeOutcome::Plan } else { IntakeOutcome::Stop })
+        } else if lost {
+            Ok(IntakeOutcome::Classified)
+        } else {
+            begin(store, st, &mut row, &mut q, local, now())
+        };
         // begin can fail before or after claiming this revision; retry only the state it really owns.
         let expected = rows(
             store.connection(),
@@ -368,9 +402,16 @@ pub fn model_job(
         phase = "ANSWERING".into();
         let start = now();
         let db = store.connection();
-        let Some((body, summary)) = stages.answer_by_plan(db, st, ocr, &row, &mut q)? else {
+        let Some((mut body, summary)) = stages.answer_by_plan(db, st, ocr, &row, &mut q)? else {
             return Ok(());
         };
+        if lost {
+            body.push_str("\n\n");
+            body.push_str(photo_conflicts::REQUEST);
+            if let Some(frozen) = q["_answer_messages"].as_array_mut().filter(|v| !v.is_empty()) {
+                frozen.push(photo_conflicts::REQUEST.into());
+            }
+        }
         let checks = items(&q["_task_checks"]);
         let (needs_review, note) = if checks.is_empty() {
             let note = crate::service::question_review::check_summary(&body, &summary, false);
@@ -400,10 +441,18 @@ pub fn model_job(
         };
         let frozen = &q["_answer_messages"];
         let messages = truthy(frozen).then(|| frozen.to_string());
-        if db.execute("UPDATE questions SET status='ANSWERED',answer=?,answer_messages=?,summary=?,check_note=?,sent_segments=0,context_plan=?,last_error=NULL WHERE id=? AND status='ANSWERING' AND updated_at IS ?",params![body,messages,summary,note,q["context_plan"].to_string(),id,row["updated_at"].as_f64()])?!=0{
-            let parts=if truthy(frozen){items(frozen).len()}else{crate::segments::segments(&body,st.values["max_message_chars"].as_i64().unwrap_or(1500)).len()};
-            event(db,&iso(),if needs_review{"WARN"}else{"INFO"},&format!("{}：{} 的回答已生成（{} 字，{parts} 段，用时 {} 秒；核对：{note}）",s(&row["group_name"]),s(&row["student"]),body.chars().count(),(now()-start).round_ties_even()),&row)?;
+        let tx = store.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(live) = rows(&tx, "SELECT * FROM questions WHERE id=? AND status='ANSWERING' AND updated_at IS ?",
+            params![id,row["updated_at"].as_f64()])?.pop() else { return Ok(()) };
+        if overlap::skip_publication(&tx, &live)? {
+            tx.commit()?;
+            return Ok(());
         }
+        if tx.execute("UPDATE questions SET status='ANSWERED',answer=?,answer_messages=?,summary=?,check_note=?,sent_segments=0,context_plan=?,last_error=NULL WHERE id=? AND status='ANSWERING' AND updated_at IS ?",params![body,messages,summary,note,q["context_plan"].to_string(),id,row["updated_at"].as_f64()])?!=0{
+            let parts=if truthy(frozen){items(frozen).len()}else{crate::segments::segments(&body,st.values["max_message_chars"].as_i64().unwrap_or(1500)).len()};
+            event(&tx,&iso(),if needs_review{"WARN"}else{"INFO"},&format!("{}：{} 的回答已生成（{} 字，{parts} 段，用时 {} 秒；核对：{note}）",s(&row["group_name"]),s(&row["student"]),body.chars().count(),(now()-start).round_ties_even()),&row)?;
+        }
+        tx.commit()?;
         Ok(())
     })();
     store.connection().execute(

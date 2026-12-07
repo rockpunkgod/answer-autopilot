@@ -190,7 +190,7 @@ pub fn read(ocr: &mut PageOcr, image: &RgbImage, ask: &Ask) -> PhotoResult<Optio
         .map(i32::to_string)
         .collect::<Vec<_>>()
         .join("、");
-    let body = json!([{"role":"system","content":PROMPTS["read"]},{"role":"user","content":[pic(image,1.)?,{"type":"text","text":format!("选项表为 {} 至 {}，只抄第 {} 空的原文和选项。",table.numbers.start,table.numbers.end-1,wanted)}]}]);
+    let body = json!([{"role":"system","content":PROMPTS["read"]},{"role":"user","content":[pic(image,1.)?,{"type":"text","text":format!("选项表为 {} 至 {}，只抄第 {} 空的原文和选项。全表的点题记号都要读。{}",table.numbers.start,table.numbers.end-1,wanted,grading::STUDENT_MARKS)}]}]);
     let jobs = table.closeups.iter().collect::<Vec<_>>();
     let (value, marks, anchors) = thread::scope(|scope| -> PhotoResult<_> {
         let printed=scope.spawn(||->PhotoResult<_>{
@@ -290,6 +290,6 @@ pub fn read(ocr: &mut PageOcr, image: &RgbImage, ask: &Ask) -> PhotoResult<Optio
         &material
     };
     Ok(Some(
-        json!({"materials":[{"material":material.chars().take(120).collect::<String>(),"type":"完形填空","items":items}],"note":"按原图选项表逐行核对","red_marks":table.closeups.len()}),
+        json!({"materials":[{"material":material.chars().take(120).collect::<String>(),"type":"完形填空","items":items}],"note":"按原图选项表逐行核对","red_marks":table.closeups.len(),"student_marks":grading::student_marks(std::slice::from_ref(&value))}),
     ))
 }

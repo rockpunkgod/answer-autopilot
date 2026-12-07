@@ -15,7 +15,7 @@
   "weekend_duty_start": "",
   "test_mode": false,
   "ack_deadline_minutes": 15.0,
-  "ungraded_reply": true,
+  "ungraded_reply": false,
   "ungraded_text": "你先对一下答案，把做错的几题用红笔改在旁边，再拍给我，我帮你看这几题。",
   "marks_confirm_text": "题号旁边后来写的答案，是你对过参考答案以后改的吗？",
   "answer_deadline_minutes": 60.0,

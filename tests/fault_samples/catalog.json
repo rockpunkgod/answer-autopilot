@@ -1646,6 +1646,159 @@
       "suite": "regression_infra",
       "test_name": "fs_delivery_018_edit_frozen",
       "historical_ref": "AA-065、AA-066 候选复核，合成账本和工作台请求"
+    },
+    {
+      "case_id": "FS-VISION-031",
+      "domain": "vision_text",
+      "title": "同版式截图按文字细节配回原图，同图预览仍可升级",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "cache::tests::fs_vision_031_screenshot_original",
+      "historical_ref": "1.1.16 后截图匹配审查，合成页面与临时缓存"
+    },
+    {
+      "case_id": "FS-TICKET-041",
+      "domain": "ticket",
+      "title": "批改手写习作时按配置附本篇草稿与题面，按原图核对学生保留的正文",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "brain::conversation::tests::fs_ticket_041_manuscript",
+      "historical_ref": "1.1.16 后作文批改审查，合成写作任务与图片"
+    },
+    {
+      "case_id": "FS-TICKET-042",
+      "domain": "ticket",
+      "title": "已知对错或提问跳读、态度词、转折词、首尾段等具体方法时绕过两种批改门禁，笼统看卷仍检查",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "worker::marking::tests::fs_ticket_042_method_gate",
+      "historical_ref": "1.1.16 后方法问答审查，合成学生请求"
+    },
+    {
+      "case_id": "FS-TICKET-043",
+      "domain": "ticket",
+      "title": "同稿复批找回此前的题意与批改要求，共用答题纸的多篇作文按各自的绑定取学生文字",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_writing_planning",
+      "test_name": "fs_ticket_043_same_draft_history",
+      "historical_ref": "1.1.16 后作文复批上下文审查，合成同页多篇习作及仅规划客观题的混合批次"
+    },
+    {
+      "case_id": "FS-TICKET-044",
+      "domain": "ticket",
+      "title": "同群学生指出材料位置时关联近期工单，覆盖自引用、他人引用、讲解发送中及前单时窗边界",
+      "reproducible_offline": true,
+      "suite": "regression_routing",
+      "test_name": "fs_ticket_044_material_pointer",
+      "historical_ref": "1.1.16 后材料补充分流审查，合成工单与本地意图替身"
+    },
+    {
+      "case_id": "FS-TICKET-045",
+      "domain": "ticket",
+      "title": "学生致谢、再提问、指向材料、催问和打字更正的分流语料",
+      "reproducible_offline": true,
+      "suite": "regression_routing",
+      "test_name": "fs_ticket_045_routing_corpus",
+      "historical_ref": "1.1.16 后分流语料第一版，合成消息与本地解析替身"
+    },
+    {
+      "case_id": "FS-TICKET-046",
+      "domain": "ticket",
+      "title": "未批改照片默认进入规划，主动开启门禁时仅笼统看卷触发，点明选项问原因和方法提问继续规划",
+      "reproducible_offline": true,
+      "suite": "regression_routing",
+      "test_name": "fs_ticket_046_ungraded_routing",
+      "historical_ref": "1.1.16 后门禁默认值复核，合成试题与离线分流语料"
+    },
+    {
+      "case_id": "FS-TICKET-047",
+      "domain": "ticket",
+      "title": "同屏相邻的一字符昵称变体归入收集单，排除同屏计数和同时建单的错拆记录，保留独立作答证据",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_047_adjacent_sender_variant",
+      "historical_ref": "1.1.16 后同屏昵称波动审查，合成消息与群内工单历史"
+    },
+    {
+      "case_id": "FS-TICKET-048",
+      "domain": "ticket",
+      "title": "原图和学生文字均被未发完工单覆盖才忽略重复讲解，双方均含未核实原图时仍保留本单",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::process::overlap::tests::fs_ticket_048_duplicate_photos",
+      "historical_ref": "同图重发审查，合成追问、空路径和待回读状态"
+    },
+    {
+      "case_id": "FS-VISION-032",
+      "domain": "vision_text",
+      "title": "不同缩略图争用原图时保留明显更近的一张，保留独占原图，仅排除无法核实的材料并请求重发",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::process::photo_conflicts::tests::fs_vision_032_conflicting_originals",
+      "historical_ref": "原图错配审查，合成题页、重复缩略图及临时缓存"
+    },
+    {
+      "case_id": "FS-DELIVERY-019",
+      "domain": "delivery",
+      "title": "撤回后仅清除本次打入目标群的正文，恢复草稿或清理失败时提醒人工删除",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_019_withdrawn_draft",
+      "historical_ref": "发送撤回审查，合成窗口和工单"
+    },
+    {
+      "case_id": "FS-TICKET-049",
+      "domain": "ticket",
+      "title": "具体篇目的方法提问缺题干或选项时按题号请补题目页，补图规划能看到原问",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "brain::conversation::tests::fs_ticket_049_missing_question_page",
+      "historical_ref": "阅读方法提问审查，合成材料与历史"
+    },
+    {
+      "case_id": "FS-TICKET-050",
+      "domain": "ticket",
+      "title": "连续高题号、五个连续空号或三个不同选项标号可推翻写作页脚；作文提纲及横线保留在待批页",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "worker::marking::tests::fs_ticket_050_objective_footer",
+      "historical_ref": "合成混合卷面、作文题面与习作；判对错保留仅有完形标题和写作页脚的题页"
+    },
+    {
+      "case_id": "FS-TICKET-051",
+      "domain": "ticket",
+      "title": "未点名题号的填选答案仅在本单唯一匹配时绑定，并携带真实订正和原句上下文",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::photo_pointer::requests::tests::fs_ticket_051_answer_token",
+      "historical_ref": "合成填选提问与逐题判读"
+    },
+    {
+      "case_id": "FS-TICKET-052",
+      "domain": "ticket",
+      "title": "连发各组照片按学生指定标记安排讲解，漏掉客观题组时补整篇并告警，作文组交作文规划",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::photo_pointer::requests::tests::fs_ticket_052_photo_groups",
+      "historical_ref": "合成混合题型图组、漏项规划及旧判读记录"
+    },
+    {
+      "case_id": "FS-VISION-033",
+      "domain": "vision_text",
+      "title": "合并看图结果的学生点题标记，忽略批改符号和重复标记",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "grading::fs_vision_033_question_marks",
+      "historical_ref": "合成半页看图输出与原色卷面标记"
     }
   ]
 }

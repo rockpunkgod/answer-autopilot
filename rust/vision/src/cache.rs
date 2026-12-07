@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 const SMALL_EDGE: u32 = 1000;
+const FINE_MARGIN: f32 = 0.02;
 
 pub fn cache_dirs(root: &Path, now: DateTime<Local>, hours: i64) -> Vec<PathBuf> {
     let last = now.format("%Y-%m").to_string();
@@ -42,6 +43,7 @@ pub fn cache_dirs(root: &Path, now: DateTime<Local>, hours: i64) -> Vec<PathBuf>
 #[derive(Clone)]
 struct Sample {
     coarse: Vec<f32>,
+    fine: Vec<f32>,
     ratio: f64,
     edge: u32,
 }
@@ -49,6 +51,7 @@ struct Sample {
 #[derive(Clone)]
 struct Match {
     path: PathBuf,
+    sample: Arc<Sample>,
     distance: f64,
     edge: u32,
     size: u64,
@@ -71,17 +74,22 @@ fn family(path: &Path) -> String {
         .into()
 }
 
-fn sharper(thumb: &RgbImage, best: &Match, matches: &[Match], nearest: f64) -> Option<Match> {
+fn sharper(
+    target: &[f32],
+    thumb: &RgbImage,
+    best: &Match,
+    matches: &[Match],
+    nearest: f64,
+) -> Option<Match> {
     if best.edge >= SMALL_EDGE || nearest > 0.12 {
         return None;
     }
-    let observed = load(&best.path).ok()?;
-    let target = signature(thumb, (80, 80));
-    let preview = signature(&observed, (80, 80));
-    if distance(&target, &preview) > 0.16 {
+    let preview = &best.sample.fine;
+    if distance(target, preview) > 0.16 {
         return None;
     }
     let ratio = aspect(thumb);
+    let already_larger = best.edge > thumb.width().max(thumb.height());
     let mut families: Vec<(String, f32, &Match)> = Vec::new();
     for candidate in matches {
         if candidate.edge < SMALL_EDGE
@@ -98,15 +106,19 @@ fn sharper(thumb: &RgbImage, best: &Match, matches: &[Match], nearest: f64) -> O
         if dt.as_secs_f64() > 300.0 {
             continue;
         }
-        let Ok(photo) = load(&candidate.path) else {
-            continue;
-        };
-        if (aspect(&photo) - ratio).abs() > 0.02 * ratio {
+        if (candidate.sample.ratio - ratio).abs() > 0.02 * ratio {
             continue;
         }
-        let fine = signature(&photo, (80, 80));
-        let err = distance(&fine, &target).max(distance(&fine, &preview));
-        if err > 0.30 {
+        let fine = &candidate.sample.fine;
+        let err = distance(fine, target).max(distance(fine, preview));
+        // Coarse neighbors can be different pages of the same app. Before
+        // upgrading one, require the fine agreement already used for previews.
+        let limit = if already_larger && candidate.distance <= nearest + 0.12 {
+            0.16
+        } else {
+            0.30
+        };
+        if err > limit {
             continue;
         }
         let name = family(&candidate.path);
@@ -146,6 +158,7 @@ impl OriginalMatcher {
         let sample = load(path).ok().map(|image| {
             Arc::new(Sample {
                 coarse: signature(&image, (24, 32)),
+                fine: signature(&image, (80, 80)),
                 ratio: aspect(&image),
                 edge: image.width().max(image.height()),
             })
@@ -167,6 +180,10 @@ impl OriginalMatcher {
         let target = signature(thumb, (24, 32));
         let ratio = aspect(thumb);
         let cutoff: SystemTime = (now - TimeDelta::hours(hours)).into();
+        self.signatures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, stamp), _| *stamp >= cutoff);
         let mut matches = Vec::new();
         for dir in cache_dirs(root, now, hours) {
             let Ok(files) = fs::read_dir(dir) else {
@@ -191,6 +208,7 @@ impl OriginalMatcher {
                         edge: sample.edge,
                         size: meta.len(),
                         stamp,
+                        sample,
                     });
                 }
             }
@@ -199,12 +217,22 @@ impl OriginalMatcher {
         if nearest > 0.45 {
             return None;
         }
-        let best = matches
+        let fine = signature(thumb, (80, 80));
+        let candidates: Vec<_> = matches
             .iter()
             .filter(|m| m.distance <= nearest + 0.12)
+            .map(|m| (m, distance(&fine, &m.sample.fine)))
+            .collect();
+        let closest = candidates.iter().map(|(_, d)| *d).min_by(f32::total_cmp)?;
+        let best = candidates
+            .into_iter()
+            .filter(|(_, d)| *d <= closest + FINE_MARGIN)
+            .map(|(m, _)| m)
             .reduce(|a, b| if quality_order(b, a).is_gt() { b } else { a })?;
-        let mut best = sharper(thumb, best, &matches, nearest).unwrap_or_else(|| best.clone());
+        let mut best =
+            sharper(&fine, thumb, best, &matches, nearest).unwrap_or_else(|| best.clone());
         let stem = family(&best.path);
+        let family_limit = distance(&fine, &best.sample.fine) + FINE_MARGIN;
         if let Some(siblings) = best.path.parent().and_then(|p| fs::read_dir(p).ok()) {
             for sibling in siblings.flatten() {
                 let path = sibling.path();
@@ -214,15 +242,18 @@ impl OriginalMatcher {
                 let Ok(meta) = fs::metadata(&path) else {
                     continue;
                 };
-                let Ok(photo) = load(&path) else { continue };
-                let edge = photo.width().max(photo.height());
-                if (edge, meta.len()) > (best.edge, best.size)
-                    && (aspect(&photo) - ratio).abs() <= 0.08 * ratio
-                    && f64::from(distance(&signature(&photo, (24, 32)), &target))
+                let Ok(stamp) = meta.modified() else { continue };
+                let Some(sample) = self.sample(&path, stamp) else {
+                    continue;
+                };
+                if (sample.edge, meta.len()) > (best.edge, best.size)
+                    && (sample.ratio - ratio).abs() <= 0.08 * ratio
+                    && f64::from(distance(&sample.coarse, &target))
                         <= (nearest + 0.12).min(0.45)
+                    && distance(&fine, &sample.fine) <= family_limit
                 {
                     best.path = path;
-                    best.edge = edge;
+                    best.edge = sample.edge;
                     best.size = meta.len();
                 }
             }
@@ -245,5 +276,102 @@ impl OriginalMatcher {
         };
         (aspect(&original) / aspect(thumb) - 1.0).abs() <= 0.08
             && distance(&signature(&original, (80, 80)), &signature(thumb, (80, 80))) <= 0.30
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::photos::{jpeg_bytes, thumbnail};
+    use image::Rgb;
+
+    fn screenshot(variant: u32) -> RgbImage {
+        RgbImage::from_fn(480, 1040, |x, y| {
+            let row = y / 24;
+            let indent = 24 + (row % 3) * 8;
+            let ink = y > 128
+                && y < 960
+                && (2..10).contains(&(y % 24))
+                && (indent..448 - row % 5 * 12).contains(&x)
+                && (x + variant * (row % 3 == 0) as u32 * (7 + row % 11)) % 35 < 23;
+            Rgb(if y < 90 {
+                [90, 122, 160]
+            } else if ink {
+                [40; 3]
+            } else {
+                [248; 3]
+            })
+        })
+    }
+
+    #[test]
+    fn fs_vision_031_screenshot_original() {
+        let root = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let dir = root
+            .path()
+            .join("test/Cache/Image")
+            .join(now.format("%Y-%m").to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let page = screenshot(0);
+        let thumb = thumbnail(&page, 256);
+        let original = dir.join("page.jpg");
+        let preview = dir.join("preview.bmp");
+        let other = dir.join("other.bmp");
+        fs::write(&original, jpeg_bytes(&page, 84, true).unwrap()).unwrap();
+        screenshot(1).save(&other).unwrap();
+        assert!(fs::metadata(&other).unwrap().len() > fs::metadata(&original).unwrap().len());
+        let error = |path: &Path, size| {
+            distance(
+                &signature(&thumb, size),
+                &signature(&load(path).unwrap(), size),
+            )
+        };
+        let a = error(&original, (80, 80));
+        let b = error(&other, (80, 80));
+        assert!(error(&other, (24, 32)) <= error(&original, (24, 32)) + 0.12);
+        assert!(
+            a <= FINE_MARGIN && b > a + FINE_MARGIN,
+            "original={a}, other={b}"
+        );
+        let matcher = OriginalMatcher::default();
+        let find = || matcher.find_original(&thumb, root.path(), now, 72);
+        assert_eq!(find(), Some(original.clone()));
+        thumb.save(&preview).unwrap();
+        assert_eq!(find(), Some(original.clone()));
+        fs::remove_file(&other).unwrap();
+        let sibling = dir.join("page(1).bmp");
+        screenshot(1).save(&sibling).unwrap();
+        assert_eq!(find(), Some(original.clone()));
+        fs::remove_file(&sibling).unwrap();
+        page.save(&sibling).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&sibling)
+            .unwrap()
+            .set_modified((now - TimeDelta::hours(80)).into())
+            .unwrap();
+        assert_eq!(find(), Some(sibling.clone()));
+        fs::remove_file(&sibling).unwrap();
+        let small = thumbnail(&page, 124);
+        let d = distance(&signature(&small, (80, 80)), &signature(&page, (80, 80)));
+        assert!(d > 0.16 && d < 0.30, "sharper distance={d}");
+        let tiny = dir.join("small.bmp");
+        small.save(&tiny).unwrap();
+        fs::remove_file(&preview).unwrap();
+        assert_eq!(
+            matcher.find_original(&small, root.path(), now, 72),
+            Some(original.clone())
+        );
+        fs::remove_file(&original).unwrap();
+        assert_eq!(
+            matcher.find_original(&small, root.path(), now, 72),
+            Some(tiny.clone())
+        );
+        fs::remove_file(tiny).unwrap();
+        let compact = dir.join("compact.jpg");
+        fs::write(&compact, jpeg_bytes(&thumbnail(&page, 780), 84, true).unwrap()).unwrap();
+        screenshot(1).save(&other).unwrap();
+        assert_eq!(find(), Some(compact));
     }
 }

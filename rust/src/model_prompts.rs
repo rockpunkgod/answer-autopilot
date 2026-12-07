@@ -76,7 +76,11 @@ impl AnswerPrompts {
         let (middle, end) = remainder.split_once("{skills}").unwrap();
         let files = self.skills(kind)?;
         let tail = ANSWER["tail"][kind].as_str().unwrap_or("");
-        Ok(format!("{start}{spec}{middle}{files}{end}{tail}"))
+        let mut system = format!("{start}{spec}{middle}{files}{end}{tail}");
+        if crate::planning::is_writing(kind) {
+            system.push_str("\n回复学生时不出现“第N张图”等内部图片编号。批改手写习作时，如附有习作照片，以照片为准，识别文字只作辅助。学生划掉的词不算正文。人眼能读清的字按原字读，不说字迹像别的词，也不把识别差异当成拼写错误。卷面印刷段首句和题目给定的句子不改，只评学生最终保留的手写正文。");
+        }
+        Ok(system)
     }
 }
 

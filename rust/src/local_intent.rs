@@ -377,7 +377,9 @@ pub fn settle(category: usize, data: &Value, history: &[Value]) -> usize {
 }
 pub fn recheck(intent: &Value, tasks: &[Value], history: &[Value]) -> Value {
     let mut result = intent.clone();
-    if !matches!(intent["category"].as_u64(), Some(2..=6)) {
+    if !matches!(intent["category"].as_u64(), Some(2..=6))
+        || intent["category"] == 3 && intent["material_source_question_id"].is_i64()
+    {
         return result;
     }
     let family = |k: &str| matches!(k, "读后续写" | "应用文" | "作文其他");

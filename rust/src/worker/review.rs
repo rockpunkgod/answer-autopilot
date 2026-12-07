@@ -35,7 +35,7 @@ pub fn supplement(store: &mut Store, id: i64, model: &impl LocalModel) -> WorkRe
         local_intent::reading::read_request(&q, model, &Value::Null, &BTreeSet::new(), None)
             .ok()
             .filter(truthy);
-    let ack = result.as_ref().map_or_else(
+    let mut ack = result.as_ref().map_or_else(
         || words.iter().all(|w| bare_ack(s(w))),
         |r| truthy(&r["ack_only"]),
     );
@@ -56,6 +56,13 @@ pub fn supplement(store: &mut Store, id: i64, model: &impl LocalModel) -> WorkRe
     {
         let group = s(&row["group_name"]);
         let student = s(&row["student"]);
+        if ack && let [word] = words {
+            // The review queue stores only text. Read the quote from the student's bubble.
+            let parts = rows(&tx, "SELECT text,quote FROM messages
+                WHERE question_id=? AND role='student' AND kind='text' AND text=? ORDER BY id DESC LIMIT 1",
+                params![id, s(word)])?;
+            ack = !parts.first().is_some_and(|p| requested_material::student_pointer(p, student));
+        }
         let at = iso();
         if ack {
             let said = joined(words.iter().map(s), 16);

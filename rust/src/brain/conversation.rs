@@ -24,7 +24,12 @@ fn write_early(ocr:&mut PageOcr,q:&Value,t:&Value,kind:&str,system:&str,index:us
     }else if truthy(&t["quoted_rule"])&&let Some(words)=items(&q["parts"]).iter().find(|p|p["id"]==t["quoted_rule"]).and_then(|p|p["student_text"].as_str()).filter(|s|!s.is_empty()){
         format!("{identity}\n学生这次的问题：{words}\n解释这条一般语法规则，并举一个能看出句子结构的独立例子。汇总写“无”。{}", crate::answer_flow::grammar_review::explanation_guidance(kind)).into()
     }else if truthy(&t["unit"]){
-        content::unit_content(ocr,q,t,&content::unit_instructions(t,index,total),side,&references(q,t)).map_err(|e|e.to_string())?
+        let content = content::unit_content(ocr,q,t,&content::unit_instructions(t,index,total),side,&references(q,t)).map_err(|e|e.to_string())?;
+        let mut messages = system_user(system, content);
+        if truthy(&t["unit"]["draft"]) {
+            messages.splice(1..1, turns::history(q, t, &[], true, false, total, false));
+        }
+        return Ok(Some(messages));
     }else{return Ok(None)};
     let _=kind;Ok(Some(system_user(system,content)))
 }
@@ -85,14 +90,57 @@ fn recovered(current:&mut String,t:&Value,kind:&str,use_print:bool,sheet:&Value,
     }else{rows.sort_by(|a,b|a.0.cmp(b.0));let lines=rows.into_iter().map(|(n,r)|{let h=if truthy(&r["hint"]){format!("（提示词 {}）",s(&r["hint"]))}else{String::new()};format!("{n}：{}{h}",s(&r["sentence"]))}).collect::<Vec<_>>().join("\n");add(current,"\n\n【看图复核读出的原句：这几个空在识别文字里没读出，以这里为准】\n",&lines,"\n这几个空现在有原句了，照常讲，不要再写【看不清】。");}}
     let _=(use_print,sheet,verified);
 }
+fn add_page_request(current: &mut Value, plan: &Value, task: &Value) {
+    if !truthy(&plan["question_text_missing"]) {
+        return;
+    }
+    let focus = s(&task["focus"]);
+    if focus.contains("【无需补题目页】") {
+        return;
+    }
+    let scope = focus.split_once("【缺题目页：")
+        .and_then(|(_, rest)| rest.split_once('】'))
+        .map(|(items, _)| items.trim())
+        .filter(|items| !items.is_empty());
+    let scope = scope.map_or_else(
+        || "仅当本任务回答所需的题干或选项仍缺失时，对缺的题".to_owned(),
+        |items| format!("本任务仍缺题目页的范围为「{items}」。仅对该范围"),
+    );
+    let note = format!("{scope}，这次只请学生把这一篇的题目页拍全再发，题号、题干、选项都要拍进去。用一句话说明为什么要先看题干，例如跳读要拿题干里的词回原文定位。不讲方法步骤，不报答案，不补写或猜测被截断的题干，不说学生发错了。题面齐全的题照常讲。");
+    if let Some(parts) = current["content"].as_array_mut() {
+        parts.push(json!({"type":"text","text":note}));
+    } else {
+        current["content"] = format!("{}\n\n{note}", s(&current["content"])).into();
+    }
+}
+
+pub(crate) fn add_asked_answer(current: &mut Value, t: &Value) {
+    let Some(e) = t.get("asked_answer_evidence") else { return };
+    let mut note = format!("{}。按已核实原卷 > 匹配版本原题答案 > 老师红笔订正 > 学生自述 > 模型意见核对，讲清所问答案的依据。若认为所问答案不对或要推翻红笔订正，只能引用已核实原卷或同版本搜题证据，说明具体依据。识别文字可能缺词，不凭它否定订正。", s(&e["question"]));
+    let (before, after) = (s(&e["before"]).trim(), s(&e["after"]).trim());
+    if !before.is_empty() || !after.is_empty() {
+        note.push_str(&format!("\n看图读出的原句，识别文字可能缺词：{before} ___ {after}"));
+    }
+    if let Some(parts) = current["content"].as_array_mut() {
+        parts.push(json!({"type":"text","text":note}));
+    } else {
+        current["content"] = format!("{}\n\n{note}", s(&current["content"])).into();
+    }
+}
+
 pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prompts::AnswerPrompts,q:&Value,t:&mut Value,index:usize,total:usize)->Result<Vec<Value>,String>{
+    let plan = &q["context_plan"];
     let requested=crate::worker::requested_material::scope(q);
     let q=requested.as_ref().unwrap_or(q);
     let mut messages=build(ocr,st,prompts,q,t,index,total)?;
-    if let Some(context)=crate::worker::requested_material::guidance(q)
-        && let Some(last)=messages.last_mut() {
-        if let Some(content)=last["content"].as_array_mut() { content.push(json!({"type":"text","text":context})); }
-        else {last["content"]=format!("{}\n\n{context}",s(&last["content"])).into();}
+    let missing = truthy(&q["missing_originals"]).then_some("这几张照片的原图没取到。只讲其余材料能够确认的内容，缺的题面不要推测，不得说学生发错了题或页。回复末尾会统一请学生重发这几张。");
+    if let Some(last)=messages.last_mut() {
+        add_page_request(last, plan, t);
+        add_asked_answer(last, t);
+        for context in crate::worker::requested_material::guidance(q).as_deref().into_iter().chain(missing) {
+            if let Some(content)=last["content"].as_array_mut() { content.push(json!({"type":"text","text":context})); }
+            else {last["content"]=format!("{}\n\n{context}",s(&last["content"])).into();}
+        }
     }
     Ok(messages)
 }
@@ -187,6 +235,150 @@ fn build(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prompts::Answer
         current.push_str("\n照片识别文字里混着学生的手写，读得不一定准。除非学生在自己的文字消息里说了选的/填的是什么，回复里不要说“你选了X”“你写的是Y”之类，也不要据此分析错因；直接讲这题该怎么想、答案是什么。");sources(&mut current,q,t,&anchors,total);
     }
     turns::instructions(&mut current,q,t,&kind,&targets,index,total,!turns.is_empty());confirmed(&mut current,t,&reviewed,printed,&located);
-    let content=if writing&&truthy(&q["context_plan"]["writing_inventory_fallback_ids"])&&truthy(&st.values["writing_vision"])&&official(st){photo_url::fallback_photos(ocr,q,t,&current,side)}else{current.into()};
-    let mut out=vec![json!({"role":"system","content":system})];out.extend(turns);out.push(json!({"role":"user","content":content}));Ok(out)
+    let mut out=vec![json!({"role":"system","content":system})];out.extend(turns);
+    out.push(user_message(st, writing, q, t, current, |path| photo_url::encode_image(ocr, path, side)));
+    Ok(out)
+}
+
+fn user_message(
+    st: &Settings,
+    writing: bool,
+    q: &Value,
+    t: &Value,
+    current: String,
+    encode: impl FnMut(&std::path::Path) -> answer_vision::photos::PhotoResult<Value>,
+) -> Value {
+    let content = if writing && truthy(&st.values["writing_vision"]) && official(st) {
+        photo_url::writing_photos(q, t, &current, encode)
+    } else {
+        current.into()
+    };
+    json!({"role":"user","content":content})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_ticket_049_missing_question_page() {
+        let rules = include_str!("../../resources/classify.txt");
+        for required in ["题干或选项被截断", "只露出半句", "没拍到", "需要这一篇的题干和选项", "【缺题目页："] {
+            assert!(rules.contains(required), "{required}");
+        }
+        // Use the real task normalization: only fields that reach the saved
+        // plan may carry the subset of question numbers that needs a resend.
+        let tasks = crate::planning::clean_tasks(&json!([
+            {"type":"阅读理解","targets":"31,32","focus":"【缺题目页：32】怎么在本篇用跳读"},
+            {"type":"阅读理解","targets":"33","focus":"【无需补题目页】梳理结论"}
+        ]),"阅读理解","全部",None);
+        for content in [json!("本次提问"),json!([{"type":"text","text":"本次提问"}])] {
+            let original = json!({"role":"user","content":content});
+            let mut current = original.clone();
+            let missing = json!({"question_text_missing":true});
+            add_page_request(&mut current,&json!({"question_text_missing":false}),&tasks[0]);
+            assert_eq!(current,original);
+            add_page_request(&mut current,&missing,&tasks[1]);
+            assert_eq!(current,original);
+            add_page_request(&mut current,&missing,&tasks[0]);
+            let note = current.to_string();
+            for required in ["「32」", "题号、题干、选项都要拍进去", "一句话说明", "回原文定位",
+                "不讲方法步骤", "不报答案", "不补写或猜测", "不说学生发错", "题面齐全的题照常讲"] {
+                assert!(note.contains(required),"{required}");
+            }
+            assert!(!note.contains("31") && !note.contains("33"));
+        }
+        // A later upload is planned with the student's original question.
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = store.connection();
+        for (id,at,state) in [(1,"2026-01-12T08:00:00+09:00","SENT"),(2,"2026-01-12T08:10:00+09:00","READY")] {
+            db.execute("INSERT INTO questions(id,group_name,student,created_at,status) VALUES(?,'合成群','甲',?,?)",
+                rusqlite::params![id,at,state]).unwrap();
+        }
+        let ask="怎样借助题干中的时间词找到相关段落？";
+        for (id,kind,words) in [(1,"text",ask),(2,"image","合成补发题目页")] {
+            db.execute("INSERT INTO messages(question_id,group_name,sender,side,role,kind,text)
+                VALUES(?,'合成群','甲','left','student',?,?)",rusqlite::params![id,kind,words]).unwrap();
+        }
+        let row=crate::store::rows(db,"SELECT * FROM questions WHERE id=2",[]).unwrap().pop().unwrap();
+        let sources=crate::question_context::before_photo_reviews(&store,&row,"合成老师",1500).unwrap();
+        let q=json!({"id":2,"student":"甲","parts":sources.parts,"image_catalog":sources.catalog,"history":sources.history});
+        let material=crate::materials::material(&q,Some(&crate::model_prompts::PlanningOrder::default()),&json!({})).unwrap();
+        assert!(material.contains(ask) && material.contains("合成补发题目页"));
+    }
+
+    #[test]
+    fn fs_ticket_041_manuscript() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = Settings::load(dir.path());
+        let mut q = json!({"image_catalog":[
+            {"id":11,"image_number":1,"image_path":"draft"},
+            {"id":12,"image_number":2,"image_path":"prompt"},
+            {"id":13,"image_number":3,"image_path":"other"}]});
+        let mut t = json!({"images":[1,2,3],"writing_sources":[
+            {"role":"draft","id":11},{"role":"prompt","id":12},{"role":"material","id":13}]});
+        let image = photo_url::image_part(&image::RgbImage::new(8, 8), 8).unwrap();
+        let message = |st: &Settings, q: &Value, t: &Value, expected: &[&str]| {
+            let mut paths = Vec::new();
+            let m = user_message(st, true, q, t, "合成习作".into(), |p| {
+                paths.push(p.to_str().unwrap().to_owned());
+                Ok(image.clone())
+            });
+            assert_eq!(m["role"], "user");
+            assert_eq!(paths, expected);
+            if expected.is_empty() {
+                assert_eq!(m["content"], "合成习作");
+            } else {
+                assert_eq!(
+                    items(&m["content"]).iter().filter(|v| **v == image).count(),
+                    expected.len()
+                );
+            }
+        };
+        st.values["writing_vision"] = true.into();
+        st.values["deepseek_base_url"] = "https://api.deepseek.com/v1".into();
+        message(&st, &q, &t, &["draft", "prompt"]);
+        let partial = user_message(&st, true, &q, &t, "合成习作".into(), |p| {
+            if p == std::path::Path::new("draft") {
+                Err("missing synthetic page".into())
+            } else {
+                Ok(image.clone())
+            }
+        });
+        assert!(
+            partial["content"].as_array().unwrap().last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("习作照片未能附上")
+        );
+        t["images"] = json!([]);
+        message(&st, &q, &t, &["draft", "prompt"]);
+        t["images"] = json!([1, 2]);
+        st.values["writing_vision"] = false.into();
+        message(&st, &q, &t, &[]);
+        st.values["writing_vision"] = true.into();
+        st.values["deepseek_base_url"] = "https://proxy.invalid".into();
+        message(&st, &q, &t, &[]);
+        st.values["deepseek_base_url"] = "https://api.deepseek.com".into();
+        t["writing_sources"][0]["id"] = 14.into(); // A draft supplied as text.
+        message(&st, &q, &t, &[]);
+        q["context_plan"] = json!({"writing_inventory_fallback_ids":[12]});
+        message(&st, &q, &t, &["prompt"]);
+
+        let mut prompts =
+            crate::model_prompts::AnswerPrompts::new(dir.path().into(), dir.path().into());
+        for kind in ["应用文", "读后续写"] {
+            let system = prompts.answer_system(kind, "").unwrap();
+            for rule in [
+                "以照片为准",
+                "识别文字只作辅助",
+                "划掉的词不算正文",
+                "不说字迹像别的词",
+                "印刷段首句和题目给定的句子不改",
+                "不出现“第N张图”等内部图片编号",
+            ] {
+                assert!(system.contains(rule), "{kind} 缺少 {rule}");
+            }
+        }
+    }
 }

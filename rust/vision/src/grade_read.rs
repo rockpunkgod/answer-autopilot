@@ -110,6 +110,7 @@ fn red_look(ask: &Ask, prep: &Prepared, job: &Job) -> PhotoResult<Value> {
         return Ok(json!({"marks":[]}));
     }
     let mut prompt = text(&PROMPTS["RED"]).to_owned();
+    prompt.push_str(grading::STUDENT_MARKS);
     let nearby: Vec<_> = prep
         .context
         .iter()
@@ -148,7 +149,7 @@ fn half(ask: &Ask, prep: &Prepared, job: &Job) -> PhotoResult<Value> {
         return red_look(ask, prep, job);
     }
     let raw = ask(
-        &grade_inputs::messages(text(&PROMPTS[job.kind]), &job.url),
+        &grade_inputs::messages(&format!("{}\n{}", text(&PROMPTS[job.kind]), grading::STUDENT_MARKS), &job.url),
         None,
         None,
         3,
@@ -399,6 +400,7 @@ pub fn read_looks(
         (runs.join().expect("half-page reading worker failed"), reads)
     });
     let mut looks = looks?;
+    let student_marks = grading::student_marks(&looks);
     let mut unprinted = Vec::new();
     if has_red {
         let (student, red) = looks.split_at_mut(2);
@@ -429,6 +431,7 @@ pub fn read_looks(
     };
     let halves = [0, 1].map(|i| grading::combine(&looks[i], &looks[i + 2], &pen));
     let mut result = grading::merge(&halves);
+    result["student_marks"] = json!(student_marks);
     if has_red {
         let todo: Vec<_> = rows(&result["materials"])
             .iter()

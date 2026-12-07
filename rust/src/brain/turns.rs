@@ -44,6 +44,186 @@ pub fn turn_text(
     }
     lines.join("\n\n")
 }
+
+enum DraftHistory {
+    Conversation,
+    Note(String),
+    Skip,
+}
+
+pub(crate) fn draft_page(task: &Value, page: &Value) -> bool {
+    if let Some(unit) = task.get("unit").filter(|u| u.is_object()) {
+        return page["image_number"].as_i64().is_some_and(|number| {
+            items(&unit["draft"])
+                .iter()
+                .any(|r| r.get(0).and_then(Value::as_i64) == Some(number))
+        });
+    }
+    (items(&task["images"]).is_empty() || items(&task["images"]).contains(&page["image_number"]))
+        && items(&task["writing_sources"])
+            .iter()
+            .any(|src| src["role"] == "draft" && src["id"] == page["id"])
+}
+
+fn adjacent_draft_words(
+    parts: &[Value],
+    paths: &HashSet<&str>,
+    batch: &HashSet<&str>,
+    tasks: &[Value],
+) -> String {
+    let assigned: HashSet<_> = tasks
+        .iter()
+        .flat_map(|task| items(&task["writing_sources"]))
+        .filter(|b| b["role"] == "request" || b["role"] == "material")
+        .filter_map(|b| b["id"].as_i64())
+        .collect();
+    let mut active = false;
+    let mut after_photo = false;
+    let mut seen = HashSet::new();
+    let mut words = String::new();
+    let mut remaining = 1500;
+    for p in parts {
+        if p["kind"] == "image" {
+            let path = s(&p["image_path"]);
+            active = (p["role"] == "student" || p["role"].is_null())
+                && (paths.contains(path) || after_photo && batch.contains(path));
+            after_photo = active;
+            continue;
+        }
+        if !active || p["kind"] != "text" || p["role"] != "student" {
+            continue;
+        }
+        after_photo = false;
+        let raw = s(&p["text"]).trim();
+        if raw.is_empty()
+            || p["id"].as_i64().is_some_and(|id| assigned.contains(&id))
+            || truthy(&p["quote"])
+            || truthy(&p["quoted"])
+            || crate::intake_text::quoted_text(raw).unwrap_or(true)
+            || !seen.insert(raw)
+        {
+            continue;
+        }
+        if !words.is_empty() {
+            words.push('\n');
+            remaining -= 1;
+        }
+        let line = front(raw, remaining);
+        words.push_str(line);
+        remaining -= line.chars().count();
+        if remaining < 2 {
+            break;
+        }
+    }
+    words
+}
+
+fn earlier_draft_words(
+    h: &Value,
+    t: &Value,
+    linked: bool,
+    paths: &HashSet<&str>,
+    batch: &HashSet<&str>,
+    delivered: bool,
+) -> DraftHistory {
+    let parts = items(&h["parts"]);
+    let mut requests = None;
+    let same_page = |p: &Value| {
+        p["kind"] == "image"
+            && p["role"] != "context"
+            && p["image_path"]
+                .as_str()
+                .is_some_and(|path| paths.contains(path))
+    };
+    let has_draft = parts.iter().any(same_page);
+    if !linked && !has_draft {
+        return DraftHistory::Skip;
+    }
+    let parsed = h["plan"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let plan = parsed.as_ref().unwrap_or(&h["plan"]);
+    let tasks = items(plan.get("tasks").unwrap_or(plan));
+    let mut adjacent = false;
+    if tasks.len() > 1
+        || tasks.first().is_some_and(|task| {
+            items(&task["writing_sources"])
+                .iter()
+                .any(|b| b["role"] == "draft")
+        })
+    {
+        // Two essays can share one answer sheet. Take only the request bound to this essay.
+        let shared: HashSet<_> = parts
+            .iter()
+            .filter(|p| same_page(p))
+            .filter_map(|p| p["id"].as_i64())
+            .collect();
+        let mut matching = tasks.iter().filter(|task| {
+            task["type"] == t["type"]
+                && (linked && shared.is_empty()
+                    || items(&task["writing_sources"]).iter().any(|b| {
+                        b["role"] == "draft"
+                            && b["id"].as_i64().is_some_and(|id| shared.contains(&id))
+                    }))
+        });
+        if let Some(prior) = matching.next() {
+            if matching.next().is_some() {
+                return DraftHistory::Skip;
+            }
+            let ids = items(&prior["writing_sources"])
+                .iter()
+                .filter(|b| b["role"] == "request" || b["role"] == "material")
+                .filter_map(|b| b["id"].as_i64())
+                .collect::<HashSet<_>>();
+            if tasks.len() > 1 || !ids.is_empty() {
+                requests = Some(ids);
+            }
+        } else {
+            adjacent = true;
+        }
+    } else {
+        let kind = tasks
+            .first()
+            .and_then(|task| task["type"].as_str())
+            .unwrap_or_else(|| s(&h["kind"]));
+        if !kind.is_empty() && kind != s(&t["type"]) {
+            if is_writing(kind) && !linked {
+                return DraftHistory::Skip;
+            }
+            adjacent = !is_writing(kind);
+        } else if tasks.is_empty() || kind.is_empty() {
+            adjacent = has_draft;
+        }
+    }
+    if linked && delivered && !adjacent {
+        return DraftHistory::Conversation;
+    }
+    let words = if adjacent {
+        adjacent_draft_words(parts, paths, batch, tasks)
+    } else {
+        parts
+            .iter()
+            .filter(|p| p["kind"] == "text" && (p["role"] == "student" || p["role"].is_null()))
+            .filter(|p| {
+                requests
+                    .as_ref()
+                    .is_none_or(|ids| p["id"].as_i64().is_some_and(|id| ids.contains(&id)))
+            })
+            .filter(|p| {
+                p["student_text"].is_string() || !truthy(&p["quote"]) && !truthy(&p["quoted"])
+            })
+            .map(|p| s(p.get("student_text").unwrap_or(&p["text"])))
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if words.is_empty() {
+        DraftHistory::Skip
+    } else {
+        DraftHistory::Note(format!("【学生此前对这篇习作的说明】\n{words}"))
+    }
+}
+
 pub fn history(
     q: &Value,
     t: &Value,
@@ -62,13 +242,40 @@ pub fn history(
     let link = &t["quoted_reading"];
     let linked = items(&t["quoted_messages"]);
     let separate = !linked.is_empty();
+    let draft_paths: HashSet<_> = items(&q["image_catalog"])
+        .iter()
+        .filter(|p| bound_writing && draft_page(t, p))
+        .filter_map(|p| p["image_path"].as_str().filter(|path| !path.is_empty()))
+        .collect();
     let mut turns = Vec::new();
+    let batch_paths = items(&q["image_catalog"]).iter()
+        .filter(|p| items(&q["batch_draft_ids"]).contains(&p["id"]))
+        .filter_map(|p| p["image_path"].as_str().filter(|path| !path.is_empty()))
+        .collect();
     for h in items(&q["history"]).iter().rev() {
-        if bound_writing && !items(&t["writing_history"]).contains(&h["id"])
-            || truthy(link) && h["id"] != *link
-            || (truthy(&h["partial"]) || !matches!(s(&h["status"]), "SENT" | "HUMAN"))
-                && !truthy(&h["delivered"])
-        {
+        if budget == 0 {
+            break;
+        }
+        if truthy(link) && h["id"] != *link {
+            continue;
+        }
+        let writing_link = items(&t["writing_history"]).contains(&h["id"]);
+        let delivered = truthy(&h["delivered"])
+            || !truthy(&h["partial"]) && matches!(s(&h["status"]), "SENT" | "HUMAN");
+        if bound_writing {
+            // A re-sent draft may have a new message ID but the same retained original.
+            // Recover the student's request even when the earlier answer was never sent.
+            match earlier_draft_words(h, t, writing_link, &draft_paths, &batch_paths, delivered) {
+                DraftHistory::Note(note) => {
+                    let note = front(&note, budget as usize);
+                    budget -= note.chars().count() as isize;
+                    turns.push(vec![json!({"role":"user","content":note})]);
+                    continue;
+                }
+                DraftHistory::Skip => continue,
+                DraftHistory::Conversation => {}
+            }
+        } else if !delivered {
             continue;
         }
         let parts = items(&h["parts"])

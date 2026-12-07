@@ -533,6 +533,180 @@ fn fs_ticket_001_consecutive_messages_merge_and_isolate_across_students_and_grou
 }
 
 #[test]
+fn fs_ticket_047_adjacent_sender_variant() {
+    use serde_json::json;
+
+    const GROUP: &str = "合成群";
+    const AT: &str = "2026-01-15T10:00:00+09:00";
+    const NEXT_READ: &str = "2026-01-15T10:00:01+09:00";
+
+    fn history_at(
+        store: &Store,
+        group: &str,
+        name: &str,
+        messages: usize,
+        status: &str,
+        day: usize,
+    ) {
+        if messages == 0 {
+            return;
+        }
+        let db = store.connection();
+        db.execute(
+            "INSERT INTO questions(group_name,student,status,created_at) VALUES(?,?,?,?)",
+            params![
+                group,
+                name,
+                status,
+                format!("2026-01-{day:02}T12:00:00+09:00")
+            ],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        for second in 0..messages {
+            db.execute(
+                "INSERT INTO messages(group_name,sender,side,role,kind,text,question_id,seen_at)
+                 VALUES(?,?,'left','student','text','早先的练习',?,?)",
+                params![
+                    group,
+                    name,
+                    id,
+                    format!("2026-01-{day:02}T12:00:{second:02}+09:00")
+                ],
+            )
+            .unwrap();
+        }
+    }
+    fn fixture(owner: &str, count: usize, other: &str, rare: usize, other_status: &str) -> Store {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        history_at(&store, GROUP, owner, count, "SENT", 2);
+        history_at(&store, GROUP, other, rare, other_status, 3);
+        store
+    }
+    fn post(store: &mut Store, sender: &str, kind: &str, text: &str, at: &str) -> i64 {
+        let time = chrono::DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .timestamp() as f64;
+        record_student(
+            store.connection_mut(),
+            &msg(GROUP, sender, kind, text),
+            true,
+            time,
+            at,
+        )
+        .unwrap()
+        .0
+    }
+
+    let mut store = fixture("甲", 16, "甲Q", 2, "IGNORED");
+    for day in 4..7 {
+        history_at(&store, GROUP, "甲", 1, "SENT", day);
+        history_at(&store, GROUP, "甲Q", 1, "ANSWERED", day);
+    }
+    store
+        .connection()
+        .execute(
+            "UPDATE messages SET seen_at='2026-01-02T12:00:00+09:00'
+        WHERE seen_at LIKE '2026-01-02%'",
+            [],
+        )
+        .unwrap();
+    history_at(&store, GROUP, "甲Q", 2, "IGNORED", 3); // repeats on the same two independent screens
+    let first = post(&mut store, "甲", "text", "请讲这份练习。", AT);
+    assert_eq!(post(&mut store, "甲Q", "image", "合成选项页", AT), first);
+    assert_eq!(post(&mut store, "甲", "image", "合成文章页", AT), first);
+    let sources = rows(
+        store.connection(),
+        "SELECT m.sender,m.text,q.student FROM messages m JOIN questions q ON q.id=m.question_id
+         WHERE m.seen_at=? ORDER BY m.id",
+        [AT],
+    )
+    .unwrap();
+    assert_eq!(
+        json!(sources),
+        json!([
+            {"sender":"甲","text":"请讲这份练习。","student":"甲"},
+            {"sender":"甲Q","text":"合成选项页","student":"甲"},
+            {"sender":"甲","text":"合成文章页","student":"甲"}
+        ])
+    );
+    for _ in 0..3 {
+        assert_eq!(post(&mut store, "甲Q", "image", "同批补页", AT), first);
+    }
+
+    for (owner, count, incoming, other_count, status, merge) in [
+        ("甲", 2, "甲Q", 2, "IGNORED", false), // similar frequency
+        ("甲", 5, "甲Q", 2, "IGNORED", false), // below 3:1 even after the first bubble
+        ("甲", 6, "甲Q", 2, "IGNORED", true),
+        ("甲", 16, "甲Q", 3, "IGNORED", false), // no longer rare
+        ("甲", 2, "甲Q", 0, "IGNORED", false),  // too little independent history
+        ("松河", 3, "松青河", 0, "IGNORED", true), // one inserted Unicode character
+        ("甲Q", 2, "甲", 16, "IGNORED", true),  // the rare spelling owns the open ticket
+        ("甲", 16, "乙", 2, "IGNORED", false),
+        ("甲", 16, "甲QR", 2, "IGNORED", false),
+        ("甲", 16, "甲Q", 2, "SENT", false), // independent answers to both spellings
+    ] {
+        let mut store = fixture(owner, count, incoming, other_count, status);
+        let first = post(&mut store, owner, "text", "请看看这一页。", AT);
+        let second = post(&mut store, incoming, "image", "合成题页", AT);
+        assert_eq!(
+            first == second,
+            merge,
+            "{owner}/{incoming} {count}/{other_count} {status}"
+        );
+    }
+
+    for barrier in [
+        "next read",
+        "other student",
+        "teacher",
+        "already ready",
+        "other group history",
+    ] {
+        let mut store = if barrier == "other group history" {
+            let store = fixture("甲", 0, "甲Q", 0, "IGNORED");
+            history_at(&store, "另一合成群", "甲", 16, "SENT", 2);
+            store
+        } else {
+            fixture("甲", 16, "甲Q", 2, "IGNORED")
+        };
+        let first = post(&mut store, "甲", "text", "请看看这一页。", AT);
+        match barrier {
+            "other student" => {
+                post(&mut store, "丙", "text", "另一份材料。", AT);
+            }
+            "teacher" => {
+                store
+                    .connection()
+                    .execute(
+                        "INSERT INTO messages(group_name,side,role,kind,seen_at)
+                    VALUES(?,'right','human','text',?)",
+                        params![GROUP, AT],
+                    )
+                    .unwrap();
+            }
+            "already ready" => {
+                store
+                    .connection()
+                    .execute("UPDATE questions SET status='READY' WHERE id=?", [first])
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let at = if barrier == "next read" {
+            NEXT_READ
+        } else {
+            AT
+        };
+        assert_ne!(
+            post(&mut store, "甲Q", "image", "合成题页", at),
+            first,
+            "{barrier}"
+        );
+    }
+}
+
+#[test]
 fn fs_ticket_002_supplement_during_answering_resets_stale_plan_while_bare_ack_does_not() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();

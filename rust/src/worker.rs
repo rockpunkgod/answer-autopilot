@@ -253,13 +253,15 @@ pub fn begin(
     }
     if row["status"]!="READY" || db.execute("UPDATE questions SET status='CLASSIFYING' WHERE id=? AND status='READY' AND updated_at IS ?",params![id,revision])?==0 {return Ok(IntakeOutcome::Stop)}
     let supplied_material = requested_material::supplied(db, row, q)?;
-    protected_request |= supplied_material.is_some();
+    let pointer_source = requested_material::pointer_source(db, row, q)?;
+    protected_request |= supplied_material.is_some() || pointer_source.is_some();
     if let Some(binding) = &supplied_material {
         q["intent"] = json!({"requested_material":binding});
     }
     if reading::read_words(store, st, row, q, model, time)? {
         return Ok(IntakeOutcome::Stop);
     }
+    let pointer_read_as_ack = pointer_source.is_some() && truthy(&q["reading"]["ack_only"]);
     if protected_request && q["reading"].is_object() {
         q["reading"]["ack_only"] = false.into();
     }
@@ -302,7 +304,12 @@ pub fn begin(
     if truthy(&st.values["local_intent_enabled"]) {
         store.put(&format!("activity:model:{id}"),&json!({"what":format!("本地模型判断消息意图（{}）",model.model()),"group":row["group_name"],"question_id":id,"since":now()}))?;
         let start = now();
-        let mut intent = match local_intent::classify(q, model, &parsed(&row["intent_result"])) {
+        let classified = if pointer_read_as_ack {
+            Ok(json!({"category":3,"model":"rule"}))
+        } else {
+            local_intent::classify(q, model, &parsed(&row["intent_result"]))
+        };
+        let mut intent = match classified {
             Ok(result) => result,
             Err(e) if truthy(&st.values["local_model_fallback"]) => {
                 event(
@@ -316,8 +323,14 @@ pub fn begin(
             }
             Err(e) => return Err(e.into()),
         };
-        if let Some(binding) = supplied_material {
-            intent["requested_material"] = binding;
+        let pointer = pointer_source.filter(|_| matches!(intent["category"].as_u64(), Some(1 | 3 | 7..=9)));
+        if supplied_material.is_some() || pointer.is_some() {
+            if let Some(binding) = supplied_material {
+                intent["requested_material"] = binding;
+            }
+            if let Some(source) = pointer {
+                intent["material_source_question_id"] = source.into();
+            }
             intent["category"] = 3.into();
             intent["label"] = "补充".into();
             intent["action"] = "PLAN".into();

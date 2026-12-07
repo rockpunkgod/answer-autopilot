@@ -1,5 +1,5 @@
 use super::{items, s};
-use crate::cursor::fingerprint::text_key;
+use crate::cursor::{controls::name_matches, fingerprint::text_key};
 use crate::store::rows;
 use crate::{config::truthy, intake_text::bare_ack};
 use regex::Regex;
@@ -7,6 +7,76 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 mod passages;
+
+static MATERIAL_POINTER: LazyLock<Regex> = LazyLock::new(|| {
+    let material = r"(?:原文|题目|题面|原题|答案|选项|材料|作文|习作|(?:读后)?续写|这(?:一)?页)";
+    let location = r"(?:(?:这|那)?(?:上面|下面|上边|下边)|(?:这|那)(?:里|儿|一页|一张)|[上下]图)";
+    let subject = format!(r"{material}(?:的?{material})?");
+    let present = r"(?:这(?:个|份|一?[张页]|里)?|上面|下面|[上下]图)(?:就)?是";
+    let attach = r"(?:我)?(?:附上|补发)(?:了|一下)?";
+    Regex::new(&format!(
+        r"\A(?:老师[，, ]*)?(?:(?:{present}|{attach})[ ]*(?:(?:这|一)[份篇道页张])?{subject}|{subject}(?:就)?在{location})[。！!呀啊]*\z"
+    )).unwrap()
+});
+
+fn is_pointer(text: &str) -> bool {
+    let words = text.trim();
+    words.chars().count() <= 40 && MATERIAL_POINTER.is_match(words)
+}
+
+pub(super) fn student_pointer(part: &Value, student: &str) -> bool {
+    let words = part["student_text"].as_str().unwrap_or_else(|| s(&part["text"]));
+    let from_student = |quote: &Value| name_matches(s(&quote["sender"]), student, false, 0);
+    if is_pointer(words) {
+        return match &part["quote"] {
+            Value::String(raw) if !raw.is_empty() => {
+                serde_json::from_str(raw).is_ok_and(|quote| from_student(&quote))
+            }
+            quote if truthy(quote) => from_student(quote),
+            _ => !truthy(&part["quoted"]) || from_student(&part["quoted"]),
+        };
+    }
+    // Queued reviews can still have the inline quote and the reply in a single bubble.
+    !truthy(&part["quote"]) && !truthy(&part["quoted"])
+        && crate::quotes::inline(words).ok().flatten()
+            .is_some_and(|(quote, reply)| is_pointer(&reply) && from_student(&quote))
+}
+
+/// A fresh student pointer can refer to an answer still being sent. Use the same
+/// 24-hour window as the conversation history, measured when this ticket was opened.
+pub(super) fn pointer_source(
+    db: &Connection,
+    row: &Value,
+    q: &Value,
+) -> rusqlite::Result<Option<i64>> {
+    let mut current = items(&q["parts"])
+        .iter()
+        .filter(|p| p["role"] != "context" && p["kind"] != "image");
+    let Some(p) = current.next() else {
+        return Ok(None);
+    };
+    if current.next().is_some()
+        || p["role"] != "student"
+        || p["question_id"] != row["id"]
+        || p["kind"] != "text"
+        || !student_pointer(p, s(&row["student"]))
+    {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT id FROM questions WHERE group_name=?1 AND student=?2 AND id<?3
+         AND julianday(created_at) BETWEEN julianday(?4,'-1 day') AND julianday(?4)
+         AND status NOT IN ('IGNORED','SKIPPED') ORDER BY id DESC LIMIT 1",
+        params![
+            row["group_name"].as_str(),
+            row["student"].as_str(),
+            row["id"].as_i64(),
+            row["created_at"].as_str()
+        ],
+        |r| r.get(0),
+    )
+    .optional()
+}
 
 static WORD_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(

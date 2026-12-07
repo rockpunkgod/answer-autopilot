@@ -130,3 +130,112 @@ fn fs_ticket_035_student_says_the_essay_ends_there() {
         );
     }
 }
+
+#[test]
+fn fs_ticket_043_same_draft_history() {
+    use answer_autopilot::brain::turns::history;
+    let mut t = json!({"type":"读后续写","images":[1],"writing_history":[1],"writing_sources":[{"id":10,"role":"draft"}]});
+    let old_plan = json!([
+        {"type":"读后续写","writing_sources":[{"id":54,"role":"draft"},{"id":55,"role":"request"}]},
+        {"type":"应用文","writing_sources":[{"id":54,"role":"draft"},{"id":56,"role":"request"}]}
+    ]);
+    let q = json!({"image_catalog":[{"id":10,"image_number":1,"image_path":"same.jpg"}],"history":[
+        {"id":1,"partial":true,"parts":[{"kind":"text","role":"student","text":"故事背景是校园义卖。"}]},
+        {"id":2,"kind":"读后续写","status":"SENT","answer":"上一轮讲解","parts":[
+            {"kind":"image","image_path":"same.jpg","text":"整页识别"},
+            {"kind":"text","role":"student","text":"想先理清转折。"},
+            {"kind":"text","role":"context","text":"旁人说的话"}]},
+        {"id":3,"kind":"读后续写","status":"SENT","parts":[{"kind":"image","image_path":"other.jpg"},
+            {"kind":"text","role":"student","text":"另一篇的要求"}]},
+        {"id":4,"kind":"应用文","status":"SENT","parts":[{"kind":"image","image_path":"same.jpg"},
+            {"kind":"text","role":"student","text":"另一个答题区"}]},
+        {"id":5,"plan":old_plan.to_string(),"parts":[{"kind":"image","id":54,"image_path":"same.jpg"},
+            {"kind":"text","id":55,"text":"梳理故事的时间线。"},
+            {"kind":"text","id":56,"text":"请纠正信件格式。"}]}]});
+    let turns = history(&q, &t, &[], true, false, 1, false);
+    t["writing_history"] = json!([1, 5]);
+    assert_eq!(history(&q, &t, &[], true, false, 1, false), turns);
+    assert_eq!(turns.len(), 3);
+    assert!(
+        turns[0]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("故事背景是校园义卖。")
+    );
+    assert!(
+        turns[1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("想先理清转折。")
+    );
+    assert!(
+        turns[2]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("梳理故事的时间线。")
+    );
+    assert!(turns.iter().all(|m| m["role"] == "user"));
+    for other in [
+        "整页识别",
+        "上一轮讲解",
+        "旁人说的话",
+        "另一篇的要求",
+        "另一个答题区",
+        "请纠正信件格式",
+    ] {
+        assert!(!json!(turns).to_string().contains(other));
+    }
+
+    let photo = |id, path: &str| json!({"id":id,"kind":"image","role":"student","image_path":path});
+    let words = |text: &str| json!({"kind":"text","role":"student","text":text});
+    let mut batch = json!({
+        "image_catalog":[{"id":81,"image_number":1,"image_path":"letter.png"},
+                         {"id":82,"image_number":2,"image_path":"story.png"}],
+        "batch_draft_ids":[81,82],
+        "history":[{"id":7,"status":"SENT","kind":"阅读理解","answer":"旧题的解析。",
+            "plan":vec![json!({"type":"阅读理解"});13],
+            "parts":[photo(31,"page-a.png"),words("首段如何定位？"),
+                     photo(33,"page-b.png"),words("请解释第三个选项。"),
+                     photo(35,"letter.png"),photo(36,"story.png"),
+                     words("信的收件人是校刊编辑。"),words("信的收件人是校刊编辑。"),
+                     {"kind":"text","role":"context","text":"其他人的问题。"},
+                     {"kind":"text","role":"record","text":"转发的文字。"},
+                     {"kind":"text","role":"student","text":"引用的片段。","quote":{"text":"别的材料"}},
+                     words("续篇想先捋清人物选择。"),
+                     photo(42,"page-c.png"),words("末题为什么要排除乙？")]}]
+    });
+    let expected = json!([{"role":"user","content":"【学生此前对这篇习作的说明】\n信的收件人是校刊编辑。\n续篇想先捋清人物选择。"}]);
+    for (id, number, kind) in [(81, 1, "应用文"), (82, 2, "读后续写")] {
+        let mut task =
+            json!({"type":kind,"images":[number],"writing_sources":[{"id":id,"role":"draft"}]});
+        for link in [json!([]), json!([7])] {
+            task["writing_history"] = link;
+            assert_eq!(
+                json!(history(&batch, &task, &[], true, false, 2, false)),
+                expected
+            );
+        }
+        let unit = json!({"type":kind,"images":[number],"unit":{"draft":[[number,"正文区"]]}});
+        assert_eq!(
+            json!(history(&batch, &unit, &[], true, false, 2, false)),
+            expected
+        );
+    }
+    // A different page immediately after the draft ends its window even before any text.
+    let task = json!({"type":"应用文","images":[1],"writing_sources":[{"id":81,"role":"draft"}]});
+    batch["batch_draft_ids"] = json!([81]);
+    assert!(history(&batch, &task, &[], true, false, 1, false).is_empty());
+    batch["history"][0]["parts"] = json!([photo(35, "letter.png"), words(&"字".repeat(1800))]);
+    let bounded = history(&batch, &task, &[], true, false, 1, false);
+    assert_eq!(
+        bounded[0]["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .chars()
+            .count(),
+        1500
+    );
+}

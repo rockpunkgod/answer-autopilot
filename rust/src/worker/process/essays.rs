@@ -35,6 +35,15 @@ fn linked_prompt_followup(q: &Value, ctx: &Value, tasks: &[Value], unit: &Value)
             })
         })
 }
+pub(in crate::worker) fn unassigned_writing_pages<'a>(
+    photos: &'a [Value],
+    covered: &HashSet<i64>,
+) -> Vec<&'a Value> {
+    photos.iter().filter(|p| {
+        p["image_number"].as_i64().is_none_or(|n| !covered.contains(&n))
+            && marking::writing_page(p)
+    }).collect()
+}
 pub(super) fn plan(
     store: &Store,
     st: &Settings,
@@ -76,15 +85,7 @@ pub(super) fn plan(
             .filter_map(Value::as_i64)
             .collect()
     };
-    let stray = pics
-        .iter()
-        .filter(|p| {
-            p["image_number"]
-                .as_i64()
-                .is_none_or(|n| !covered.contains(&n))
-                && reading::WRITING.is_match(s(&p["text"]))
-        })
-        .collect::<Vec<_>>();
+    let stray = unassigned_writing_pages(&pics, &covered);
     let has_pending = !pending.is_empty();
     let study = !makeup && !has_pending && writing::material_study_request(q);
     let wants = (asked || !stray.is_empty()) && !study;

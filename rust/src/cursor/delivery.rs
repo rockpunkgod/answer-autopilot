@@ -75,6 +75,9 @@ pub trait WindowDelivery {
     fn inspect(&mut self, group: &str, open_group: bool) -> Result<Composer>;
     fn focus_editor(&mut self) -> Result<()>;
     fn type_text(&mut self, body: &str) -> Result<()>;
+    fn erase_typed(&mut self, _count: usize) -> Result<()> {
+        Err(nav("当前窗口不支持退格清稿"))
+    }
     fn click_send(&mut self) -> Result<()>;
     fn wait(&mut self, millis: u64);
     fn auto_make_up(&mut self, _db: &Connection, _row: &Value) -> Result<()> {
@@ -301,6 +304,26 @@ fn submit(
     }
     advance(db, q, intent, Advance::Submitting)?;
     ui.click_send()
+}
+
+fn clean_withdrawn_draft(
+    db: &Connection, ui: &mut impl WindowDelivery, row: &Value, group: &str, body: &str, posted: bool,
+) -> Result<()> {
+    // Only this invocation's successful type_text leaves the caret at the end.
+    // inspect(false) verifies the current title without navigating or refocusing.
+    let cleared = if !posted && ui.inspect(group, false).is_ok() {
+        let units = body.replace("\r\n", "\n").replace('\n', "\u{2028}").encode_utf16().count();
+        let _ = ui.erase_typed(units);
+        ui.inspect(group, false).is_ok_and(|state| state.blank)
+    } else {
+        false
+    };
+    let q = &row["id"];
+    if cleared {
+        event(db, &ui.now_iso(), "INFO", &format!("{group}：#{q} 已清掉输入框里没发出的这段"), row)
+    } else {
+        event(db, &ui.now_iso(), "WARN", &format!("{group}输入框里还留着 #{q} 没发出的草稿，请老师手动删掉，不要按回车"), row)
+    }
 }
 
 fn finish(db: &mut Connection, ui: &mut impl WindowDelivery, row: &Value) -> Result<()> {
@@ -599,6 +622,7 @@ pub fn send_due(
         let sent = submit(db, ui, group, q, &body, &mut intent, posted);
         match sent {
             Err(Error::Withdrawn(status)) => {
+                clean_withdrawn_draft(db, ui, row, group, &body, posted)?;
                 journal::clear_withdrawn(db, q, &intent)?;
                 let status = match status.as_str() {
                     "SKIPPED" => "跳过",
@@ -637,6 +661,15 @@ pub fn send_due(
                 )?;
                 queue::yielded(db, group, 0.0, ui.now())?;
                 return Ok(());
+            }
+            Err(Error::Navigation(message)) if message.starts_with("COMPOSER_DRAFT_PRESERVED") => {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if tx.execute("INSERT OR IGNORE INTO kv(key,value) VALUES(?,'true')",
+                    [format!("composer_draft_warned:{q}")])? != 0 {
+                    event(&tx, &ui.now_iso(), "WARN", &format!("{group}：#{q} 输入框里有草稿挡住发送，需要老师清空，不要按回车"), row)?;
+                }
+                tx.commit()?;
+                return Err(Error::Navigation(message));
             }
             result => result?,
         }

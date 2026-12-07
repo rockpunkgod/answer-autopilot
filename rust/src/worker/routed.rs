@@ -160,7 +160,8 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
                 .iter()
                 .any(|p| !truthy(&p["matched_blank_hints"]))
         {
-            let plan = teacher.classify(q)?;
+            let mut plan = teacher.classify(q)?;
+            let omissions = crate::planning::requests::bind(q, &mut plan);
             if !items(&plan["tasks"]).is_empty() {
                 let catalog_ids = q["context_plan"]["catalog_ids"].clone();
                 let mut updated = plan["context_plan"].clone();
@@ -168,6 +169,9 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
                 if db.execute("UPDATE questions SET plan=?,context_plan=? WHERE id=? AND updated_at IS ? AND status='ANSWERING'",
                     params![plan["tasks"].to_string(),updated.to_string(),id,revision])?==0{return Ok(None);}
                 tasks = items(&plan["tasks"]).to_vec();
+                for warning in omissions {
+                    context.event("WARN", &warning)?;
+                }
                 q["context_plan"] = updated;
             }
         }

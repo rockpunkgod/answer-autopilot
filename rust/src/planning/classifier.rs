@@ -384,7 +384,8 @@ impl Planner<'_> {
         let can_scope = continuing.is_none() && !truthy(resend) && !batch(s(&prev["scope"]));
         let individually_located = can_scope && photo_pointer::individual_requests(q, points);
         let clarifying = can_scope && scan.needs_number(q);
-        if clarifying || individually_located && batch(scope) {
+        let pointer_source = q["intent"]["material_source_question_id"].as_i64();
+        if pointer_source.is_some() || clarifying || individually_located && batch(scope) {
             scope = "specific";
         }
         if batch(scope) {
@@ -442,6 +443,7 @@ impl Planner<'_> {
         if batch(scope) && truthy(&q["cleaned_images"]) {
             sources.extend(valid(&prev["source_question_ids"]));
         }
+        sources.extend(pointer_source);
         binding::bind_writing_tasks(
             q,
             &mut tasks,
@@ -622,6 +624,7 @@ impl Planner<'_> {
             sources.extend(associate(&selected(&tasks)));
         }
         gap::complete_option_banks(&mut tasks, catalog, &q["id"]);
+        sources.extend(pointer_source);
         let kind = tasks.first().map_or(kind, |t| s(&t["type"]));
         let missing = !is_writing(kind)
             && kind != "客观题方法"

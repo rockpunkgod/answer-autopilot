@@ -83,6 +83,34 @@ fn numeric(s: &str) -> String {
     DIGITS.find_iter(s).map(|v| v.as_str()).collect()
 }
 
+pub(crate) const STUDENT_MARKS: &str = "在同一 JSON 顶层另给 student_marks 数组，逐项写 {\"number\":印刷题号,\"style\":\"划线/圈出/打点/星标\"}。只记学生在印刷题号或该题选项行上为点题所做的标记，不限笔色。批改的勾叉、划掉答案、订正字母、选择答案的圈涂、正文划词、印刷标点及程序加的编号方框均不算。没有或看不清填 []。";
+
+pub(crate) fn student_marks(looks: &[Value]) -> Vec<Value> {
+    let mut marks = std::collections::BTreeSet::new();
+    for item in looks.iter().flat_map(|v| rows(&v["student_marks"])) {
+        if let Ok(n @ 1..=999) = crate::checked_papers::number(item).trim().parse::<u32>()
+            && let style @ ("划线" | "圈出" | "打点" | "星标") = text(&item["style"])
+        {
+            marks.insert((n, style));
+        }
+    }
+    marks.into_iter().map(|(number, style)| json!({"number":number,"style":style})).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn fs_vision_033_question_marks() {
+    let look = json!({"materials":[{"items":[{"number":"43","mark":"勾"}]}],
+        "student_marks":[{"number":"43","style":"划线"},{"number":44,"style":"圈出"},
+            {"number":45,"style":"打点"},{"number":46,"style":"星标"},
+            {"number":47,"style":"勾"},{"number":48,"style":"订正字母"},{"number":49,"style":"叉"}]});
+    let half = parse(&look.to_string()).unwrap();
+    let actual = student_marks(&[plain_marks(&half), half, json!({"materials":[]})]);
+    assert_eq!(actual, json!([{"number":43,"style":"划线"},{"number":44,"style":"圈出"},
+        {"number":45,"style":"打点"},{"number":46,"style":"星标"}]).as_array().unwrap().clone());
+    assert!(student_marks(&[json!({"marks":[{"number":1,"kind":"字"}]})]).is_empty());
+}
+
 pub fn response_json(content: &str) -> Result<Value, &'static str> {
     let cleaned = content
         .replace("\x60\x60\x60json", "")
@@ -158,6 +186,9 @@ pub fn parse(content: &str) -> Result<Value, &'static str> {
         });
     }
     let mut result = json!({"materials":materials,"note":capped(fallback_string(&value["note"]).trim(),300)});
+    if let Some(marks) = value.get("student_marks") {
+        result["student_marks"] = marks.clone();
+    }
     if invalid > 0 {
         result["mark_warnings"] = json!([format!("看图返回了{invalid}条缺少题号或格式异常的记录，未计入批改；其余题目照常核对，不能据此认定批改已覆盖全图。")]);
     }
@@ -192,6 +223,9 @@ pub fn plain_marks(look: &Value) -> Value {
         json!({"material":m["material"],"items":items})
     }).collect();
     let mut result = json!({"materials":groups,"note":text(&look["note"])});
+    if let Some(marks) = look.get("student_marks") {
+        result["student_marks"] = marks.clone();
+    }
     if let Some(warnings) = look.get("mark_warnings") {
         result["mark_warnings"] = warnings.clone();
     }
