@@ -1295,6 +1295,24 @@
       "evidence_gap": "只验证改判、模块选择和提示内容；装配作答提示处的调用（brain/conversation.rs）需要识别引擎，未单测。"
     },
     {
+      "case_id": "FS-TICKET-039",
+      "domain": "ticket",
+      "title": "回答开头模型自己写了称呼时，首条消息不再重复＠学生名或学生名",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_039_first_message_does_not_repeat_the_student_address",
+      "historical_ref": "AA-065 第 550 单首条发成“＠学生 ＠学生”，第 133–550 单共 22 单首条带重复称呼，合成称呼"
+    },
+    {
+      "case_id": "FS-TICKET-040",
+      "domain": "ticket",
+      "title": "按学生本人的完整结语识别已懂并道谢，引用中的教师文字不算；前后另有求解、作答或批改请求时继续规划，快照后同单补发优先重收",
+      "reproducible_offline": true,
+      "suite": "regression_followup_correction",
+      "test_name": "fs_ticket_040_thanks_after_understanding_is_not_a_follow_up",
+      "historical_ref": "AA-067 带复盘说明的致谢误进追问流程，合成回复与模型替身"
+    },
+    {
       "case_id": "FS-VERIFY-019",
       "domain": "verification",
       "title": "照片文字把两个词连在一起印出时，所引选项仍算在卷面上，不误报缺少选项、不重答；词中间的匹配和字母不符仍报",
@@ -1580,6 +1598,54 @@
       "test_name": "cursor::navigation::diagnostics::not_found_tests::fs_delivery_016_unconfirmed_send_keeps_its_first_screen_and_pending_record",
       "historical_ref": "AA-064 12-07 的 13 次确认失败没有留下画面，只有 5 次能从库内读屏文字推断原因；合成画面",
       "evidence_gap": "“点击后第一屏”由企业微信窗口翻页时记下，点击发送成功后清空上一屏，发送出错后由调度循环触发保存，这三处需要企业微信窗口，未离线执行；测试覆盖保存本身和清空后的行为。"
+    },
+    {
+      "case_id": "FS-READ-042",
+      "domain": "reading",
+      "title": "表情昵称旁有句点或文字时逐段读出：表情按企微画法比对，其余部分单独识别，句点贴着表情也不丢；未知表情或读不出的部分不出昵称",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::emoji_names::tests::fs_read_042_emoji_beside_a_mark_or_text_reads_every_part",
+      "historical_ref": "AA-066 表情与标点相接，使用合成字形"
+    },
+    {
+      "case_id": "FS-READ-043",
+      "domain": "reading",
+      "title": "识别把昵称和绿色“@微信”读成一行（“①.@微信”）时仍按颜色和宽度找到标签，猜出的符号不当昵称，读不出时也给内部标识，不留无发送者的消息",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::bands::tests::fs_read_043_nickname_ocr_glued_to_the_wechat_label_is_still_read",
+      "historical_ref": "AA-066 昵称与微信标签连读导致消息未能归属，使用合成画面"
+    },
+    {
+      "case_id": "FS-READ-044",
+      "domain": "reading",
+      "title": "初读符号允许复识出真名，单独出现的公共标签不能标识学生",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::bands::tests::fs_read_044_badge_only_and_reread",
+      "historical_ref": "AA-066 候选复核，合成昵称图"
+    },
+    {
+      "case_id": "FS-DELIVERY-017",
+      "domain": "delivery",
+      "title": "首段保留纯数字、名单、较长姓名和无正文的标点",
+      "reproducible_offline": true,
+      "suite": "segments",
+      "test_name": "fs_delivery_017_address_boundaries",
+      "historical_ref": "AA-065 候选复核，合成讲解"
+    },
+    {
+      "case_id": "FS-DELIVERY-018",
+      "domain": "delivery",
+      "title": "工作台可继续编辑旧版重复称呼和内部标识工单的后段，已发段和准备发送的草稿仍须完全一致",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_delivery_018_edit_frozen",
+      "historical_ref": "AA-065、AA-066 候选复核，合成账本和工作台请求"
     }
   ]
 }

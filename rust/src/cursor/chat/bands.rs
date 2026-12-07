@@ -2,8 +2,10 @@ use super::{Box4, ChatMessage, Layout, Result, Row, emoji_names, glyphs, region,
 use crate::cursor::fingerprint::{read_name, text_key};
 use answer_vision::photos::resize_pixels;
 use image::{Rgb, RgbImage};
+use regex::Regex;
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 pub(super) fn dhash(im: &RgbImage, size: usize) -> String {
     let gray: Vec<_> = im
@@ -30,6 +32,9 @@ fn name_strip(
     b: Box4,
     ocr: &mut dyn FnMut(&RgbImage) -> Option<Vec<Row>>,
 ) -> String {
+    if im.width() == 0 || im.height() == 0 {
+        return String::new();
+    }
     let c = sub(
         im,
         [
@@ -49,7 +54,7 @@ fn name_strip(
     let mut rows = ocr(&enlarged).unwrap_or_default();
     rows.sort_by_key(|r| r.0[0]);
     let name = glyphs::name(&rows.iter().map(|r| r.1.as_str()).collect::<String>());
-    if !read_name(&name) {
+    if !read_name(&name) || symbol_guess(&name) {
         String::new()
     } else {
         name
@@ -98,32 +103,163 @@ fn recheck_wechat_name(
         .then(|| first.to_string())
 }
 
+// What OCR returns for an emoji is a guessed symbol ("☁", "①"), never a
+// letter, a Han character or a digit. A nickname made only of such guesses and
+// punctuation is not a read name, even where the symbol folds to a digit.
+fn symbol_guess(name: &str) -> bool {
+    static PUNCTUATION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\p{P}\p{Z}\s]$").unwrap());
+    // "①" is numeric to Rust; only letters (Han included) and decimal digits (ASCII or
+    // full-width) are read text.
+    let read = |c: char| c.is_alphabetic() || c.is_ascii_digit() || ('０'..='９').contains(&c);
+    let punctuation = |c: char| PUNCTUATION.is_match(c.encode_utf8(&mut [0; 4]));
+    name.chars().any(|c| !(read(c) || punctuation(c))) && !name.chars().any(read)
+}
+
+fn label_green(p: &Rgb<u8>) -> bool {
+    p[1].saturating_sub(p[0]) > 45 && p[1].saturating_sub(p[2]) > 30
+}
+
+// The green "@微信" label spans about 3.25 times its own height (46 and 45
+// columns at 14 rows in WeCom 5.0).
+const LABEL_SPAN: f32 = 3.25;
+
+// OCR read the nickname and the label as one row ("①.@微信"). The label is the
+// green text that ends the line, but its ClearType edges are not green, so it
+// is found by its size: from its last green column and its height, the first
+// green column near where "@" must start, with a blank gap before it that
+// separates it from the nickname.
+fn green_label_start(region: &RgbImage, background: [u8; 3]) -> Option<u32> {
+    let h = region.height();
+    let green_column = |x: u32| (0..h).any(|y| label_green(region.get_pixel(x, y)));
+    let expected = estimated_label_start(region, label_green)?;
+    let first = (expected.saturating_sub(3)..=(expected + 3).min(region.width() - 1))
+        .find(|&x| green_column(x))?;
+    let blank = |x: u32| (0..h).all(|y| super::contrast(region.get_pixel(x, y).0, background) < 18);
+    (first >= 3
+        && (first.saturating_sub(5)..first)
+            .filter(|&x| blank(x))
+            .count()
+            >= 2)
+        .then_some(first)
+}
+
+fn estimated_label_start(region: &RgbImage, ink: impl Fn(&Rgb<u8>) -> bool) -> Option<u32> {
+    let h = region.height();
+    let green_column = |x: u32| (0..h).any(|y| ink(region.get_pixel(x, y)));
+    let last = (0..region.width()).rev().find(|&x| green_column(x))?;
+    // The height of the last glyph ("信") is the label's height.
+    let tail = last.saturating_sub(6)..=last;
+    let rows: Vec<u32> = (0..h)
+        .filter(|&y| tail.clone().any(|x| ink(region.get_pixel(x, y))))
+        .collect();
+    let height = rows.last()? - rows.first()? + 1;
+    let span = (height as f32 * LABEL_SPAN).round() as u32;
+    (last + 1).checked_sub(span)
+}
+
 // OCR can read the green WeChat label while returning an empty nickname, or
 // only a guessed symbol for it ("☁"). Returns where the green label starts.
-fn wechat_label_x(line: &str, rows: &[Row], region: &RgbImage, bounds: Box4) -> Option<u32> {
+fn wechat_label_x(
+    line: &str,
+    rows: &[Row],
+    region: &RgbImage,
+    bounds: Box4,
+    background: [u8; 3],
+) -> Option<u32> {
     let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
     let guess = compact
         .strip_suffix("@微信")
         .or_else(|| compact.strip_suffix("＠微信"))?;
-    if read_name(guess) {
+    if read_name(guess) && !symbol_guess(guess) {
         return None;
     }
-    let label_start = rows
-        .iter()
-        .filter(|(_, text, score)| {
-            *score >= 0.4 && text.trim_start().starts_with(['@', '＠'])
-        })
-        .map(|(b, _, _)| (b[0] - bounds[0]).max(0) as u32)
-        .min()?;
+    let label_start =
+        label_row_x(rows, bounds).or_else(|| green_label_start(region, background))?;
     region
         .enumerate_pixels()
-        .filter(|(x, _, p)| {
-            *x >= label_start
-                && p[1].saturating_sub(p[0]) > 45
-                && p[1].saturating_sub(p[2]) > 30
-        })
+        .filter(|(x, _, p)| *x >= label_start && label_green(p))
         .map(|(x, _, _)| x)
         .min()
+}
+
+fn label_row_x(rows: &[Row], bounds: Box4) -> Option<u32> {
+    rows.iter()
+        .filter(|(_, text, score)| *score >= 0.4 && text.trim_start().starts_with(['@', '＠']))
+        .map(|(b, _, _)| (b[0] - bounds[0]).max(0) as u32)
+        .min()
+}
+
+// A part of an emoji nickname that is not an emoji ("." in "🌻."), read the way
+// name_strip reads a whole name: padded, enlarged, OCR'd. A mark OCR cannot read
+// is a full stop when it is a small dot on the baseline.
+fn part_text(
+    part: &RgbImage,
+    background: [u8; 3],
+    ocr: &mut dyn FnMut(&RgbImage) -> Option<Vec<Row>>,
+) -> Option<String> {
+    if part.width() == 0 || part.height() == 0 {
+        return None;
+    }
+    let (w, h) = (part.width() + 8, part.height() + 6);
+    let mut strip = RgbImage::from_pixel(w, h, Rgb(background));
+    image::imageops::replace(&mut strip, part, 4, 3);
+    let pixels = resize_pixels(
+        strip.as_raw(),
+        w as usize,
+        h as usize,
+        3,
+        w as usize * 3,
+        h as usize * 3,
+    );
+    let enlarged = RgbImage::from_raw(w * 3, h * 3, pixels)?;
+    let mut rows = ocr(&enlarged).unwrap_or_default();
+    rows.sort_by_key(|r| r.0[0]);
+    let read: String = rows
+        .iter()
+        .filter(|r| r.2 >= 0.5)
+        .flat_map(|r| r.1.chars())
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if !read.is_empty() && !symbol_guess(&read) {
+        return Some(read);
+    }
+    let (mut l, mut t, mut r, mut b) = (part.width(), part.height(), 0, 0);
+    for (x, y, p) in part.enumerate_pixels() {
+        if super::contrast(p.0, background) >= 18 {
+            (l, t, r, b) = (l.min(x), t.min(y), r.max(x), b.max(y));
+        }
+    }
+    let side = part.height();
+    (r >= l
+        && (r - l + 1) * 3 <= side
+        && (b - t + 1) * 3 <= side
+        && b * 3 >= side * 2
+        && (l..=r)
+            .all(|x| (t..=b).any(|y| super::contrast(part.get_pixel(x, y).0, background) >= 18)))
+    .then(|| ".".to_owned())
+}
+
+// Emoji nicknames with other characters ("🌻."): emoji from the templates,
+// the rest read by OCR one stretch at a time.
+fn mixed_wechat_name<'t>(
+    line: &str,
+    rows: &[Row],
+    region: &RgbImage,
+    bounds: Box4,
+    background: [u8; 3],
+    templates: impl FnOnce() -> &'t [emoji_names::Template],
+    ocr: &mut dyn FnMut(&RgbImage) -> Option<Vec<Row>>,
+) -> Option<String> {
+    let label_x = wechat_label_x(line, rows, region, bounds, background)?;
+    let width = label_x.saturating_sub(2);
+    if width < 4 {
+        return None;
+    }
+    let symbols = image::imageops::crop_imm(region, 0, 0, width, region.height()).to_image();
+    emoji_names::read_mixed(&symbols, background, templates(), &mut |part| {
+        part_text(part, background, ocr)
+    })
 }
 
 // Emoji nicknames: read the symbols before the label as the emoji WeCom draws.
@@ -136,7 +272,7 @@ fn emoji_wechat_name<'t>(
     background: [u8; 3],
     templates: impl FnOnce() -> &'t [emoji_names::Template],
 ) -> Option<String> {
-    let label_x = wechat_label_x(line, rows, region, bounds)?;
+    let label_x = wechat_label_x(line, rows, region, bounds, background)?;
     // Leave out the label's anti-aliased left edge.
     let width = label_x.saturating_sub(2);
     if width < 4 {
@@ -154,7 +290,26 @@ fn visual_wechat_name(
     bounds: Box4,
     background: [u8; 3],
 ) -> Option<String> {
-    let label_x = wechat_label_x(line, rows, region, bounds)?;
+    let label_x = wechat_label_x(line, rows, region, bounds, background).or_else(|| {
+        let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        let guess = compact
+            .strip_suffix("@微信")
+            .or_else(|| compact.strip_suffix("＠微信"))?;
+        if read_name(guess) && !symbol_guess(guess) {
+            return None;
+        }
+        // 灰色标签也可能单独成行。优先按识别框排除公共标签；
+        // 只有识别到标签前还有字符时才使用未能拆开的整行。
+        label_row_x(rows, bounds).or_else(|| {
+            let ink = |p: &Rgb<u8>| super::contrast(p.0, background) >= 18;
+            let expected = estimated_label_start(region, ink)?;
+            (!guess.is_empty()
+                && region
+                    .enumerate_pixels()
+                    .any(|(x, _, p)| x < expected.saturating_sub(3) && ink(p)))
+            .then_some(region.width())
+        })
+    })?;
     let (mut left, mut top, mut right, mut bottom) = (label_x, region.height(), 0, 0);
     let mut pixels = 0;
     for (x, y, p) in region.enumerate_pixels().filter(|(x, _, _)| *x < label_x) {
@@ -170,12 +325,61 @@ fn visual_wechat_name(
     if pixels < 20 || right.saturating_sub(left) < 5 || bottom.saturating_sub(top) < 5 {
         return None;
     }
-    let glyph = sub(region, [left as i32, top as i32, right as i32, bottom as i32]);
+    let glyph = sub(
+        region,
+        [left as i32, top as i32, right as i32, bottom as i32],
+    );
     let mut key = Vec::with_capacity(glyph.as_raw().len() + 8);
     key.extend(glyph.width().to_le_bytes());
     key.extend(glyph.height().to_le_bytes());
     key.extend(glyph.as_raw().iter().map(|p| p / 16));
     Some(crate::cursor::fingerprint::visual_sender(&key))
+}
+
+// The sender a nickname line shows, or "" (unattributed) when it cannot be read: OCR's
+// reading of the line, the strip OCR'd again, the emoji WeCom draws, emoji mixed with
+// other characters, and last a visual identity for a WeChat user's line. OCR's guess at
+// an emoji ("①." for an emoji and a full stop) is never a sender: different people's
+// emoji come back as the same guessed symbol.
+#[allow(clippy::too_many_arguments)]
+fn line_sender<'t>(
+    text: &str,
+    inside: &[Row],
+    im: &RgbImage,
+    region: &RgbImage,
+    bounds: Box4,
+    background: [u8; 3],
+    cut: bool,
+    templates: impl Fn() -> &'t [emoji_names::Template],
+    name_ocr: &mut dyn FnMut(&RgbImage) -> Option<Vec<Row>>,
+) -> String {
+    let name = glyphs::name(text);
+    let guessed = symbol_guess(&name);
+    if read_name(&name) && !guessed {
+        if !cut
+            && let Some(checked) = recheck_wechat_name(&name, text, region, background, name_ocr)
+        {
+            return checked;
+        }
+        return name;
+    }
+    if cut {
+        return name_strip(im, bounds, name_ocr);
+    }
+    if let Some(name) = emoji_wechat_name(text, inside, region, bounds, background, &templates)
+        .or_else(|| {
+            mixed_wechat_name(
+                text, inside, region, bounds, background, &templates, name_ocr,
+            )
+        })
+    {
+        return name;
+    }
+    let reread = name_strip(im, bounds, name_ocr);
+    if !reread.is_empty() {
+        return reread;
+    }
+    visual_wechat_name(text, inside, region, bounds, background).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -192,7 +396,10 @@ mod tests {
         for y in 4..16 {
             strip.put_pixel(25, y, green);
         }
-        assert_eq!(visual_wechat_name("@微信", &rows, &strip, bounds, background), None);
+        assert_eq!(
+            visual_wechat_name("@微信", &rows, &strip, bounds, background),
+            None
+        );
 
         // A green symbol must not be mistaken for the start of the green label.
         for y in 4..15 {
@@ -202,12 +409,76 @@ mod tests {
         }
         let visual = visual_wechat_name("@微信", &rows, &strip, bounds, background).unwrap();
         assert!(crate::cursor::fingerprint::is_visual_sender(&visual));
-        assert_eq!(visual_wechat_name("可乐导演@微信", &rows, &strip, bounds, background), None);
+        assert_eq!(
+            visual_wechat_name("可乐导演@微信", &rows, &strip, bounds, background),
+            None
+        );
         strip.put_pixel(7, 7, Rgb([68, 20, 170]));
         assert_ne!(
             visual_wechat_name("@微信", &rows, &strip, bounds, background),
             Some(visual)
         );
+    }
+
+    #[test]
+    fn fs_read_044_badge_only_and_reread() {
+        let bg = [245, 245, 245];
+        let mut strip = RgbImage::from_pixel(60, 20, Rgb(bg));
+        let bounds = [0, 0, 59, 19];
+        for y in 4..16 {
+            for x in 18..57 {
+                strip.put_pixel(x, y, Rgb([90, 90, 90]));
+            }
+        }
+        let badge = [([17, 2, 58, 17], "@微信".to_owned(), 0.95)];
+        let sender = |input: &str, second: &str, cut| {
+            line_sender(
+                input,
+                &badge,
+                &strip,
+                &strip,
+                bounds,
+                bg,
+                cut,
+                || &[],
+                &mut |_| Some(vec![([0, 0, 1, 1], second.to_owned(), 0.95)]),
+            )
+        };
+        for name in ["小甲", "π", "Q", "3", "１２", "A."] {
+            assert_eq!(sender(name, "第二次", false), name);
+        }
+        for cut in [false, true] {
+            assert_eq!(sender("☁", "甲", cut), "甲");
+            assert_eq!(sender("①.@微信", "乙@微信", cut), "乙");
+            assert_eq!(sender("☁", "①.", cut), "");
+        }
+        for input in ["@微信", "①.@微信"] {
+            assert_eq!(sender(input, "①.", false), "");
+        }
+        let glued = [([17, 2, 58, 17], "①.@微信".to_owned(), 0.95)];
+        assert_eq!(
+            visual_wechat_name("①.@微信", &glued, &strip, bounds, bg),
+            None
+        );
+        assert_eq!(
+            name_strip(&strip, bounds, &mut |_| Some(vec![(
+                [0; 4],
+                "①".into(),
+                0.95
+            )])),
+            ""
+        );
+        for (w, h) in [(0, 0), (0, 8), (8, 0)] {
+            let empty = RgbImage::new(w, h);
+            assert_eq!(green_label_start(&empty, bg), None);
+            assert_eq!(part_text(&empty, bg, &mut |_| None), None);
+        }
+        // 两个分开的点被局部 OCR 漏掉时，不能一起折成单句点。
+        let mut dots = RgbImage::from_pixel(4, 20, Rgb(bg));
+        for x in [0, 3] {
+            dots.put_pixel(x, 16, Rgb([90, 90, 90]));
+        }
+        assert_eq!(part_text(&dots, bg, &mut |_| None), None);
     }
 
     // A synthetic emoji: an orange disc with a blue mark, 36x36 like WeCom's.
@@ -223,6 +494,215 @@ mod tests {
             }
         }
         im
+    }
+
+    #[test]
+    fn fs_read_043_nickname_ocr_glued_to_the_wechat_label_is_still_read() {
+        // AA-066: OCR returned "①.@微信" (or ".@微信") as one row for the nickname
+        // an emoji and a full stop, so no row started at the label, the label was never found and
+        // the message was kept without a sender.
+        assert!(symbol_guess("①.") && symbol_guess("☁") && symbol_guess("①"));
+        for name in [
+            "ξ",
+            "学生甲",
+            "1",
+            "123",
+            "１２３",
+            ".",
+            "",
+            "Learner",
+            "小明①",
+        ] {
+            assert!(!symbol_guess(name), "{name}");
+        }
+        let background = [243, 246, 251];
+        let mut strip = RgbImage::from_pixel(110, 44, Rgb(background));
+        for (x, y, p) in symbol().enumerate_pixels() {
+            if p[3] > 0 {
+                strip.put_pixel(4 + x, 4 + y, Rgb([p[0], p[1], p[2]]));
+            }
+        }
+        // A full stop on the baseline touching the emoji's column run.
+        for y in 34..38 {
+            for x in 38..40 {
+                strip.put_pixel(x, y, Rgb([90, 90, 90]));
+            }
+        }
+        // The label: 18 rows high, so about 59 columns wide.
+        let green = Rgb([22, 160, 71]);
+        for y in 14..32 {
+            for x in 46..105 {
+                strip.put_pixel(x, y, green);
+            }
+        }
+        let bounds = [0, 0, 109, 43];
+        let glued = [([2, 10, 106, 34], "①.@微信".to_owned(), 0.94)];
+        assert_eq!(
+            wechat_label_x("①.@微信", &glued, &strip, bounds, background),
+            Some(46)
+        );
+        assert_eq!(
+            wechat_label_x(".@微信", &glued, &strip, bounds, background),
+            Some(46)
+        );
+        // A name OCR really read keeps the old rule: no label search at all.
+        assert_eq!(
+            wechat_label_x("ξ@微信", &glued, &strip, bounds, background),
+            None
+        );
+        let known = [emoji_names::Template::new("🌻".into(), symbol(), true).unwrap()];
+        // The strict reader declines the dotted name instead of dropping the dot.
+        assert_eq!(
+            emoji_wechat_name("①.@微信", &glued, &strip, bounds, background, || &known),
+            None
+        );
+        let mut asked = vec![];
+        let mut ocr = |im: &RgbImage| {
+            asked.push(im.width());
+            Some(vec![([0, 0, 1, 1], ".".to_owned(), 0.9)])
+        };
+        assert_eq!(
+            mixed_wechat_name(
+                "①.@微信",
+                &glued,
+                &strip,
+                bounds,
+                background,
+                || &known,
+                &mut ocr
+            )
+            .as_deref(),
+            Some("🌻.")
+        );
+        assert_eq!(asked.len(), 1);
+        // OCR that cannot read the dot either: a small dot on the baseline is a full stop.
+        let mut blind = |_: &RgbImage| Some(vec![]);
+        assert_eq!(
+            mixed_wechat_name(
+                ".@微信",
+                &glued,
+                &strip,
+                bounds,
+                background,
+                || &known,
+                &mut blind
+            )
+            .as_deref(),
+            Some("🌻.")
+        );
+        // OCR guessing a symbol for the dot is not a reading of it.
+        let mut guess = |_: &RgbImage| Some(vec![([0, 0, 1, 1], "①".to_owned(), 0.9)]);
+        assert_eq!(
+            mixed_wechat_name(
+                ".@微信",
+                &glued,
+                &strip,
+                bounds,
+                background,
+                || &known,
+                &mut guess
+            )
+            .as_deref(),
+            Some("🌻.")
+        );
+        // An unknown emoji still gives the message a sender: the visual identity.
+        let visual = visual_wechat_name("①.@微信", &glued, &strip, bounds, background);
+        assert!(visual.is_some_and(|v| crate::cursor::fingerprint::is_visual_sender(&v)));
+        // Even when the label cannot be told apart (no green at all).
+        let mut grey = strip.clone();
+        for y in 14..32 {
+            for x in 46..105 {
+                grey.put_pixel(x, y, Rgb([120, 120, 120]));
+            }
+        }
+        assert_eq!(
+            wechat_label_x("①.@微信", &glued, &grey, bounds, background),
+            None
+        );
+        assert!(
+            visual_wechat_name("①.@微信", &glued, &grey, bounds, background)
+                .is_some_and(|v| crate::cursor::fingerprint::is_visual_sender(&v))
+        );
+        assert_eq!(
+            visual_wechat_name("学生甲@微信", &glued, &grey, bounds, background),
+            None
+        );
+        // A label far wider than its height (a green nickname ran into it) is not used.
+        let mut wide = strip.clone();
+        for y in 14..32 {
+            for x in 30..46 {
+                wide.put_pixel(x, y, green);
+            }
+        }
+        assert_eq!(green_label_start(&wide, background), None);
+
+        // The whole nickname line, as the chat parser resolves it.
+        let sender = |text: &str, rows: &[Row], strip: &RgbImage, cut: bool, read: Option<&str>| {
+            let mut ocr = |_: &RgbImage| read.map(|t| vec![([0, 0, 1, 1], t.to_owned(), 0.9)]);
+            line_sender(
+                text,
+                rows,
+                strip,
+                strip,
+                bounds,
+                background,
+                cut,
+                || &known,
+                &mut ocr,
+            )
+        };
+        // The AA-066 line: OCR glued the guess to the label and cannot read the dot.
+        assert_eq!(sender("①.@微信", &glued, &strip, false, None), "🌻.");
+        // A full-strip retry can fold the circled glyph to an ordinary digit.
+        let mut retry = |im: &RgbImage| {
+            let value = if im.width() > 100 { "1@微信" } else { "." };
+            Some(vec![([0, 0, 1, 1], value.to_owned(), 0.95)])
+        };
+        for ocr_line in ["①.@微信", ".@微信"] {
+            assert_eq!(
+                line_sender(
+                    ocr_line,
+                    &glued,
+                    &strip,
+                    &strip,
+                    bounds,
+                    background,
+                    false,
+                    || &known,
+                    &mut retry
+                ),
+                "🌻."
+            );
+        }
+        assert_eq!(sender(".@微信", &glued, &strip, false, Some("")), "🌻.");
+        // An unknown emoji on a WeChat line: the visual identity, not the guess.
+        let none: [emoji_names::Template; 0] = [];
+        let mut blind = |_: &RgbImage| None;
+        let unknown = line_sender(
+            "①.@微信",
+            &glued,
+            &strip,
+            &strip,
+            bounds,
+            background,
+            false,
+            || &none,
+            &mut blind,
+        );
+        assert!(
+            crate::cursor::fingerprint::is_visual_sender(&unknown),
+            "{unknown}"
+        );
+        // A guess on a line without the WeChat label, or on a cut line, stays unattributed
+        // as before: different people's emoji come back as the same guessed symbol.
+        let plain = [([2, 10, 40, 34], "☁".to_owned(), 0.6)];
+        assert_eq!(sender("☁", &plain, &grey, false, Some("☁")), "");
+        assert_eq!(sender("①.@微信", &glued, &strip, true, None), "");
+        // A name OCR read is kept as it is; a line it could not read at all is OCR'd
+        // again on its own strip before any emoji reading.
+        let named = [([2, 10, 106, 34], "学生甲@微信".to_owned(), 0.94)];
+        assert_eq!(sender("学生甲@微信", &named, &strip, false, None), "学生甲");
+        assert_eq!(sender("", &plain, &grey, false, Some("学生乙")), "学生乙");
     }
 
     #[test]
@@ -555,28 +1035,17 @@ pub(super) fn read(
         };
         if side == "left" && height <= 30 && !inside.is_empty() && st.name {
             m.kind = "name";
-            m.sender = glyphs::name(&text);
-            if !read_name(&m.sender) {
-                m.sender = name_strip(im, bounds, name_ocr);
-                if m.sender.is_empty() && !m.cut {
-                    let bg = layout.background;
-                    m.sender = emoji_wechat_name(
-                        &text,
-                        &inside,
-                        &region,
-                        bounds,
-                        bg,
-                        emoji_names::templates,
-                    )
-                    .or_else(|| visual_wechat_name(&text, &inside, &region, bounds, bg))
-                    .unwrap_or_default();
-                }
-            } else if !m.cut
-                && let Some(name) =
-                    recheck_wechat_name(&m.sender, &text, &region, layout.background, name_ocr)
-            {
-                m.sender = name;
-            }
+            m.sender = line_sender(
+                &text,
+                &inside,
+                im,
+                &region,
+                bounds,
+                layout.background,
+                m.cut,
+                emoji_names::templates,
+                name_ocr,
+            );
         } else if side == "left"
             && height <= 30
             && inside.is_empty()

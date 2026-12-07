@@ -32,6 +32,92 @@ fn frozen_objective_tasks_preserve_paragraphs_even_with_writing_blocks() {
 }
 
 #[test]
+fn first_message_drops_the_address_the_model_already_wrote() {
+    let first = |prefix: &str, body: &str| {
+        freeze_messages(&[(false, body.to_owned())], prefix, 500).unwrap()[0].clone()
+    };
+    let cases = [
+        ("＠学生甲 没有正文也没关系。", "＠学生甲 没有正文也没关系。"),
+        (
+            "＠学生甲 ＠学生甲 没有正文也没关系。",
+            "＠学生甲 没有正文也没关系。",
+        ),
+        ("@学生甲 没有正文也没关系。", "＠学生甲 没有正文也没关系。"),
+        ("＠学生甲同学，先看骨架。", "＠学生甲 同学，先看骨架。"),
+        ("＠学生甲 同学，先看骨架。", "＠学生甲 同学，先看骨架。"),
+        ("学生甲，这篇想拿高分。", "＠学生甲 这篇想拿高分。"),
+        (
+            "学生甲同学，这篇七选五先扫选项。",
+            "＠学生甲 同学，这篇七选五先扫选项。",
+        ),
+        ("＠学生甲 学生甲，这篇想拿高分。", "＠学生甲 这篇想拿高分。"),
+        ("＠学生甲，这篇想拿高分。", "＠学生甲 这篇想拿高分。"),
+        ("＠学生甲：先看骨架。", "＠学生甲 先看骨架。"),
+        ("＠学生甲，", "＠学生甲 ＠学生甲，"),
+        // Not an address: other names, the name inside the sentence, a bare mention.
+        ("学生乙，这篇想拿高分。", "＠学生甲 学生乙，这篇想拿高分。"),
+        ("＠学生甲乙 你好。", "＠学生甲 ＠学生甲乙 你好。"),
+        ("这篇学生甲，写得不错。", "＠学生甲 这篇学生甲，写得不错。"),
+        ("学生甲说得对。", "＠学生甲 学生甲说得对。"),
+        ("＠学生甲", "＠学生甲 ＠学生甲"),
+        ("学生甲，", "＠学生甲 学生甲，"),
+    ];
+    for (body, want) in cases {
+        assert_eq!(first("＠学生甲 ", body), want, "{body}");
+    }
+    // A one-character or digit name only counts before "同学": "1，2 两题" is content.
+    assert_eq!(
+        first("＠1 ", "1，2 两题都看一下。"),
+        "＠1 1，2 两题都看一下。"
+    );
+    assert_eq!(
+        first("＠1 ", "1同学，你这个理解对了一半。"),
+        "＠1 同学，你这个理解对了一半。"
+    );
+    assert_eq!(
+        first("＠1 ", "＠1 同学，你这个理解对了一半。"),
+        "＠1 同学，你这个理解对了一半。"
+    );
+    assert_eq!(first("＠1 ", "12 个空先分组。"), "＠1 12 个空先分组。");
+    // No prefix, no change; an essay that opens the reply is never touched.
+    assert_eq!(first("", "＠学生甲 没有正文。"), "＠学生甲 没有正文。");
+    assert_eq!(
+        freeze_messages(&[(true, "学生甲，\nDear Amy".into())], "＠学生甲 ", 500).unwrap(),
+        ["＠学生甲 学生甲，\nDear Amy"]
+    );
+    // Only the first message is cleaned.
+    assert_eq!(
+        freeze_messages(
+            &[(false, "先看题。\n＠学生甲 再看选项。".into())],
+            "＠学生甲 ",
+            500
+        )
+        .unwrap(),
+        ["＠学生甲 先看题。", "＠学生甲 再看选项。"]
+    );
+}
+
+#[test]
+fn fs_delivery_017_address_boundaries() {
+    for (prefix, body) in [
+        ("＠１２ ", "１２，１３ 两题一起看。"),
+        ("＠A ", "@A，@B 分别指文中的两人。"),
+        ("＠学生甲 ", "学生甲同学会是这个故事的背景。"),
+        ("＠学生甲 ", "@学生甲同学长，先看这里。"),
+        ("＠甲组 ", "甲组、乙组分别举了一个例子。"),
+        ("＠甲组 ", "＠甲组、＠乙组分别举了一个例子。"),
+        ("＠学生甲 ", "学生甲，……"),
+        ("重点 ", "重点 在末句。"),
+    ] {
+        assert_eq!(
+            freeze_messages(&[(false, body.to_owned())], prefix, 500).unwrap(),
+            [format!("{prefix}{body}")],
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn legacy_paragraphs_and_frozen_messages_use_distinct_limits() {
     assert_eq!(
         segments("😀一二三四。后一段！）结束。", 4),

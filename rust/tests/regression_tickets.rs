@@ -1050,3 +1050,43 @@ fn fs_ticket_038_method_question_is_answered_from_the_module_that_defines_the_me
     let rule = listening.find("内部说法").unwrap();
     assert!(rule > listening.find("听力模块").unwrap());
 }
+
+#[test]
+fn fs_ticket_039_first_message_does_not_repeat_the_student_address() {
+    use answer_autopilot::segments::freeze_messages;
+    // AA-065, ticket 550: the answer model opened with "＠Name " itself, and the reply prefix
+    // added another, so the group saw "＠Name ＠Name …". Tickets 247–543 opened "＠Name Name，…".
+    let blocks = [
+        (
+            false,
+            "＠学生甲 没有正文也没关系，我直接写一篇给你看。\n\n先说这篇怎么排。".to_owned(),
+        ),
+        (
+            true,
+            "Clara took a deep breath.\nToby was not alone.".to_owned(),
+        ),
+        (false, "＠学生甲 最后看结尾。".to_owned()),
+    ];
+    assert_eq!(
+        freeze_messages(&blocks, "＠学生甲 ", 500).unwrap(),
+        [
+            "＠学生甲 没有正文也没关系，我直接写一篇给你看。",
+            "先说这篇怎么排。",
+            "Clara took a deep breath.\nToby was not alone.",
+            "＠学生甲 最后看结尾。",
+        ]
+    );
+    let blocks = [(
+        false,
+        "学生丙同学，这篇七选五先扫选项。\n36 先做。".to_owned(),
+    )];
+    assert_eq!(
+        freeze_messages(&blocks, "＠学生丙 ", 500).unwrap(),
+        ["＠学生丙 同学，这篇七选五先扫选项。", "36 先做。"]
+    );
+    let blocks = [(false, "学生丙，这篇想拿高分，关键在线索。".to_owned())];
+    assert_eq!(
+        freeze_messages(&blocks, "＠学生丙 ", 500).unwrap(),
+        ["＠学生丙 这篇想拿高分，关键在线索。"]
+    );
+}

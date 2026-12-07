@@ -53,6 +53,52 @@ pub fn bare_ack(text: &str) -> bool {
     THANKS.is_match(&FILLER.replace_all(&words, ""))
 }
 
+/// Recognize a complete numbered acknowledgment in the student's own words. Allow a
+/// short account of reading too few lines or missing information before the acknowledgment.
+/// Additional clauses remain for the normal intent classifier to interpret.
+pub fn thanks_after_understanding(reading: &serde_json::Value, words: &str) -> bool {
+    static CLOSING: LazyLock<Regex> = LazyLock::new(|| {
+        let acknowledgment = concat!(
+            r"(?:第\s*)?[\d一二三四五六七八九十]+(?:\s*[空题])?",
+            r"(?:\s*[、和与及]\s*(?:第\s*)?[\d一二三四五六七八九十]+(?:\s*[空题])?)*[，,\s]*",
+            r"(?:我?(?:当时|刚才|之前)?只看了?(?:前|后|最后)(?:面)?[一二两三四五六七八九十\d]+句了?[，,\s]*)?",
+            r"(?:(?:确实)?(?:落下|漏掉|忽略)了?(?:不少|一些)?(?:对应的)?(?:内容|信息|线索)[，,\s]*)?",
+            r"我?(?:现在|已经|这下)?(?:都|完全)?(?:看|听|弄)?(?:懂|明白|理解|清楚|会)了[呀啊啦]?"
+        );
+        let thanks = r"(?:非常)?(?:谢谢|感谢|多谢|谢啦|谢了|thanks?|thank\s+you|thx)(?:老师|您)?";
+        let gap = r"[，,、。.!！\s]*";
+        let end = r"(?:[，,、。.!！~～\s]|\[表情\]|🙏[🏻-🏿]?|😊|\n\s*好的)*";
+        Regex::new(&format!(
+            r"(?i)\A\s*(?:{acknowledgment}{gap}{thanks}|{thanks}{gap}{acknowledgment}){end}\z"
+        ))
+        .unwrap()
+    });
+    let (Some(candidates), Some(skip), Some(explain)) = (
+        reading["candidates"].as_array(),
+        reading["skip"].as_array(),
+        reading["explain"].as_array(),
+    ) else {
+        return false;
+    };
+    !candidates.is_empty()
+        && explain.is_empty()
+        && candidates.iter().all(|n| skip.contains(n))
+        && reading["confirms"].is_null()
+        && reading["part_roles"]
+            .as_object()
+            .is_none_or(|roles| roles.values().all(|role| role == "other"))
+        && [
+            "find_wrong",
+            "asks_meaning",
+            "resend",
+            "writing",
+            "material_study_only",
+        ]
+        .iter()
+        .all(|k| reading[*k] != true)
+        && CLOSING.is_match(words)
+}
+
 pub(crate) fn explicit_request(words: &str, previous: Option<&serde_json::Value>) -> bool {
     static POINT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:老师[，,\s]*)?(?:还有|也看看|再看看)?这(?:一)?(?:道|个)?题[。！!呀呢\s]*$")

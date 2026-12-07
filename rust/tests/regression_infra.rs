@@ -316,3 +316,144 @@ fn fs_infra_004_workbench_local_api_and_lan_sensitive_route_blocking() {
         assert_eq!(err.status, 403, "expected 403 for LAN route {blocked}");
     }
 }
+
+#[test]
+fn fs_delivery_018_edit_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../helpdesk/autopilot");
+    let mut app = Workbench::open(dir.path(), &bundle).unwrap();
+    let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let db = store.connection();
+    app.settings.values["reply_prefix"] = json!("＠{name} ");
+    app.settings.values["max_message_chars"] = json!(500);
+    let health = json!({});
+    let rt = Runtime {
+        moment: DateTime::parse_from_rfc3339("2026-12-01T12:00:00+09:00")
+            .unwrap()
+            .with_timezone(&Utc),
+        pid: 1234,
+        started_at: "2026-12-01T11:00:00+09:00",
+        worker_alive: true,
+        worker_restarts: 0,
+        health: &health,
+    };
+    let mut host = MockHost;
+    // The old duplicate address must remain byte-for-byte fixed, for a sent message
+    // or a prepared draft. Visual senders have no prefix, including in edited replies.
+    for (student, first_body, frozen, done, phase) in [
+        (
+            "学生甲",
+            "＠学生甲 先看骨架。",
+            "＠学生甲 ＠学生甲 先看骨架。",
+            1,
+            None,
+        ),
+        (
+            "学生乙",
+            "学生乙，先看骨架。",
+            "＠学生乙 学生乙，先看骨架。",
+            0,
+            Some("prepared"),
+        ),
+        (
+            "学生丙",
+            "＠学生丙 先看骨架。",
+            "＠学生丙 先看骨架。",
+            1,
+            None,
+        ),
+        (
+            "wx-visual-0123456789abcdef0123456789abcdef",
+            "先看骨架。",
+            "先看骨架。",
+            1,
+            None,
+        ),
+        (
+            "学生丁",
+            "【范文开始】\n学生丁，Dear Amy\n【范文结束】",
+            "＠学生丁 学生丁，Dear Amy",
+            1,
+            None,
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO questions(group_name,student,status,answer,answer_messages,sent_segments) VALUES('组一',?,'SENDING',?,?,?)",
+            rusqlite::params![student, format!("{first_body}\n旧的后段。"), json!([frozen,"旧的后段。"]).to_string(), done],
+        ).unwrap();
+        let id = db.last_insert_rowid();
+        let key = format!("delivery_pending:{id}");
+        let pending = phase.map(|phase| {
+            let body = json!({"kind":"answer","index":0,"phase":phase,"text":frozen});
+            db.execute(
+                "INSERT INTO kv(key,value) VALUES(?,?)",
+                rusqlite::params![key, body.to_string()],
+            )
+            .unwrap();
+            body
+        });
+        let mut save = |answer: String| {
+            app.post(
+                "/api/question/action",
+                &json!({"id":id,"action":"save_answer","answer":answer}),
+                &json!({"id":"local"}),
+                &rt,
+                &mut host,
+            )
+        };
+        let row = || {
+            db.query_row(
+                "SELECT answer_messages,sent_segments,status FROM questions WHERE id=?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        // Changing any fixed text remains forbidden under either formatting policy.
+        let before = row();
+        assert_eq!(
+            save("误改首段。\n新的后段。".into()).err().unwrap().status,
+            400
+        );
+        assert_eq!(row(), before);
+        assert_eq!(
+            save(format!("{first_body}\n新的后段。")).unwrap().status,
+            200
+        );
+        let after = row();
+        assert_eq!(
+            serde_json::from_str::<Value>(&after.0).unwrap(),
+            json!([frozen, "新的后段。"])
+        );
+        assert_eq!(after.1, done);
+        assert_eq!(after.2, "SENDING");
+        if let Some(pending) = pending {
+            let actual: String = db
+                .query_row("SELECT value FROM kv WHERE key=?", [&key], |r| r.get(0))
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&actual).unwrap(), pending);
+            // A prepared draft mismatching its frozen segment cannot be changed.
+            let mut wrong = pending.clone();
+            wrong["text"] = json!("不符的待发草稿。");
+            db.execute(
+                "UPDATE kv SET value=? WHERE key=?",
+                rusqlite::params![wrong.to_string(), key],
+            )
+            .unwrap();
+            assert_eq!(
+                save(format!("{first_body}\n再次修改后段。"))
+                    .err()
+                    .unwrap()
+                    .status,
+                400
+            );
+            assert_eq!(row(), after);
+        }
+    }
+}

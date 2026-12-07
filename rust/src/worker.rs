@@ -270,16 +270,32 @@ pub fn begin(
     let reading = &q["reading"];
     let words_only = !own.is_empty() && own.iter().all(|p| p["kind"] == "text");
     let db = store.connection();
+    // Ticket 562: the local model read a "…空…现在理解了，谢谢老师" reply as a follow-up
+    // and a "收到" went out. The student's own words (not quoted teacher text) that are
+    // only a numbered acknowledgment and thanks are a thank-you whatever the model says.
+    let understood = || {
+        let words = own
+            .iter()
+            .map(|p| p["student_text"].as_str().unwrap_or_else(|| s(&p["text"])))
+            .collect::<Vec<_>>()
+            .join("\n");
+        crate::intake_text::thanks_after_understanding(reading, &words)
+    };
     if words_only && !protected_request
         && (if truthy(reading) {
-            truthy(&reading["ack_only"])
+            truthy(&reading["ack_only"]) || understood()
         } else {
             own.iter().all(|p| bare_ack(s(&p["text"])))
         })
     {
         let intent = json!({"category":7,"label":"致谢或结束","model":if truthy(reading){model.model()}else{"rule"},"action":"IGNORE","reading":reading});
-        if db.execute("UPDATE questions SET status='IGNORED',reason='致谢或结束',intent_result=? WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",params![intent.to_string(),id,revision])?!=0{
+        if db.execute("UPDATE questions SET status='IGNORED',reason='致谢或结束',intent_result=? WHERE id=? AND status='CLASSIFYING' AND updated_at IS ? AND NOT EXISTS(SELECT 1 FROM kv WHERE key='review:'||questions.id)",params![intent.to_string(),id,revision])?!=0{
             event(db,&iso(),"INFO",&format!("{}：{} 只回了“{}”，不是提问，不回复",s(&row["group_name"]),s(&row["student"]),joined(own.iter().map(|p|s(&p["text"])),12)),row)?;
+        } else {
+            // A text supplement queues a review without changing updated_at. Release the
+            // claim so even a review that finds only another thank-you can finish normally.
+            db.execute("UPDATE questions SET status='READY' WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",
+                params![id, revision])?;
         }
         return Ok(IntakeOutcome::Stop);
     }

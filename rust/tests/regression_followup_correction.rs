@@ -38,6 +38,25 @@ const ANSWER: &str =
 /// "answer" for a quote tied to the delivered answer, or "display" for one shown under the
 /// teacher's display name and cut short, which intake cannot tie to that answer.
 fn replay(words: &str, quote: &str, delivered: bool) -> (Value, Value) {
+    replay_with(words, quote, delivered, &RecordedThanks)
+}
+
+fn replay_with(
+    words: &str,
+    quote: &str,
+    delivered: bool,
+    model: &impl LocalModel,
+) -> (Value, Value) {
+    replay_with_supplement(words, quote, delivered, model, &[])
+}
+
+fn replay_with_supplement(
+    words: &str,
+    quote: &str,
+    delivered: bool,
+    model: &impl LocalModel,
+    supplements: &[&str],
+) -> (Value, Value) {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let st = Settings::load(tempfile::tempdir().unwrap().path());
     let db = store.connection();
@@ -62,15 +81,31 @@ fn replay(words: &str, quote: &str, delivered: bool) -> (Value, Value) {
         .unwrap();
     let material = question_context::before_photo_reviews(&store, &row, "助教", 1500).unwrap();
     let mut q = json!({"id":2,"parts":material.parts,"history":material.history,"image_catalog":material.catalog});
-    let _ = worker::begin(
-        &mut store,
-        &st,
-        &mut row,
-        &mut q,
-        &RecordedThanks,
-        at + 121.,
-    )
-    .unwrap();
+    for &text in supplements {
+        use answer_autopilot::intake::{StudentMessage, record_student};
+        let message = StudentMessage {
+            group: "组一",
+            sender: "学生甲",
+            kind: "text",
+            text,
+            fingerprint: text,
+            image_path: None,
+            quoted_json: None,
+        };
+        let (ticket, _) = record_student(
+            store.connection_mut(),
+            &message,
+            true,
+            at + 120.,
+            "2026-01-01T09:22:00+09:00",
+        )
+        .unwrap();
+        assert_eq!(ticket, 2);
+    }
+    let _ = worker::begin(&mut store, &st, &mut row, &mut q, model, at + 121.).unwrap();
+    if !supplements.is_empty() {
+        worker::review::supplement(&mut store, 2, &RecordedThanks).unwrap();
+    }
     let row = rows(store.connection(), "SELECT * FROM questions WHERE id=2", [])
         .unwrap()
         .pop()
@@ -223,4 +258,199 @@ fn fs_ticket_027_stated_correct_answer_is_explained_not_skipped() {
     assert_eq!(mixed["explain"], json!([47]), "{mixed}");
     assert_eq!(mixed["skip"], json!([33]), "{mixed}");
     assert_eq!(mixed["material_study_only"], false);
+}
+
+/// The local model reads the reply as a follow-up and every number in it as understood, as it
+/// did for ticket 562; `explain` keeps those numbers to explain, `other` calls those numbers
+/// not a question, and `flag` sets one reading flag.
+struct UnderstoodThanks {
+    explain: &'static [u64],
+    other: &'static [u64],
+    flag: Option<&'static str>,
+}
+impl LocalModel for UnderstoodThanks {
+    fn model(&self) -> &str {
+        "offline"
+    }
+    fn chat(
+        &self,
+        body: &Value,
+        _: Option<Duration>,
+        _: Option<Duration>,
+    ) -> Result<Value, String> {
+        let response = if body["format"]["properties"]["category"].is_object() {
+            json!({"category":2})
+        } else {
+            let candidates =
+                &body["format"]["properties"]["number_status"]["items"]["properties"]["n"]["enum"];
+            let status = candidates
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| {
+                    let status = match n.as_u64() {
+                        Some(n) if self.explain.contains(&n) => "explain",
+                        Some(n) if self.other.contains(&n) => "not_question",
+                        _ => "skip",
+                    };
+                    json!({"n":n,"status":status})
+                })
+                .collect::<Vec<_>>();
+            let mut r = json!({"number_status":status,"ack_only":false,"writing":false,
+                "find_wrong":false,"knows_result":true,"asks_meaning":false,
+                "material_study_only":false,"draft_requested":false});
+            if let Some(parts) =
+                body["format"]["properties"]["part_roles"]["properties"].as_object()
+            {
+                for id in parts.keys() {
+                    r["part_roles"][id] =
+                        json!({"writing":false,"grammar":false,"refers_to_example":false});
+                }
+            }
+            if let Some(flag) = self.flag {
+                r[flag] = true.into();
+            }
+            r
+        };
+        Ok(json!({"done":true,"message":{"content": response.to_string()}}))
+    }
+}
+
+#[test]
+fn fs_ticket_040_thanks_after_understanding_is_not_a_follow_up() {
+    // AA-067, ticket 562: a "收到" went out for this and it was planned as a follow-up.
+    let skips = UnderstoodThanks {
+        explain: &[],
+        other: &[],
+        flag: None,
+    };
+    for quote in ["", "answer", "display"] {
+        let (_, row) = replay_with("第3空懂了，谢谢老师", quote, true, &skips);
+        assert_eq!(row["status"], "IGNORED", "纯致谢 {quote}");
+        for words in [
+            "第3题求思路，谢谢老师",
+            "第3空懂了，谢谢老师。B篇求思路",
+            "B篇求思路，第3空懂了谢谢老师",
+            "第3空不是很清楚，谢谢老师",
+            "第3空懂了，谢谢老师，我的意思是B篇最后一句",
+        ] {
+            let (q, row) = replay_with(words, quote, true, &skips);
+            assert_ne!(row["status"], "IGNORED", "{words} {quote}");
+            assert_eq!(q["intent"]["action"], "PLAN", "{words} {quote}");
+        }
+    }
+    for (supplements, expected) in [
+        (vec!["第5空为什么选B？"], "COLLECTING"),
+        (vec!["好的", "第5空为什么选B？"], "COLLECTING"),
+        (vec!["好的"], "READY"),
+    ] {
+        let (_, row) =
+            replay_with_supplement("第3空懂了，谢谢老师", "", true, &skips, &supplements);
+        assert_eq!(row["status"], expected, "{supplements:?}");
+    }
+    for words in [
+        "第3题我刚才只看了前三句，忽略了一些线索，现在弄明白了，多谢老师 [表情]",
+        "第3空明白了，感谢老师",
+        "谢谢老师，第3空我现在明白了🙏",
+        "第3空懂了，谢谢老师\n好的",
+        "3懂了 thanks",
+    ] {
+        let (q, row) = replay_with(words, "", true, &skips);
+        assert_eq!(row["status"], "IGNORED", "{words}");
+        assert_eq!(row["reason"], "致谢或结束", "{words}");
+        assert_ne!(row["ack_state"], "DUE", "{words}");
+        assert_eq!(q["reading"]["skip"], json!([3]), "{words}");
+    }
+    // Still a follow-up: a question, doubt or further request left open, no thanks, or a
+    // number the reading keeps to explain.
+    for words in [
+        "3空懂了，谢谢老师，但是第5空还是不懂",
+        "3空懂了，谢谢老师，5空再讲一下",
+        "3空懂了谢谢老师，那5空呢",
+        "3空懂了谢谢老师，为什么5空不能填it",
+        "3空懂了，谢谢老师，麻烦看看5空",
+        "3空懂了，谢谢老师，5空填it对么",
+        "3空懂了，谢谢老师，我问的是第5空",
+        "3空现在理解了",
+        "谢谢老师，我把作文改好了",
+        // Requests and doubts the number reading cannot see (second independent review).
+        "3空懂了，谢谢老师，B篇也讲一下",
+        "3空懂了，谢谢老师，四十一空讲一下",
+        "3空懂了谢谢老师，作文那句帮我看",
+        "3空懂了谢谢老师，作文要批改",
+        "3空懂了谢谢老师，5空不太懂",
+        "3空懂了谢谢老师，5空没太明白",
+        "3空懂了谢谢老师，5填it是不是也对",
+        "3空懂了谢谢老师，5有点疑惑",
+        "3懂了 thanks, why 5 B",
+        "3空不懂了，谢谢老师",
+        "3懂了，谢谢老师，这样对么",
+    ] {
+        let (q, row) = replay_with(words, "", true, &skips);
+        assert_ne!(row["status"], "IGNORED", "{words}");
+        assert_eq!(q["intent"]["action"], "PLAN", "{words}");
+    }
+    // A number the reading keeps to explain, or calls not a question, is not understood.
+    const FIVE: &[u64] = &[5];
+    const NONE: &[u64] = &[];
+    for (words, explain, other) in [
+        ("3空懂了，谢谢老师，5空", FIVE, NONE),
+        ("3空懂了谢谢老师，5我选的C", NONE, FIVE),
+    ] {
+        let (_, row) = replay_with(
+            words,
+            "",
+            true,
+            &UnderstoodThanks {
+                explain,
+                other,
+                flag: None,
+            },
+        );
+        assert_ne!(row["status"], "IGNORED", "{words}");
+    }
+    // The rule on its own: a reply to the marking question, numbers not all understood.
+    let reading = json!({"skip":[3],"explain":[],"candidates":[3],"confirms":null});
+    let thanks = answer_autopilot::intake_text::thanks_after_understanding;
+    assert!(thanks(&reading, "3空懂了，谢谢老师"));
+    let mut answered = reading.clone();
+    answered["confirms"] = "no".into();
+    assert!(!thanks(&answered, "3空懂了，谢谢老师"));
+    let mut resend = reading.clone();
+    resend["resend"] = true.into();
+    assert!(!thanks(&resend, "3空懂了，谢谢老师"));
+    for role in ["general_rule", "writing"] {
+        let mut scoped = reading.clone();
+        scoped["part_roles"] = json!({"20":role});
+        assert!(!thanks(&scoped, "3空懂了，谢谢老师"), "{role}");
+    }
+    let mut open = reading.clone();
+    open["candidates"] = json!([3, 5]);
+    assert!(!thanks(&open, "3空懂了，谢谢老师"));
+    // A number to explain the reading added on its own (a stated answer) is open too.
+    let mut stated = reading.clone();
+    stated["explain"] = json!([47]);
+    assert!(!thanks(&stated, "3空懂了，谢谢老师"));
+    let mut none = reading.clone();
+    none["skip"] = json!([]);
+    none["candidates"] = json!([]);
+    assert!(!thanks(&none, "懂了，谢谢老师"));
+    for flag in [
+        "find_wrong",
+        "asks_meaning",
+        "writing",
+        "material_study_only",
+    ] {
+        let (_, row) = replay_with(
+            "3空懂了，谢谢老师",
+            "",
+            true,
+            &UnderstoodThanks {
+                explain: &[],
+                other: &[],
+                flag: Some(flag),
+            },
+        );
+        assert_ne!(row["status"], "IGNORED", "{flag}");
+    }
 }

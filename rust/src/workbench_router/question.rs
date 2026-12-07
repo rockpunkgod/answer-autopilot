@@ -126,22 +126,39 @@ pub(super) fn action(app: &mut Workbench, body: &Value, rt: &Runtime) -> Result<
                 {
                     return Err(bad("当前段正在等待回读，确认后可以修改后续段落"));
                 }
-                let prefix = app.settings.values["reply_prefix"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .replace("{name}", string(&row, "student"));
-                let parts =
-                    segments::freeze_messages(&segments::writing_blocks(answer), &prefix, max)
-                        .map_err(ApiError::bad)?;
+                let prefix = crate::cursor::delivery::prefix(
+                    app.settings.values["reply_prefix"]
+                        .as_str()
+                        .unwrap_or_default(),
+                    string(&row, "student"),
+                )
+                .map_err(|e| ApiError::bad(e.to_string()))?;
+                let blocks = segments::writing_blocks(answer);
+                let mut parts =
+                    segments::freeze_messages(&blocks, &prefix, max).map_err(ApiError::bad)?;
                 let previous = segments::answer_messages(&row, max)?;
                 let keep = usize::try_from(done).unwrap_or(0) + usize::from(truthy(&pending));
-                if parts.len() < keep
-                    || previous.as_array().is_none_or(|v| {
-                        v.len() < keep || !parts.iter().zip(v).take(keep).all(|(p, v)| v == p)
-                    })
-                    || (truthy(&pending) && pending["text"] != parts[done as usize])
-                {
-                    return Err(bad("已发送或正在输入的段落须保留原文，可以修改后续段落"));
+                let preserves_fixed_text = |parts: &[String]| {
+                    parts.len() >= keep
+                        && previous.as_array().is_some_and(|v| {
+                            v.len() >= keep && parts.iter().zip(v).take(keep).all(|(p, v)| v == p)
+                        })
+                        && (!truthy(&pending)
+                            || parts
+                                .get(done as usize)
+                                .is_some_and(|p| pending["text"] == p.as_str()))
+                };
+                if !preserves_fixed_text(&parts) {
+                    // An old delivery may have frozen a duplicated address. Reproduce
+                    // that freeze for comparison, never replace a fixed message blindly.
+                    if string(&row, "answer_messages").is_empty() {
+                        return Err(bad("已发送或正在输入的段落须保留原文，可以修改后续段落"));
+                    }
+                    parts = segments::freeze_messages_preserving_address(&blocks, &prefix, max)
+                        .map_err(ApiError::bad)?;
+                    if !preserves_fixed_text(&parts) {
+                        return Err(bad("已发送或正在输入的段落须保留原文，可以修改后续段落"));
+                    }
                 }
                 let note = question_review::check_summary(answer, summary, false);
                 tx.execute("UPDATE questions SET answer=?,answer_messages=?,summary=?,check_note=?,updated_at=? WHERE id=?",

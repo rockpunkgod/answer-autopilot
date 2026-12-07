@@ -312,10 +312,92 @@ fn writing_blocks_with(body: &str, feedback: impl Fn(String) -> String) -> Vec<W
     blocks
 }
 
+/// The answer model is told to address the student first and sometimes writes the
+/// address itself ("＠Name …", "Name，…", "Name同学，…"). The first message gets the
+/// reply prefix as well, so drop the model's own copy of that address. The name is
+/// matched exactly and only at the start; nothing is dropped from essays.
+fn without_own_address<'a>(block: &'a str, prefix: &str) -> &'a str {
+    let Some(name) = trim(prefix)
+        .strip_prefix(['@', '＠'])
+        .filter(|s| !s.is_empty())
+    else {
+        return block;
+    };
+    let short = name.chars().count() == 1
+        || name
+            .chars()
+            .all(|c| DECIMAL_DIGIT.is_match(c.encode_utf8(&mut [0; 4])));
+    let separator = |rest: &str| {
+        rest.is_empty()
+            || rest.starts_with(whitespace)
+            || rest.starts_with(['，', ',', '：', ':', '。', '!', '！', '?', '？'])
+    };
+    let classmate = |rest: &str| rest.strip_prefix("同学").is_some_and(separator);
+    let words = |r: &str| r.chars().any(char::is_alphanumeric);
+    let original = trim(block);
+    let mut text = original;
+    loop {
+        let rest = text
+            .strip_prefix(['@', '＠'])
+            .and_then(|t| t.strip_prefix(name));
+        // Only an address with words after it is dropped; "＠Name，" alone stays.
+        match rest.filter(|r| classmate(r.trim_start_matches(whitespace)) || !short && separator(r))
+        {
+            Some(rest) if words(rest) => {
+                // "＠Name，…" leaves no dangling "，" after the reply prefix.
+                let rest = rest.trim_start_matches(whitespace);
+                text = rest
+                    .strip_prefix(['，', ',', '：', ':'])
+                    .unwrap_or(rest)
+                    .trim_start_matches(whitespace);
+            }
+            _ => break,
+        }
+    }
+    if let Some(rest) = text
+        .strip_prefix(name)
+        .map(|r| r.trim_start_matches(whitespace))
+    {
+        // "1，2 两题…" from a student called "1" is content, not an address.
+        if classmate(rest) {
+            text = rest;
+        } else if !short
+            && let Some(after) = rest.strip_prefix(['，', ',', '：', ':'])
+            && words(after)
+        {
+            text = after.trim_start_matches(whitespace);
+        }
+    }
+    if text.len() == original.len() {
+        block
+    } else {
+        text
+    }
+}
+
 pub fn freeze_messages(
     blocks: &[WritingBlock],
     prefix: &str,
     limit: i64,
+) -> Result<Vec<String>, &'static str> {
+    freeze_messages_with_address_policy(blocks, prefix, limit, true)
+}
+
+/// Reproduce a pre-AA-065 freeze only when validating an edit to a delivery
+/// already frozen by an older version. The caller must verify its fixed text.
+pub(crate) fn freeze_messages_preserving_address(
+    blocks: &[WritingBlock],
+    prefix: &str,
+    limit: i64,
+) -> Result<Vec<String>, &'static str> {
+    freeze_messages_with_address_policy(blocks, prefix, limit, false)
+}
+
+fn freeze_messages_with_address_policy(
+    blocks: &[WritingBlock],
+    prefix: &str,
+    limit: i64,
+    clean_address: bool,
 ) -> Result<Vec<String>, &'static str> {
     let limit = usize::try_from(limit)
         .ok()
@@ -333,6 +415,11 @@ pub fn freeze_messages(
     for (essay, block) in parts {
         let prefixed;
         let mut text = if result.is_empty() {
+            let block = if essay || !clean_address {
+                block
+            } else {
+                without_own_address(block, prefix)
+            };
             prefixed = format!("{prefix}{block}");
             prefixed.as_str()
         } else {

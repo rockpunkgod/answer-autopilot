@@ -16,6 +16,10 @@ const LEAD_GAP: f32 = 2.0;
 const MAX_RUNS: usize = 6;
 const MAX_ASPECT_CHANGE: f32 = 1.25;
 const MIN_RUN_INK: u32 = 6;
+// How much closer (in log aspect ratio) a run's proportions must come to the symbol
+// it matches once its baseline columns are left out, for those columns to be a mark
+// of their own rather than part of the symbol.
+const MARK_FIT: f32 = 0.03;
 
 pub(crate) struct Template {
     text: String,
@@ -67,6 +71,18 @@ pub(super) fn read(
     if runs.is_empty() || runs.len() > MAX_RUNS || runs.iter().any(|r| r.2 < MIN_RUN_INK) {
         return None;
     }
+    // A mark touching a symbol ("🌨️." drawn as one run) is a character of its
+    // own when the run is recognised without it and, with it, is either not
+    // recognised or keeps the proportions of what it matched clearly less well;
+    // `read_mixed` reads both. A symbol whose own edge sits on the baseline (a
+    // boot's sole, a boat's hull) keeps its proportions only whole, so it and the
+    // rest of the name are read as before. Only the run a mark came from decides.
+    if runs
+        .iter()
+        .any(|&run| nickname_parts(glyphs, background, run, templates).len() > 1)
+    {
+        return None;
+    }
     let runs: Vec<(u32, u32)> = runs.into_iter().map(|r| (r.0, r.1)).collect();
     // A symbol may contain blank columns (two eyes), and two symbols may touch
     // only through anti-aliasing. Try every grouping of the column runs and
@@ -90,6 +106,185 @@ pub(super) fn read(
         [only] => Some(only.clone()),
         _ => None,
     }
+}
+
+// A full stop or comma can touch the emoji before it through anti-aliasing,
+// so the two form one column run. Columns at either end of a run whose ink
+// lies wholly in the bottom 40% of the line are such a mark: split them off.
+// A round emoji's narrow edge columns are centred, not on the baseline.
+// Returns each run with whether it is such a mark.
+fn split_baseline_marks(
+    view: &RgbImage,
+    bg: [u8; 3],
+    runs: Vec<(u32, u32, u32)>,
+) -> Vec<(u32, u32, bool)> {
+    let h = view.height();
+    let low = |x: u32| {
+        let mut ink = (0..h).filter(|&y| contrast(view.get_pixel(x, y).0, bg) >= INK);
+        ink.next().is_some_and(|top| top * 5 >= h * 3)
+    };
+    let mut out = vec![];
+    for (left, right, _) in runs {
+        let (mut l, mut r) = (left, right);
+        while l < r && low(l) {
+            l += 1;
+        }
+        while r > l && low(r) {
+            r -= 1;
+        }
+        if l == r && low(l) {
+            out.push((left, right, true));
+            continue;
+        }
+        if l > left {
+            out.push((left, l - 1, true));
+        }
+        out.push((l, r, false));
+        if r < right {
+            out.push((r + 1, right, true));
+        }
+    }
+    out
+}
+
+// 严格读取和混排读取必须对同一段保留相同的字形边界。
+fn nickname_parts(
+    view: &RgbImage,
+    bg: [u8; 3],
+    run: (u32, u32, u32),
+    templates: &[Template],
+) -> Vec<(u32, u32, bool)> {
+    let parts = split_baseline_marks(view, bg, vec![run]);
+    if parts.len() == 1 {
+        return parts;
+    }
+    let misfit = |l: u32, r: u32| {
+        let b = ink_box(view, bg, l, r)?;
+        let c = templates[identify_best(view, bg, b, templates)?].content;
+        let seen = (b[2] - b[0] + 1) as f32 / (b[3] - b[1] + 1) as f32;
+        let drawn = (c[2] - c[0] + 1) as f32 / (c[3] - c[1] + 1) as f32;
+        Some((seen / drawn).ln().abs())
+    };
+    if parts.iter().filter(|p| !p.2).any(|p| {
+        misfit(p.0, p.1).is_some_and(|trimmed| {
+            misfit(run.0, run.1).is_none_or(|whole| trimmed + MARK_FIT < whole)
+        })
+    }) {
+        parts
+    } else {
+        vec![(run.0, run.1, false)]
+    }
+}
+
+const MAX_MIXED_RUNS: usize = 12;
+const MAX_EMOJI_RUNS: usize = 4;
+
+#[derive(Clone, PartialEq)]
+enum Part {
+    Emoji(String),
+    Other(usize),
+}
+
+/// Nicknames that mix emoji with marks or text OCR can read ("🌨️.", "。🌨️",
+/// "小🌨️"). Each emoji is read from the templates under the same rules as
+/// `read`; every other stretch is passed to `text` as its own crop, and the
+/// nickname is returned only if each of those reads. At least one emoji must
+/// be read, and the reading that covers the most columns as emoji must be the
+/// only one.
+pub(super) fn read_mixed(
+    glyphs: &RgbImage,
+    background: [u8; 3],
+    templates: &[Template],
+    text: &mut dyn FnMut(&RgbImage) -> Option<String>,
+) -> Option<String> {
+    if templates.is_empty() {
+        return None;
+    }
+    let raw = runs(glyphs, background);
+    if raw.len() > MAX_MIXED_RUNS {
+        return None;
+    }
+    let split: Vec<_> = raw
+        .into_iter()
+        .flat_map(|run| nickname_parts(glyphs, background, run, templates))
+        .collect();
+    let n = split.len();
+    if n == 0 || n > MAX_MIXED_RUNS {
+        return None;
+    }
+    let runs: Vec<(u32, u32)> = split.iter().map(|r| (r.0, r.1)).collect();
+    // Emoji fill the line's height, and never take in a mark split off them.
+    let tall = |s: usize, e: usize| {
+        if split[s..=e].iter().any(|r| r.2) {
+            return None;
+        }
+        ink_box(glyphs, background, runs[s].0, runs[e].1)
+            .filter(|b| (b[3] - b[1] + 1) * 2 >= glyphs.height())
+    };
+    let mut memo: Vec<Vec<Option<Option<String>>>> = vec![vec![None; n]; n];
+    // best[i]: emoji-covered runs, the parts, and whether another reading of
+    // runs i.. covers as many runs with different parts.
+    let mut best: Vec<(usize, Vec<Part>, bool)> = vec![(0, vec![], false); n + 1];
+    for i in (0..n).rev() {
+        let mut options = vec![(
+            best[i + 1].0,
+            [vec![Part::Other(i)], best[i + 1].1.clone()].concat(),
+            best[i + 1].2,
+        )];
+        for e in i..n.min(i + MAX_EMOJI_RUNS) {
+            let symbol = memo[i][e]
+                .get_or_insert_with(|| {
+                    tall(i, e).and_then(|b| identify(glyphs, background, b, templates))
+                })
+                .clone();
+            if let Some(symbol) = symbol {
+                options.push((
+                    best[e + 1].0 + e - i + 1,
+                    [vec![Part::Emoji(symbol)], best[e + 1].1.clone()].concat(),
+                    best[e + 1].2,
+                ));
+            }
+        }
+        let top = options.iter().map(|o| o.0).max().unwrap_or(0);
+        let mut kept = options.into_iter().filter(|o| o.0 == top);
+        let mut chosen = kept.next()?;
+        for other in kept {
+            chosen.2 |= other.1 != chosen.1 || other.2;
+        }
+        best[i] = chosen;
+    }
+    let (covered, parts, ambiguous) = best.swap_remove(0);
+    if covered == 0 || ambiguous {
+        return None;
+    }
+    let mut name = String::new();
+    let mut k = 0;
+    while k < parts.len() {
+        match &parts[k] {
+            Part::Emoji(symbol) => {
+                name.push_str(symbol);
+                k += 1;
+            }
+            Part::Other(first) => {
+                let mut last = *first;
+                while let Some(Part::Other(next)) = parts.get(k + 1) {
+                    last = *next;
+                    k += 1;
+                }
+                let (left, right) = (runs[*first].0, runs[last].1);
+                let crop =
+                    image::imageops::crop_imm(glyphs, left, 0, right - left + 1, glyphs.height())
+                        .to_image();
+                let other = text(&crop)?;
+                if other.trim().is_empty() {
+                    return None;
+                }
+                name.push_str(&other);
+                k += 1;
+            }
+        }
+    }
+    Some(name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,14 +402,23 @@ fn over(prem: &[u8], bg: [u8; 3]) -> [f32; 3] {
 
 // Returns the symbol text when one template is clearly closest.
 fn identify(view: &RgbImage, bg: [u8; 3], b: [u32; 4], templates: &[Template]) -> Option<String> {
+    identify_best(view, bg, b, templates).map(|i| templates[i].text.clone())
+}
+
+// The template of the symbol in `b`, when one symbol is clearly closest.
+fn identify_best(
+    view: &RgbImage,
+    bg: [u8; 3],
+    b: [u32; 4],
+    templates: &[Template],
+) -> Option<usize> {
     let fine = ranked(view, bg, b, templates);
     let (d1, best) = *fine.first()?;
     let d2 = fine
         .iter()
         .find(|(_, i)| templates[*i].text != templates[best].text)
         .map_or(f32::INFINITY, |r| r.0);
-    (d1 <= MAX_DISTANCE && d2 >= d1 * LEAD_RATIO && d2 - d1 >= LEAD_GAP)
-        .then(|| templates[best].text.clone())
+    (d1 <= MAX_DISTANCE && d2 >= d1 * LEAD_RATIO && d2 - d1 >= LEAD_GAP).then_some(best)
 }
 
 #[cfg(test)]
@@ -506,6 +710,132 @@ mod tests {
         assert_eq!(read(&dotted, BG, &templates), None);
         // No templates available (no WeCom, no font).
         assert_eq!(read(&line(&[&snow], 22, 0.0), BG, &[]), None);
+    }
+
+    #[test]
+    fn fs_read_042_emoji_beside_a_mark_or_text_reads_every_part() {
+        let (templates, snow, sun) = set();
+        // AA-066: an emoji and a full stop touching its edge, so the two
+        // are one column run. The emoji alone is not enough for `read`.
+        let mut dotted = line(&[&snow], 22, 0.0);
+        let edge = runs(&dotted, BG)[0].1 + 1;
+        for x in edge..edge + 2 {
+            for y in 23..26 {
+                dotted.put_pixel(x, y, image::Rgb([90, 90, 90]));
+            }
+        }
+        assert_eq!(runs(&dotted, BG).len(), 1);
+        assert_eq!(read(&dotted, BG, &templates), None);
+        let mut seen = vec![];
+        let mut dot = |part: &RgbImage| {
+            seen.push(part.width());
+            Some(".".to_owned())
+        };
+        assert_eq!(
+            read_mixed(&dotted, BG, &templates, &mut dot).as_deref(),
+            Some("🌨\u{fe0f}.")
+        );
+        // Only the mark was passed on to be read, not the emoji.
+        assert_eq!(seen, [2]);
+        // Text before and between emoji: each stretch is read on its own.
+        let mut view = line(&[&sun, &snow], 22, 0.0);
+        let mut wide = RgbImage::from_pixel(view.width() + 20, view.height(), image::Rgb(BG));
+        image::imageops::replace(&mut wide, &view, 20, 0);
+        for y in 6..26 {
+            for x in 4..16 {
+                wide.put_pixel(x, y, image::Rgb([70, 70, 70]));
+            }
+        }
+        view = wide;
+        let mut han = |part: &RgbImage| (part.width() == 12).then(|| "小".to_owned());
+        assert_eq!(
+            read_mixed(&view, BG, &templates, &mut han).as_deref(),
+            Some("小🌞🌨\u{fe0f}")
+        );
+        // A part that cannot be read, an unknown emoji, or no emoji at all: no name.
+        assert_eq!(read_mixed(&dotted, BG, &templates, &mut |_| None), None);
+        assert_eq!(
+            read_mixed(&dotted, BG, &templates, &mut |_| Some(String::new())),
+            None
+        );
+        let heart = disc([230, 40, 120], [255, 255, 255], (14, 14));
+        let mut unknown = line(&[&heart], 22, 0.0);
+        for x in edge..edge + 2 {
+            for y in 23..26 {
+                unknown.put_pixel(x, y, image::Rgb([90, 90, 90]));
+            }
+        }
+        assert_eq!(
+            read_mixed(&unknown, BG, &templates, &mut |_| Some("?".into())),
+            None
+        );
+        let mut text_only = RgbImage::from_pixel(30, 30, image::Rgb(BG));
+        for y in 6..26 {
+            for x in 4..16 {
+                text_only.put_pixel(x, y, image::Rgb([70, 70, 70]));
+            }
+        }
+        assert_eq!(
+            read_mixed(&text_only, BG, &templates, &mut |_| Some("小".into())),
+            None
+        );
+        assert_eq!(
+            read_mixed(&dotted, BG, &[], &mut |_| Some(".".into())),
+            None
+        );
+        // A round emoji's narrow edge columns are not split off as marks.
+        let round = line(&[&snow], 22, 0.25);
+        let split = split_baseline_marks(&round, BG, runs(&round, BG));
+        assert!(split.len() == 1 && !split[0].2, "{split:?}");
+        // A symbol whose own edge sits on the baseline is still read whole:
+        // without that edge it is not recognised, so the edge is not a mark.
+        // A boot: a tall shaft on the right, its sole reaching left on the baseline.
+        let mut boot = RgbaImage::from_pixel(36, 36, Rgba([0, 0, 0, 0]));
+        for (x, y, p) in boot.enumerate_pixels_mut() {
+            if x >= 18 && y >= 2 || y >= 29 {
+                *p = Rgba([120, 80, 40, 255]);
+            }
+            if (22..30).contains(&x) && (6..12).contains(&y) {
+                *p = Rgba([200, 200, 200, 255]);
+            }
+        }
+        let shoe = vec![template("🥾", boot.clone())];
+        let drawn = line(&[&boot], 22, 0.0);
+        assert!(
+            split_baseline_marks(&drawn, BG, runs(&drawn, BG))
+                .iter()
+                .any(|r| r.2)
+        );
+        assert_eq!(read(&drawn, BG, &shoe).as_deref(), Some("🥾"));
+        // Even when the boot without its sole looks like another known symbol, the
+        // boot is recognised whole, so neither it nor an emoji before it is handed
+        // to the mixed reading (which would read the sole as a full stop).
+        let mut shaft = boot.clone();
+        for (x, _, p) in shaft.enumerate_pixels_mut() {
+            if x < 18 {
+                *p = Rgba([0, 0, 0, 0]);
+            }
+        }
+        let boots = vec![template("🥾", boot.clone()), template("👢", shaft.clone())];
+        assert_eq!(read(&drawn, BG, &boots).as_deref(), Some("🥾"));
+        // 末尾另有句点，必须走混排路径；识别时仍保留整只鞋。
+        let mut dotted_boot = drawn.clone();
+        let dot_x = runs(&dotted_boot, BG)[0].1 + 3;
+        for y in 24..26 {
+            dotted_boot.put_pixel(dot_x, y, image::Rgb([90, 90, 90]));
+        }
+        assert_eq!(read(&dotted_boot, BG, &boots), None);
+        assert_eq!(
+            read_mixed(&dotted_boot, BG, &boots, &mut |crop| (crop.width() == 1)
+                .then(|| ".".to_owned()))
+            .as_deref(),
+            Some("🥾.")
+        );
+        let (mut all, _, sun) = set();
+        all.push(template("🥾", boot.clone()));
+        all.push(template("👢", shaft));
+        let pair = line(&[&sun, &boot], 22, 0.0);
+        assert_eq!(read(&pair, BG, &all).as_deref(), Some("🌞🥾"));
     }
 
     #[test]
