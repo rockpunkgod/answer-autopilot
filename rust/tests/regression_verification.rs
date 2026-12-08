@@ -756,3 +756,41 @@ fn fs_verify_023_private_conflicts() {
         });
     }
 }
+
+#[test]
+fn fs_verify_024_correction_chapter() {
+    with_review(|ctx| {
+        for (index, total, prefix) in [
+            (1, 1, ""),
+            (1, 2, "第一篇"),
+            (2, 2, "第二篇"),
+            (10, 11, "第十篇"),
+            (11, 11, "第11篇"),
+        ] {
+            let review = Review {
+                index,
+                total,
+                ..*ctx
+            };
+            for (vote, expected) in [
+                (
+                    json!(["A", "原句强调时间顺序"]),
+                    "第2题你订正的是 C，我上面讲的是 A。我又对着原文看了一遍，还是 A 更说得通：原句强调时间顺序。如果老师讲的是 C，可以拿这题去问问老师，看看是哪里理解不一样。",
+                ),
+                (
+                    json!(null),
+                    "第2题你订正的是 C，我上面是按 A 讲的。这题我拿不太准，你把这段原文和 C、A 两个选项拿去问问老师，以老师讲的为准。",
+                ),
+            ] {
+                let task = json!({"_paper_conflicts":{"2":{"mark":"C","vote":vote}}});
+                let mut body = "这题选 A。".to_owned();
+                verdict::explain_paper_conflicts(&review, &mut body, "2 A", &task).unwrap();
+                assert_eq!(body, format!("这题选 A。\n\n{prefix}{expected}"));
+                assert_eq!(
+                    warning(&review),
+                    format!("答案核对：已向学生说明与订正不同：{prefix}第2题（订正 C，讲 A）")
+                );
+            }
+        }
+    });
+}

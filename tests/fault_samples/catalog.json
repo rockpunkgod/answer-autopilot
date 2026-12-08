@@ -1358,6 +1358,15 @@
       "historical_ref": "AA-079 生产只读核对：568、577 单未说明订正，合成触发边界"
     },
     {
+      "case_id": "FS-VERIFY-024",
+      "domain": "verification",
+      "title": "多篇工单的订正说明及告警包含篇序，单篇文案保持一致",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_024_correction_chapter",
+      "historical_ref": "AA-079 合成重复题号的多篇讲解与两种订正说明"
+    },
+    {
       "case_id": "FS-READ-033",
       "domain": "reading",
       "title": "选群时跳过当前打开的会话所在行：刚点开的是别的群，就不再点它",

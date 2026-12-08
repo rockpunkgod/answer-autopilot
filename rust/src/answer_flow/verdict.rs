@@ -42,6 +42,13 @@ fn student_reason(vote: &Value) -> Option<&str> {
 }
 pub fn explain_paper_conflicts(ctx: &Review, body: &mut String, summary: &str, t: &Value) -> Result<()> {
     let answers = summary_answers(summary, false);
+    let chapter = if ctx.total > 1 {
+        let ordinals = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
+        let ordinal = ordinals.get(ctx.index.saturating_sub(1)).map_or_else(|| ctx.index.to_string(), |s| s.to_string());
+        format!("第{ordinal}篇")
+    } else {
+        String::new()
+    };
     let mut disclosed = Vec::new();
     let mut notes = Vec::new();
     for n in number_keys(&t["_paper_conflicts"]) {
@@ -61,13 +68,13 @@ pub fn explain_paper_conflicts(ctx: &Review, body: &mut String, summary: &str, t
             } else {
                 ("，理由就是上面讲的那几句。".to_owned(), "拿这题去")
             };
-            format!("第{n}题你订正的是 {mark}，我上面讲的是 {answer}。我又对着原文看了一遍，还是 {answer} 更说得通{explanation}如果老师讲的是 {mark}，可以{ask}问问老师，看看是哪里理解不一样。")
+            format!("{chapter}第{n}题你订正的是 {mark}，我上面讲的是 {answer}。我又对着原文看了一遍，还是 {answer} 更说得通{explanation}如果老师讲的是 {mark}，可以{ask}问问老师，看看是哪里理解不一样。")
         } else {
-            format!("第{n}题你订正的是 {mark}，我上面是按 {answer} 讲的。这题我拿不太准，你把这段原文和 {mark}、{answer} 两个选项拿去问问老师，以老师讲的为准。")
+            format!("{chapter}第{n}题你订正的是 {mark}，我上面是按 {answer} 讲的。这题我拿不太准，你把这段原文和 {mark}、{answer} 两个选项拿去问问老师，以老师讲的为准。")
         };
         if !body.contains(&note) {
             notes.push(note);
-            disclosed.push(format!("第{n}题（订正 {mark}，讲 {answer}）"));
+            disclosed.push(format!("{chapter}第{n}题（订正 {mark}，讲 {answer}）"));
         }
     }
     if notes.is_empty() { return Ok(()); }
