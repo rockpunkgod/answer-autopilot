@@ -15,6 +15,84 @@ fn item(v: &Value, material: usize, n: i32) -> &Value {
 }
 
 #[test]
+fn review_row_cases() {
+    let Some(path) = std::env::var_os("AA_ROW_CASES") else {
+        return;
+    };
+    let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let grades = |v: &Value| {
+        let mut map = BTreeMap::<String, Vec<[String; 2]>>::new();
+        for ((m, _), r) in items(v) {
+            map.entry(format!("{m}/{}", number(r))).or_default().push([
+                text(&r["mark"]).to_owned(),
+                text(&r["correction"]).to_owned(),
+            ]);
+        }
+        map
+    };
+    let mut counts = BTreeMap::new();
+    let mut failures = Vec::new();
+    for case in cases {
+        let rows = serde_json::from_value::<Vec<Row>>(case["rows"].clone()).unwrap();
+        let boxes = serde_json::from_value::<Vec<BoxRect>>(case["boxes"].clone()).unwrap();
+        let shapes: Vec<_> = case["shapes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| match text(s).split('(').next().unwrap() {
+                "Tick" => Shape::Tick(0., 0.),
+                "Stroke" => Shape::Stroke,
+                "Patch" => Shape::Patch,
+                "Other" => Shape::Other,
+                s => panic!("unknown shape {s}"),
+            })
+            .collect();
+        let mut v = case["record"].clone();
+        let mut expected = grades(&v);
+        let plans = assignments(&v, &rows, &boxes, &shapes);
+        apply(&mut v, plans);
+        let outcome = grades(&v);
+        let kind = if case["expect"]["same"] == true {
+            "same"
+        } else if case["expect"]["either"] == true {
+            "either"
+        } else {
+            for (key, grade) in case["expect"]["changes"].as_object().unwrap() {
+                let grade: [String; 2] = serde_json::from_value(grade.clone()).unwrap();
+                let values = expected
+                    .entry(key.clone())
+                    .or_insert_with(|| vec![grade.clone()]);
+                values.fill(grade);
+            }
+            "changes"
+        };
+        let ok = kind == "either" || outcome == expected;
+        let tally = counts.entry(kind).or_insert((0, 0));
+        tally.0 += usize::from(ok);
+        tally.1 += 1;
+        if !ok {
+            for key in expected
+                .keys()
+                .chain(outcome.keys())
+                .collect::<BTreeSet<_>>()
+            {
+                if expected.get(key) != outcome.get(key) {
+                    eprintln!(
+                        "{} {kind} {key}: expected {:?}, got {:?}",
+                        text(&case["case"]),
+                        expected.get(key),
+                        outcome.get(key)
+                    );
+                }
+            }
+            failures.push(case["case"].clone());
+        }
+    }
+    eprintln!("{counts:?}");
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn fs_vision_036_stem_margin() {
     let lines = [
         row([185, 1165, 620, 1200], "13. Why was the gate closed?"),
@@ -167,7 +245,7 @@ fn fs_vision_037_cloze_mark_groups() {
         .find(|(_, s, _)| s.starts_with("④"))
         .unwrap();
     cell.1 = "42. A. purple".into();
-    assert!(layout::owner(boxes[0], &layout::lines(&lines)).is_none());
+    assert!(layout::owner(boxes[0], &layout::lines(&lines), &lines).is_none());
 }
 
 #[test]
@@ -230,4 +308,196 @@ fn fs_vision_036_verified_rows_excluded_from_assignments() {
         assert_eq!(item(&v, 0, 16)["correction"], "B");
         assert_eq!(item(&v, 0, 16)["ids"], json!([2]));
     }
+}
+
+fn unanswered(numbers: &[i32], kind: &str) -> Value {
+    let items: Vec<_> = numbers
+        .iter()
+        .map(|n| json!({"number":n,"mark":"未批改","student":"B","ids":[]}))
+        .collect();
+    json!({"materials":[{"type":kind,"items":items}]})
+}
+
+#[test]
+fn fs_vision_036_numbered_examples_and_word_answers() {
+    let boxes = [[320, 100, 365, 143]];
+    let mut v = unanswered(&[3, 4], "阅读理解");
+    let example = [row(
+        [30, 100, 310, 140],
+        "3. Beyond the ridge stood a quiet village.",
+    )];
+    assert!(assignments(&v, &example, &boxes, &[Shape::Other]).is_empty());
+    let question = [row([30, 100, 310, 140], "3. Which path led home?")];
+    assert_eq!(assignments(&v, &question, &boxes, &[Shape::Other]).len(), 1);
+    for r in v["materials"][0]["items"].as_array_mut().unwrap() {
+        r["student"] = "north".into();
+    }
+    assert!(assignments(&v, &question, &boxes, &[Shape::Other]).is_empty());
+    v["materials"][0]["type"] = "语法填空".into();
+    assert!(assignments(&v, &question, &boxes, &[Shape::Other]).is_empty());
+}
+
+#[test]
+fn fs_vision_036_word_material_cannot_supply_missing_choice_items() {
+    // Numbered vocabulary examples can themselves contain a question or a blank.
+    // Missing item numbers must not be filled in from a word-answer material.
+    let lines = [
+        row([30, 100, 310, 140], "3. So bright was the moon that we could see ____"),
+        row([30, 240, 310, 280], "5. How peaceful the forest looks! ____"),
+    ];
+    let boxes = [[120, 111, 190, 147], [320, 240, 365, 280]];
+    // Deliberately use Other: the material gate must work even if the ink
+    // classifier did not recognize the underline or annotation.
+    let shapes = [Shape::Other; 2];
+    for kind in ["阅读理解", "其他"] {
+        let mut v = unanswered(&[4, 6], kind);
+        let plans = assignments(&v, &lines, &boxes, &shapes);
+        assert_eq!(plans.iter().map(|p| p.number).collect::<Vec<_>>(), [3, 5]);
+        for r in v["materials"][0]["items"].as_array_mut().unwrap() {
+            r["student"] = "lantern".into();
+        }
+        let before = v.clone();
+        assert!(assignments(&v, &lines, &boxes, &shapes).is_empty());
+        check(&mut v, &lines, &boxes, &shapes);
+        assert_eq!(v, before);
+    }
+}
+
+#[test]
+fn fs_vision_036_stroke_and_patch_are_not_corrections() {
+    let lines = [
+        row([30, 100, 310, 140], "3. Which path reached the lake?"),
+        row([30, 240, 310, 280], "5. Why did the lights go out?"),
+    ];
+    // Both boxes fit the row owner's geometry; only the shape rules exclude them.
+    let boxes = [[115, 104, 185, 138], [320, 240, 365, 280]];
+    let mut v = unanswered(&[3, 4, 5], "阅读理解");
+    extend(at_mut(&mut v, (0, 1)), &json!({"mark":"错","correction":"D","ids":[2]}));
+    let plans = assignments(&v, &lines, &boxes, &[Shape::Other; 2]);
+    assert_eq!(plans.iter().map(|p| p.number).collect::<Vec<_>>(), [3, 5]);
+    let before = v.clone();
+    let shapes = [Shape::Stroke, Shape::Patch];
+    assert!(assignments(&v, &lines, &boxes, &shapes).is_empty());
+    check(&mut v, &lines, &boxes, &shapes);
+    assert_eq!(v, before);
+}
+
+#[test]
+fn fs_vision_036_columns_and_continuations() {
+    let mut v = unanswered(&[8, 24], "阅读理解");
+    let left = row([20, 200, 330, 240], "8. Why did the bell ring?");
+    let right = [350, 200, 520, 240];
+    let boxes = [[375, 202, 411, 240]];
+    let lines = [left.clone(), row(right, "and continued past the river")];
+    assert!(assignments(&v, &lines, &boxes, &[Shape::Other]).is_empty());
+    let lines = [left, row(right, "24. When was it delivered?")];
+    check(&mut v, &lines, &boxes, &[Shape::Other]);
+    assert_eq!(item(&v, 0, 24)["mark"], "错");
+    assert_eq!(item(&v, 0, 8)["mark"], "未批改");
+}
+
+#[test]
+fn fs_vision_036_red_annotations() {
+    let v = unanswered(&[7], "阅读理解");
+    let lines = [row([30, 200, 320, 240], "7. Who found the key?")];
+    let notes = [
+        [329, 203, 352, 238],
+        [363, 202, 385, 236],
+        [397, 205, 420, 237],
+    ];
+    for b in notes {
+        assert_eq!(assignments(&v, &lines, &[b], &[Shape::Other]).len(), 1);
+    }
+    assert!(assignments(&v, &lines, &notes, &[Shape::Other; 3]).is_empty());
+}
+
+#[test]
+fn fs_vision_036_oversized_marks() {
+    let mut v = unanswered(&[7], "阅读理解");
+    let lines = [row([30, 200, 320, 240], "7. Who found the key?")];
+    for b in [[331, 158, 425, 280], [325, 205, 441, 226]] {
+        assert!(assignments(&v, &lines, &[b], &[Shape::Other]).is_empty());
+    }
+    // Even touching fragments of a large pen mark can be an ordinary check.
+    // The bounds alone cannot overturn the existing grade for this same row.
+    extend(at_mut(&mut v, (0, 0)), &json!({"mark":"对","ids":[1,2,3]}));
+    let before = v.clone();
+    check(
+        &mut v,
+        &lines,
+        &[
+            [312, 185, 378, 251],
+            [351, 229, 370, 253],
+            [355, 259, 368, 272],
+        ],
+        &[Shape::Other; 3],
+    );
+    assert_eq!(v, before);
+}
+
+#[test]
+fn fs_vision_036_previous_option_or_body_line() {
+    let v = unanswered(&[7], "阅读理解");
+    let stem = row([30, 100, 340, 140], "7. Which map was missing?");
+    let boxes = [[255, 79, 293, 127]];
+    assert_eq!(
+        assignments(&v, std::slice::from_ref(&stem), &boxes, &[Shape::Other]).len(),
+        1
+    );
+    for text in ["C. Along the coast", "workers traced the coast"] {
+        let lines = [stem.clone(), row([60, 76, 345, 113], text)];
+        assert!(assignments(&v, &lines, &boxes, &[Shape::Other]).is_empty());
+    }
+}
+
+#[test]
+fn fs_vision_037_between_columns_or_rows() {
+    let v = unanswered(&[21, 22, 23], "完形填空");
+    let mut lines = Vec::new();
+    for (n, y) in [(21, 100), (22, 140), (23, 180)] {
+        lines.push(row([100, y, 225, y + 40], &format!("{n}. A. willow")));
+        lines.push(row([300, y, 360, y + 40], ". cedar"));
+        lines.push(row([500, y, 570, y + 40], "C. maple"));
+        lines.push(row([700, y, 775, y + 40], "D. oak"));
+    }
+    assert_eq!(
+        assignments(&v, &lines, &[[98, 141, 130, 178]], &[Shape::Other]).len(),
+        1
+    );
+    for b in [
+        [375, 141, 410, 178],
+        [98, 159, 130, 195],
+        [98, 104, 160, 217],
+    ] {
+        assert!(assignments(&v, &lines, &[b], &[Shape::Other]).is_empty());
+    }
+}
+
+#[test]
+fn fs_vision_036_repeated_passages_and_a_displaced_option_mark() {
+    let mut v = unanswered(&[5, 6], "阅读理解");
+    let duplicate = unanswered(&[6], "阅读理解");
+    v["materials"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate["materials"][0].clone());
+    extend(at_mut(&mut v, (0, 0)), &json!({"mark":"错","ids":[1]}));
+    let before = v.clone();
+    let mut lines = vec![
+        row([30, 100, 350, 140], "5. Why did the boat stop?"),
+        row([30, 180, 285, 220], "6. Who repaired the engine?"),
+        row([325, 193, 590, 233], "B. The apprentice"),
+        row([30, 600, 390, 640], "6. When did the sun rise?"),
+    ];
+    let boxes = [[315, 187, 348, 238]];
+    check(&mut v, &lines, &boxes, &[Shape::Other]);
+    assert_eq!(item(&v, 0, 5)["mark"], "未批改");
+    assert_eq!(item(&v, 0, 5)["ids"], json!([]));
+    for m in 0..2 {
+        assert_eq!(item(&v, m, 6), item(&before, m, 6));
+    }
+    lines.push(row([320, 162, 600, 200], "D. The engineer"));
+    v = before.clone();
+    check(&mut v, &lines, &boxes, &[Shape::Other]);
+    assert_eq!(v, before);
 }

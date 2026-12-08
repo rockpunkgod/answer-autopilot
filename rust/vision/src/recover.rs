@@ -15,7 +15,12 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::LazyLock,
+    time::Duration,
 };
+// Observed figure rereads completed within 125s including other work.
+// Cap each request at 150s and allow at most two attempts.
+const FIGURE_TIMEOUT: Duration = Duration::from_secs(150);
+const FIGURE_ATTEMPTS: u32 = 2;
 static OPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([A-G])\s*[.．、]").unwrap());
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s第题]|练习").unwrap());
 static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new("[a-z]+").unwrap());
@@ -75,7 +80,7 @@ fn send(
 ) -> PhotoResult<Vec<Value>> {
     let mut messages = grade_inputs::messages(instruction, url);
     messages[1]["content"][1]["text"] = direction.into();
-    let raw = ask(&messages, None, None, 3)?;
+    let raw = ask(&messages, None, Some(FIGURE_TIMEOUT), FIGURE_ATTEMPTS)?;
     let decoded = grading::response_json(&raw)?;
     Ok(rows(&decoded[key]).to_vec())
 }
@@ -364,6 +369,14 @@ pub struct Recovery<'a> {
     pub transcripts: &'a Value,
 }
 pub fn recover_blanks(ocr: &mut PageOcr, job: &Recovery, ask: &Ask) -> PhotoResult<(Value, Value)> {
+    recover_blanks_with(job, ask, |path| upright(ocr, path))
+}
+
+fn recover_blanks_with(
+    job: &Recovery,
+    ask: &Ask,
+    mut load_upright: impl FnMut(&Path) -> PhotoResult<image::RgbImage>,
+) -> PhotoResult<(Value, Value)> {
     let reading = job.unit == "题";
     let thumbs = job
         .thumbs_dir
@@ -436,7 +449,7 @@ pub fn recover_blanks(ocr: &mut PageOcr, job: &Recovery, ask: &Ask) -> PhotoResu
         let mut crops = Vec::new();
         for (i, p) in files.iter().enumerate() {
             if !ns[i].is_empty() {
-                for u in grade_inputs::halves(&upright(ocr, p)?)? {
+                for u in grade_inputs::halves(&load_upright(p)?)? {
                     crops.push((i, u));
                 }
             }
@@ -539,4 +552,82 @@ pub fn recover_blanks(ocr: &mut PageOcr, job: &Recovery, ask: &Ask) -> PhotoResu
     }
     hidden.retain(|n, _| !readings.contains_key(n) && !visible.contains(n));
     Ok((readings.into(), if all { hidden.into() } else { json!({}) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn fs_vision_038_recovery_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.png");
+        image::RgbImage::from_pixel(40, 40, image::Rgb([255; 3]))
+            .save(&path)
+            .unwrap();
+        let thumbs = dir.path().join("thumbs");
+        let job = Recovery {
+            paths: &[path],
+            numbers: &["1".into()],
+            material: "",
+            unit: "题",
+            full_page_only: true,
+            pages: &[],
+            thumbs_dir: &thumbs,
+            verified: &Value::Null,
+            transcripts: &Value::Null,
+        };
+        // The transport owns its retries. Failed first/second reads cannot
+        // establish that the print is hidden.
+        for fail_at in [1, 2] {
+            let calls = Mutex::new(Vec::new());
+            let ask = |_: &Value, _: Option<&str>, timeout, attempts| {
+                let mut calls = calls.lock().unwrap();
+                calls.push((timeout, attempts));
+                if calls.len() >= fail_at {
+                    return Err(
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "figure timeout").into(),
+                    );
+                }
+                Ok(json!({"blanks":[{"number":"1","number_visible":true,
+                    "readable":false,"location":"题干","cause":"模糊"}]}).to_string())
+            };
+            let (readings, hidden) =
+                recover_blanks_with(&job, &ask, |_| unreachable!()).unwrap();
+            assert_eq!(readings, json!({}));
+            assert_eq!(hidden, json!({}));
+            assert_eq!(
+                calls.into_inner().unwrap(),
+                vec![(Some(Duration::from_secs(150)), 2); fail_at]
+            );
+        }
+        // A separate page's timeout must leave successful readings intact,
+        // and must not cause another request to that failed page.
+        let other = dir.path().join("other.png");
+        image::RgbImage::from_pixel(40, 40, image::Rgb([200; 3]))
+            .save(&other)
+            .unwrap();
+        let paths = [job.paths[0].clone(), other];
+        let job = Recovery { paths: &paths, ..job };
+        let calls = Mutex::new(Vec::new());
+        let ask = |_: &Value, _: Option<&str>, timeout, attempts| {
+            let mut calls = calls.lock().unwrap();
+            calls.push((timeout, attempts));
+            if calls.len() != 1 {
+                return Err(
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "figure timeout").into(),
+                );
+            }
+            Ok(json!({"blanks":[{"number":"1","number_visible":true,
+                "readable":true,"sentence":"Which way leads home?"}]}).to_string())
+        };
+        let (readings, hidden) = recover_blanks_with(&job, &ask, |_| unreachable!()).unwrap();
+        assert_eq!(readings["1"]["sentence"], "Which way leads home?");
+        assert_eq!(hidden, json!({}));
+        assert_eq!(
+            calls.into_inner().unwrap(),
+            vec![(Some(Duration::from_secs(150)), 2); paths.len()]
+        );
+    }
 }

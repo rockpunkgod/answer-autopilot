@@ -103,6 +103,10 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     if !corrected.is_empty(){red_lines.push(format!("这张卷子题旁的手写订正为{}，已有答案是{}。按题干与原文核实订正是否成立。",corrected.iter().map(|n|format!("第{n}题 {}",s(&red,n))).collect::<Vec<_>>().join("、"),corrected.iter().map(|n|s(&ours,n)).collect::<Vec<_>>().join("、")));
         said.push(format!("卷面手写订正 {}",corrected.iter().map(|n|format!("{n}{}",s(&red,n))).collect::<Vec<_>>().join("、")));}
     let (chosen,own,mut analysis)=task_keys(q,t);let verified_keys=super::cloze::reference_keys(q,t);let checks:Vec<_>=chosen.into_iter().chain(list(&verified_keys)).filter_map(|k|Some((k["image"].as_i64(),key_conflicts(&sum,k,grammar)?))).collect();
+    // On a corrected question an aligned key either disputes our answer (reported below)
+    // or agrees with us and disputes the handwritten correction.
+    let mut key_questions: BTreeSet<_> = checks.iter().flat_map(|(_, check)| list(&check["pairs"]))
+        .map(|pair| pair[0].to_string()).collect();
     let mut values:Vec<((i64,String),Vec<String>)>=vec![];for (img,check) in &checks{let Some(i)=img else{continue};for p in list(&check["pairs"]){let n=p[0].to_string();let refval=array_s(p,2);if let Some((_,v))=values.iter_mut().find(|(key,_)|key==&(*i,n.clone())){if !v.iter().any(|x|answer_same(x,refval)){v.push(refval.into());}}else{values.push(((*i,n),vec![refval.into()]));}}}
     let variances:Vec<_>=values.into_iter().filter(|((_,n),v)|v.len()>1&&!(grammar&&v.iter().all(|x|answer_fits(s(&ours,n),x,true)))).collect();let differing:BTreeSet<_>=variances.iter().map(|(k,_)|k.clone()).collect();
     for((i,n),vs)in &variances{sourced.insert(n.clone());let note=format!("图片{i}第{n}题各已定位来源分别给出 {}",vs.join("、"));lines.push(format!("{note}。请按这一空的原文和本卷选项判定。"));said.push(format!("作业帮已定位来源分歧 {note}"));}if !variances.is_empty(){analysis.clear();}
@@ -111,6 +115,7 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
         said.push(format!("作业帮原题答案 {}",wrong.iter().map(|p|format!("{}{}",p[0],array_s(p,2))).collect::<Vec<_>>().join("、")));
     }
     if lines.is_empty()&&let Some(primary)=own&&let Some(check)=key_conflicts(&sum,primary,grammar)&&!list(&check["absent"]).is_empty(){let absent=list(&check["absent"]);sourced.extend(absent.iter().map(|p|p[0].to_string()));let parsed=parse_key(s(primary,"key"));let order=number_keys(&parsed).iter().map(|n|s(&parsed,n)).collect::<Vec<_>>().join("、");let mine=absent.iter().map(|p|array_s(p,1)).collect::<Vec<_>>().join("、");
+        key_questions.extend(absent.iter().map(|p|p[0].to_string()));
         lines.push(format!("作业帮找到的这篇原题（另一个版本，空的个数和学生试卷不同，题号对不上）答案依次是 {order}。已有答案的 {mine} 都不在其中。"));said.push(format!("作业帮原题答案依次是 {order}，讲解的 {mine} 都不在其中"));}
     if lines.is_empty()&&red_lines.is_empty()&&!truthy(&disputed){return Ok(None)}
     let semantic_only=truthy(&disputed)&&lines.is_empty()&&red_lines.is_empty();let mut evidence=red_lines;if analysis.is_empty()||checks.iter().any(|(_,f)|truthy(&f["wrong"])){evidence.extend(lines)}
@@ -131,14 +136,13 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
         }
         all.push(v)
     },Err(e)=>{errors.push(e);all.push(Value::Null);}}}
-    if ballots.is_empty(){errors.sort();errors.dedup();ctx.event("WARN",&format!("{head}；复核没给出判定（{}），按原来的发出",if errors.is_empty(){"回复里没有判定".into()}else{errors.join("；")}))?;return Ok(None)}
     let mut verdict=json!({});let mut tally=vec![];
     for n in number_keys(&ours){let answers:Vec<_>=ballots.iter().filter_map(|v|v.get(&n)).collect();let mut best=None;let mut count=0;
         for p in &answers{let similarity=answers.iter().filter(|v|answer_same(array_s(p,0),array_s(v,0))).count();if similarity>count{best=Some(*p);count=similarity}}
         if let Some(v)=best&&count*2>votes&&(!semantic_numbers.contains(&n)||!array_s(v,1).trim().is_empty()&&(v[0]==ours[&n]||v[0]==disputed[&n]["letter"]&&!supporting_quote(&t["_semantic_items"][&n],array_s(v,2)).is_empty())){verdict[&n]=v.clone();}
         tally.push(format!("第{n}题 {}",answers.iter().map(|v|array_s(v,0)).collect::<Vec<_>>().join("/")));
     }
-    let tally=tally.join("；");if !truthy(&verdict){ctx.event("WARN",&format!("{head}；{name} 复核 {} 票意见不一（{tally}），按原来的发出",ballots.len()))?;return Ok(None)}
+    let tally=tally.join("；");
     let ruled=format!("{}；投票 {tally}",number_keys(&verdict).iter().map(|n|format!("第{n}题 {}（{}）",array_s(&verdict[n],0),array_s(&verdict[n],1))).collect::<Vec<_>>().join("，"));
     for n in &corrected {
         if !grammar && let Some(winner) = verdict.get(n) {
@@ -148,14 +152,61 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
             t["_paper_conflicts"][n]["vote"] = vote.cloned().unwrap_or_else(|| json!([winner[0], ""]));
         }
     }
-    if number_keys(&verdict).iter().all(|n|answer_fits(s(&ours,n),array_s(&verdict[n],0),grammar)){ctx.event("WARN",&format!("{head}；{name} 复核维持原答案：{ruled}"))?;return Ok(None)}
-    let mut fixed=json!({});for(n,a)in original.as_object().unwrap(){fixed[n]=verdict.get(n).cloned().unwrap_or_else(||json!([a,""]));}
-    if !semantic_numbers.is_empty()&&t["type"]=="七选五"{let mut counts=HashMap::<String,usize>::new();let mut initial=HashMap::<String,usize>::new();for(n,a)in original.as_object().unwrap(){*counts.entry(array_s(&fixed[n],0).into()).or_default()+=1;*initial.entry(a.as_str().unwrap_or("").into()).or_default()+=1;}if counts.iter().any(|(k,v)|*v>initial.get(k).copied().unwrap_or(0).max(1)){t["_verdict_issue"]=json!("复核改判会把同一选项填入两个空，保留原稿待核对");ctx.event("WARN",&format!("{head}；{}",s(t,"_verdict_issue")))?;return Ok(None)}}
-    let mut after=json!({});for _ in 0..2{let mut revised=t.clone();revised["fixed_answers"]=fixed.clone();let again=match model.answer(q,&mut revised,ctx.index,ctx.total){Ok(v)=>v,Err(e)=>{ctx.event("WARN",&format!("{head}；{name} 判定 {ruled}，按判定重写失败（{e}），按原来的发出"))?;return Ok(None)}};
-        let text=crate::segments::split_unclear(&again).0;after=summary_answers(crate::segments::split_summary(&text).1,grammar);
-        if number_keys(&fixed).iter().all(|n|answer_fits(s(&after,n),array_s(&fixed[n],0),grammar)){ctx.event("WARN",&format!("{head}；{name} 判定 {ruled}，已按判定重写讲解"))?;return Ok(Some(again))}
+    let mut paper = Vec::new();
+    let mut decision = if truthy(&verdict) {
+        format!("{name} 判定 {ruled}")
+    } else if ballots.is_empty() {
+        errors.sort();
+        errors.dedup();
+        let reason = if errors.is_empty() { "回复里没有判定".into() } else { errors.join("；") };
+        format!("复核没给出判定（{reason}）")
+    } else {
+        format!("{name} 复核 {} 票意见不一（{tally}）", ballots.len())
+    };
+    let choices = match review_kind(t) {
+        "阅读理解" | "完形填空" => "ABCD",
+        "七选五" => "ABCDEFG",
+        _ => "",
+    };
+    for n in &corrected {
+        let mark = s(&red, n);
+        if verdict.get(n).is_some() || key_questions.contains(n) || !choices.contains(mark) { continue; }
+        let cause = if ballots.iter().any(|v| v.get(n).is_some()) { "意见不一" } else { "复核没给出判定" };
+        decision.push_str(&format!("；第{n}题{cause}，按卷面红笔订正 {mark} 重写讲解"));
+        paper.push(n);
     }
-    t["_verdict_issue"]=json!(format!("重写未落实复核判定：{}",number_keys(&fixed).iter().map(|n|format!("第{n}题 {}",array_s(&fixed[n],0))).collect::<Vec<_>>().join("，")));
-    ctx.event("WARN",&format!("{head}；{name} 判定 {ruled}，重写两次仍没按判定讲：{}，保留原讲解待核对",before(&after)))?;Ok(None)
+    if paper.is_empty() {
+        if !truthy(&verdict) { ctx.event("WARN",&format!("{head}；{decision}，按原来的发出"))?;return Ok(None) }
+        if number_keys(&verdict).iter().all(|n|answer_fits(s(&ours,n),array_s(&verdict[n],0),grammar)){ctx.event("WARN",&format!("{head}；{name} 复核维持原答案：{ruled}"))?;return Ok(None)}
+    }
+    let mut fixed=json!({});for(n,a)in original.as_object().unwrap(){fixed[n]=verdict.get(n).cloned().unwrap_or_else(||json!([a,""]));}
+    for &n in &paper { fixed[n] = json!([red[n], "按卷面红笔订正，结合原文讲清理由。"]); }
+    if !semantic_numbers.is_empty()&&t["type"]=="七选五"{let mut counts=HashMap::<String,usize>::new();let mut initial=HashMap::<String,usize>::new();for(n,a)in original.as_object().unwrap(){*counts.entry(array_s(&fixed[n],0).into()).or_default()+=1;*initial.entry(a.as_str().unwrap_or("").into()).or_default()+=1;}if counts.iter().any(|(k,v)|*v>initial.get(k).copied().unwrap_or(0).max(1)){t["_verdict_issue"]=json!("复核改判会把同一选项填入两个空，保留原稿待核对");ctx.event("WARN",&format!("{head}；{}",s(t,"_verdict_issue")))?;return Ok(None)}}
+    let basis = if paper.is_empty() { "判定" } else { "要求" };
+    let mut after=json!({});
+    for attempt in 1..=2 {
+        let mut revised = t.clone();
+        revised["fixed_answers"] = fixed.clone();
+        let again = match model.answer(q, &mut revised, ctx.index, ctx.total) {
+            Ok(text) => text,
+            Err(e) if !paper.is_empty() && attempt == 1 => {
+                ctx.event("WARN",&format!("{head}；{decision}，首次重写失败（{e}），再试一次"))?;
+                continue;
+            }
+            Err(e) => {
+                ctx.event("WARN",&format!("{head}；{decision}，第{attempt}次重写失败（{e}），按原来的发出"))?;
+                return Ok(None);
+            }
+        };
+        let text=crate::segments::split_unclear(&again).0;after=summary_answers(crate::segments::split_summary(&text).1,grammar);
+        if number_keys(&fixed).iter().all(|n|answer_fits(s(&after,n),array_s(&fixed[n],0),grammar)){
+            if let Some(conflicts) = t.get_mut("_paper_conflicts").and_then(Value::as_object_mut) {
+                for n in &paper { conflicts.shift_remove(n.as_str()); }
+            }
+            ctx.event("WARN",&format!("{head}；{decision}，已按{basis}重写讲解"))?;return Ok(Some(again))}
+    }
+    let issue = if paper.is_empty() { "重写未落实复核判定" } else { "重写未落实卷面订正要求" };
+    t["_verdict_issue"]=json!(format!("{issue}：{}",number_keys(&fixed).iter().map(|n|format!("第{n}题 {}",array_s(&fixed[n],0))).collect::<Vec<_>>().join("，")));
+    ctx.event("WARN",&format!("{head}；{decision}，重写两次仍没按{basis}讲：{}，保留原讲解待核对",before(&after)))?;Ok(None)
 }
 

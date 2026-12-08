@@ -19,6 +19,42 @@ fn kind(material: &Value) -> Option<Kind> {
     }
 }
 
+fn choice(value: &Value) -> bool {
+    matches!(
+        text(value).trim().to_ascii_uppercase().as_str(),
+        "" | "?" | "？" | "A" | "B" | "C" | "D"
+    )
+}
+
+fn choice_item(item: &Value) -> bool {
+    choice(&item["student"]) && choice(&item["correction"])
+}
+
+fn choice_kind(material: &Value) -> Option<Kind> {
+    let kind = kind(material)?;
+    let items = rows(&material["items"]);
+    (items.iter().filter(|r| choice_item(r)).count() * 2 > items.len()).then_some(kind)
+}
+
+fn annotation_run(mark: BoxRect, marks: &[(BoxRect, BTreeSet<usize>)]) -> bool {
+    if marks.len() < 3 {
+        return false;
+    }
+    let h = mark[3] - mark[1];
+    let mut neighbours: Vec<_> = marks
+        .iter()
+        .map(|&(b, _)| b)
+        .filter(|b| {
+            let bh = b[3] - b[1];
+            (b[1] + b[3] - mark[1] - mark[3]).abs() <= h.min(bh) && h.max(bh) <= 2 * h.min(bh)
+        })
+        .collect();
+    neighbours.sort_unstable_by_key(|b| b[0]);
+    neighbours
+        .chunk_by(|a, b| b[0] - a[2] <= h)
+        .any(|run| run.len() >= 3 && run.contains(&mark))
+}
+
 pub(super) fn eligible(v: &Value) -> bool {
     !truthy(&v["original_review"])
         // This independent close-up reader numbers crops, not ink::red_marks boxes.
@@ -108,22 +144,72 @@ pub(super) fn assignments(
         .len()
         .saturating_sub(v["reading_frame_added"].as_u64().unwrap_or(0) as usize)
         .saturating_sub(rows(&v["bottom_ink_boxes"]).len());
-    for (b, group) in groups(&boxes[..raw_count]) {
-        if group.len() == 1 && matches!(shapes[group.first().unwrap() - 1], Shape::Tick(..)) {
+    if items(v).any(|(_, r)| ids(r).iter().any(|&id| id > boxes.len())) {
+        return plans;
+    }
+    let marks = groups(&boxes[..raw_count]);
+    let kinds: Vec<_> = rows(&v["materials"]).iter().map(choice_kind).collect();
+    for (b, group) in &marks {
+        if group
+            .iter()
+            .any(|id| matches!(shapes[id - 1], Shape::Patch | Shape::Stroke))
+            || group.len() == 1 && matches!(shapes[group.first().unwrap() - 1], Shape::Tick(..))
+            || annotation_run(*b, &marks)
+        {
             continue;
         }
-        let Some(line) = layout::owner(b, &lines) else {
-            continue;
-        };
-        let n = line.number;
         let claims: Vec<_> = items(v)
             .filter(|(_, r)| ids(r).iter().any(|id| group.contains(id)))
             .collect();
-        let same_kind = |m| kind(&v["materials"][m]) == Some(line.kind);
+        let Some(line) = layout::owner(*b, &lines, readings) else {
+            if let [((m, i), r)] = claims.as_slice()
+                && !verified(r)
+                && choice_item(r)
+                && r["mark"] == "错"
+                && text(&r["correction"]).is_empty()
+                && kinds[*m] == Some(Kind::Reading)
+                && let Ok(source) = number(r).parse::<i32>()
+                && (1..99).contains(&source)
+                && items(v)
+                    .filter(|((m, _), r)| {
+                        kinds[*m] == Some(Kind::Reading) && number(r) == (source + 1).to_string()
+                    })
+                    .nth(1)
+                    .is_some()
+                && ids(r).iter().all(|id| {
+                    group.contains(id)
+                        && matches!(shapes[id - 1], Shape::Other)
+                        && layout::on_next_option(boxes[id - 1], *b, source, &lines, readings)
+                })
+            {
+                plans.push(Assignment {
+                    material: *m,
+                    number: source + 1,
+                    target: None,
+                    sources: vec![(*m, *i)],
+                    ids: group.clone(),
+                    correction: None,
+                    keep_target: true,
+                });
+            }
+            continue;
+        };
+        let n = line.number;
+        let same_kind = |m: usize| kinds[m] == Some(line.kind);
+        if claims
+            .iter()
+            .any(|((m, _), r)| !same_kind(*m) || !choice_item(r))
+        {
+            continue;
+        }
         let candidates: Vec<_> = items(v)
             .filter(|((m, _), r)| same_kind(*m) && number(r) == n.to_string())
             .collect();
-        if claims.iter().chain(&candidates).any(|(_, r)| verified(r)) {
+        if claims
+            .iter()
+            .chain(&candidates)
+            .any(|(_, r)| verified(r) || !choice_item(r))
+        {
             continue;
         }
         let target = candidates
@@ -131,6 +217,22 @@ pub(super) fn assignments(
             .find(|(p, _)| claims.iter().any(|(q, _)| p == q))
             .or(candidates.first())
             .map(|(p, _)| *p);
+        let claimed_here = candidates
+            .iter()
+            .any(|(p, _)| claims.iter().any(|(q, _)| p == q));
+        if !claims.is_empty()
+            && !claimed_here
+            && !claims.iter().any(|(_, r)| {
+                r["mark"] == "错"
+                    || r["mark"] == "对"
+                        && (letter(&r["correction"])
+                            || layout::answer_letter(*b, readings)
+                            || target.is_some_and(|p| at(v, p)["mark"] == "错")
+                                && layout::compact_margin(*b, line))
+            })
+        {
+            continue;
+        }
         let keep_target = target
             .is_some_and(|p| group.is_subset(&ids(at(v, p)).into_iter().collect()))
             && claims
@@ -156,7 +258,7 @@ pub(super) fn assignments(
             material,
             number: n,
             target,
-            ids: group,
+            ids: group.clone(),
             keep_target,
             sources: claims
                 .iter()

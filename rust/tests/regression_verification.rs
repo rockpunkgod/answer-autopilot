@@ -189,6 +189,7 @@ fn reading_review_revises_only_the_scoped_factual_assertion() {
 }
 
 struct MockModels {
+    last_fixed: Value,
     verdicts: VecDeque<Result<Value, String>>,
     answers: VecDeque<Result<String, String>>,
     verdict_calls: usize,
@@ -198,6 +199,7 @@ struct MockModels {
 impl MockModels {
     fn new(verdicts: Vec<Result<Value, String>>, answers: Vec<Result<String, String>>) -> Self {
         Self {
+            last_fixed: Value::Null,
             verdicts: verdicts.into(),
             answers: answers.into(),
             verdict_calls: 0,
@@ -207,7 +209,14 @@ impl MockModels {
 }
 
 impl Models for MockModels {
-    fn answer(&mut self, _: &Value, _: &mut Value, _: usize, _: usize) -> Result<String, String> {
+    fn answer(
+        &mut self,
+        _: &Value,
+        task: &mut Value,
+        _: usize,
+        _: usize,
+    ) -> Result<String, String> {
+        self.last_fixed = task["fixed_answers"].clone();
         self.answer_calls += 1;
         self.answers
             .pop_front()
@@ -352,7 +361,9 @@ fn fs_verify_003_split_verdict_and_failed_rewrite_preserve_original_with_warn() 
     });
     let mut task = json!({"type": "阅读理解", "targets": "22", "images": [1]});
 
-    // 3-way split (A / B / D) must NOT rewrite and must record WARN event.
+    // A three-way split cannot override a located key that contradicts the paper mark.
+    let mut split_q = q.clone();
+    split_q["answer_keys"] = json!([{"image":1,"key":"22. A","student_key":{"22":"A"}}]);
     let mut split_models = MockModels::new(
         vec![
             Ok(json!({"22": ["A", "票1"]})),
@@ -364,7 +375,7 @@ fn fs_verify_003_split_verdict_and_failed_rewrite_preserve_original_with_warn() 
     let out = verdict::check(
         &ctx,
         &mut split_models,
-        &q,
+        &split_q,
         &mut task,
         "第22题选 A。",
         "22 A",
@@ -374,6 +385,7 @@ fn fs_verify_003_split_verdict_and_failed_rewrite_preserve_original_with_warn() 
     assert!(out.is_none());
     assert_eq!(split_models.verdict_calls, 3);
     assert_eq!(split_models.answer_calls, 0);
+    assert!(warning(&ctx).contains("意见不一"));
 
     // Majority rules B, but model ignores fixed_answers twice -> preserves original & sets _verdict_issue.
     let mut stubborn = MockModels::new(
@@ -792,5 +804,105 @@ fn fs_verify_024_correction_chapter() {
                 );
             }
         }
+    });
+}
+
+#[test]
+fn fs_verify_025_unsettled_paper_rewrite() {
+    let vote = |letter| Ok(json!({"39":[letter,"末句把范围缩小到了一个地点。"]}));
+    let offline = || vec![Err("离线".to_owned()); 3];
+    let original = "这题选 C。";
+    let rewritten = "末句限定了地点，选 D。\n【汇总】39 D";
+
+    for (votes, cause) in [
+        (offline(), "复核没给出判定"),
+        (vec![vote("C"), vote("D"), vote("B")], "意见不一"),
+    ] {
+        with_review(|ctx| {
+            let (q, mut task) = marked("阅读理解", "D");
+            let mut model = MockModels::new(votes, vec![Ok(rewritten.into())]);
+            let result =
+                verdict::check(ctx, &mut model, &q, &mut task, original, "39 C", &json!({}))
+                    .unwrap();
+            assert_eq!(result.as_deref(), Some(rewritten));
+            assert_eq!(model.answer_calls, 1);
+            assert_eq!(model.last_fixed["39"][0], "D");
+            assert!(task["_paper_conflicts"].get("39").is_none());
+            assert!(warning(ctx).contains(&format!("{cause}，按卷面红笔订正 D 重写讲解")));
+        });
+    }
+
+    for (kind, mark, key, votes, attempts) in [
+        ("阅读理解", "D", false, vec![vote("C"); 2], 0),
+        ("阅读理解", "D", true, offline(), 0),
+        ("完形填空", "D", false, offline(), 2),
+        ("语法填空", "D", false, offline(), 0),
+        ("阅读理解", "G", false, offline(), 0),
+    ] {
+        with_review(|ctx| {
+            let (mut q, mut task) = marked(kind, mark);
+            if key {
+                q["answer_keys"] = json!([{"image":1,"key":"39. C","student_key":{"39":"C"}}]);
+            }
+            let mut model = MockModels::new(votes, vec![Ok("仍选 C。\n【汇总】39 C".into()); 2]);
+            assert!(
+                verdict::check(ctx, &mut model, &q, &mut task, original, "39 C", &json!({}))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(model.answer_calls, attempts);
+            if attempts == 2 {
+                assert_eq!(model.last_fixed["39"][0], "D");
+                assert!(warning(ctx).contains("保留原讲解"));
+            }
+            let mut body = original.to_owned();
+            verdict::explain_paper_conflicts(ctx, &mut body, "39 C", &task).unwrap();
+            if kind == "语法填空" {
+                assert_eq!(body, original);
+            } else {
+                assert!(body.contains(&format!("你订正的是 {mark}")));
+                if model.verdict_calls == 2 {
+                    assert!(body.contains("末句把范围缩小到了一个地点"));
+                } else {
+                    assert!(body.contains("我拿不太准"));
+                }
+            }
+        });
+    }
+
+    // One located key and one majority must not mask a different question's empty ballot.
+    with_review(|ctx| {
+        let (mut q, mut task) = marked("七选五", "F");
+        let items = q["grading"]["images"][0]["materials"][0]["items"]
+            .as_array_mut()
+            .unwrap();
+        for n in [38, 40] {
+            items.push(json!({"number":n,"mark":"错","correction":"A"}));
+        }
+        task["targets"] = json!("38,39,40");
+        q["answer_keys"] = json!([{"image":1,"key":"38. B","student_key":{"38":"B"}}]);
+        let final_text = "按三个空前后的指代依次选择。\n【汇总】38 B，39 F，40 D";
+        let mut model = MockModels::new(
+            vec![Ok(json!({"40":["D","指代相同。"]})); 3],
+            vec![Ok(final_text.into())],
+        );
+        assert_eq!(
+            verdict::check(
+                ctx,
+                &mut model,
+                &q,
+                &mut task,
+                "",
+                "38 B，39 C，40 D",
+                &json!({})
+            )
+            .unwrap()
+            .as_deref(),
+            Some(final_text)
+        );
+        assert_eq!(model.last_fixed["39"][0], "F");
+        assert!(task["_paper_conflicts"].get("39").is_none());
+        assert_eq!(task["_paper_conflicts"]["38"]["mark"], "A");
+        assert_eq!(task["_paper_conflicts"]["40"]["vote"][0], "D");
     });
 }
