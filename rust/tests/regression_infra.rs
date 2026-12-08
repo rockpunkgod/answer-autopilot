@@ -318,6 +318,87 @@ fn fs_infra_004_workbench_local_api_and_lan_sensitive_route_blocking() {
 }
 
 #[test]
+fn fs_infra_017_waiting_deadlines_and_manual_retry() {
+    use answer_autopilot::overview::late_questions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Workbench::open(dir.path(), dir.path()).unwrap();
+    app.settings.values["duty_hours"] = json!("19:00-08:00");
+    app.settings.values["duty_timezone"] = json!("Asia/Tokyo");
+    let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let db = store.connection();
+    let rt = Runtime {
+        moment: "2026-12-01T12:00:00+09:00".parse().unwrap(),
+        pid: 1,
+        started_at: "",
+        worker_alive: true,
+        worker_restarts: 0,
+        health: &Value::Null,
+    };
+    let now = rt.moment.timestamp() as f64;
+    for (id, state) in [(1, "COLLECTING"), (2, "READY"), (3, "FAILED")] {
+        db.execute(
+            "INSERT INTO questions(id,group_name,student,status,created_at)
+             VALUES(?,'fixture','甲',?,'2026-12-01T08:00:00+09:00')",
+            rusqlite::params![id, state],
+        )
+        .unwrap();
+    }
+    let retry = |app: &mut Workbench, id, rt: &Runtime| {
+        app.post(
+            "/api/question/action",
+            &json!({"id":id,"action":"retry"}),
+            &json!({"id":"local"}),
+            rt,
+            &mut MockHost,
+        )
+        .unwrap();
+    };
+    retry(&mut app, 3, &rt);
+    assert_eq!(store.get("deadline_from:3").unwrap(), Some(json!(now)));
+    let later = Runtime {
+        moment: rt.moment + chrono::Duration::minutes(2),
+        ..rt
+    };
+    retry(&mut app, 3, &later);
+    assert_eq!(store.get("deadline_from:3").unwrap(), Some(json!(now)));
+
+    let late = |time| late_questions(db, &app.settings, time).unwrap();
+    assert!(late(now).is_empty());
+    for (minutes, expected) in [(16, "ack"), (61, "answer")] {
+        let alerts = late(now + f64::from(minutes * 60));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0]["id"], 3);
+        assert_eq!(alerts[0]["kind"], expected);
+        assert_eq!(alerts[0]["minutes"], minutes);
+    }
+
+    #[cfg(all(windows, feature = "native-ocr"))]
+    {
+        let mut monitor = Store::open(&dir.path().join("autopilot.db")).unwrap();
+        for minutes in [0, 16, 61] {
+            answer_autopilot::cursor::kernel::watch_deadlines(
+                monitor.connection_mut(),
+                &app.settings,
+                now + f64::from(minutes * 60),
+            )
+            .unwrap();
+        }
+        let mut query = db
+            .prepare(
+                "SELECT question_id,level FROM events WHERE level IN ('WARN','ERROR') ORDER BY id",
+            )
+            .unwrap();
+        let recorded = query
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(recorded, [(3, "WARN".into()), (3, "ERROR".into())]);
+    }
+}
+
+#[test]
 fn fs_delivery_018_edit_frozen() {
     let dir = tempfile::tempdir().unwrap();
     let bundle = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../helpdesk/autopilot");

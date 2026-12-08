@@ -1,7 +1,7 @@
 #![cfg(all(windows, feature = "native-ocr"))]
 
 use answer_autopilot::cursor::{
-    chat::{Row, parse_rows},
+    chat::{ParsedChat, Row, parse_rows},
     controls::{Layout, Rect},
 };
 use image::{Rgb, RgbImage};
@@ -57,6 +57,126 @@ fn fs_read_007_pinned_notice_is_not_a_chat_bubble() {
     let parsed = read(&normal, std::slice::from_ref(&notice));
     assert_eq!(parsed.chat, layout.chat);
     assert!(parsed.messages.iter().any(|m| m.text == notice.1));
+}
+
+fn notice_bar(y: u32) -> &'static [[u8; 3]] {
+    match y {
+        17 => &[[141, 187, 247], [62, 141, 242], [113, 171, 245], [209, 229, 252]],
+        18 => &[[59, 139, 241], [39, 126, 240], [50, 133, 241], [202, 224, 252]],
+        19..=54 => &[[56, 137, 241], [38, 126, 240], [38, 126, 240], [201, 223, 252]],
+        55 => &[[56, 137, 241], [38, 126, 240], [47, 131, 240], [202, 224, 252]],
+        56 => &[[125, 178, 246], [54, 136, 240], [118, 173, 245], [210, 229, 252]],
+        57 => &[[216, 233, 253], [213, 231, 252], [216, 232, 253], [220, 235, 253]],
+        _ => &[],
+    }
+}
+
+fn accented_notice_page(
+    scroll: u32,
+    right_bar: bool,
+    bar: fn(u32) -> &'static [[u8; 3]],
+) -> (RgbImage, Rect, ParsedChat) {
+    let background = [245, 247, 250];
+    let chat = Rect {
+        left: 0,
+        top: 0,
+        right: 1550,
+        bottom: 1024,
+    };
+    let layout = Layout {
+        chat,
+        header: Rect::default(),
+        sidebar: Rect::default(),
+        composer: Rect::default(),
+        background,
+    };
+    let mut frame = RgbImage::from_pixel(1550, 1024, Rgb(background));
+    for (top, bottom, width) in [(25, 210, 312), (255, 437, 296), (482, 640, 324)] {
+        for y in top..bottom {
+            for x in 32..width {
+                let v = 35 + ((y * 73 + x / 31 * 17) % 151) as u8;
+                frame.put_pixel(x, y + scroll, Rgb([v; 3]));
+            }
+        }
+    }
+    for y in 685..729 {
+        for x in 32..351 {
+            frame.put_pixel(x, y + scroll, Rgb([226; 3]));
+        }
+    }
+    for y in 5..=69 {
+        let fill = if y == 5 { [221, 235, 253] } else { [220, 235, 253] };
+        for x in 5..1545 {
+            frame.put_pixel(x, y, Rgb(fill));
+        }
+    }
+    for y in 17..=57 {
+        for (offset, &rgb) in bar(y).iter().enumerate() {
+            let x = 13 + offset as u32;
+            frame.put_pixel(if right_bar { 1549 - x } else { x }, y, Rgb(rgb));
+        }
+    }
+    for d in 0..9 {
+        frame.put_pixel(1518 + d, 31 + d, Rgb([106; 3]));
+        frame.put_pixel(1526 - d, 31 + d, Rgb([106; 3]));
+    }
+    let dy = scroll as i32;
+    let rows = [
+        ([34, 16, 406, 33], "值日员置顶了".into(), 0.99),
+        ([32, 40, 288, 59], "本周练习安排见此处".into(), 0.99),
+        ([1518, 31, 1527, 40], "×".into(), 0.99),
+        (
+            [45, 696 + dy, 333, 717 + dy],
+            "请讲解这组练习中的难题".into(),
+            0.99,
+        ),
+    ];
+    let parsed = parse_rows(&frame, &layout, &rows, &mut |_| None, None, 0).unwrap();
+    (frame, chat, parsed)
+}
+
+#[test]
+fn fs_read_049_accented_notice_exposes_cut_photo() {
+    let bar: fn(u32) -> &'static [[u8; 3]] = notice_bar;
+    for (right_bar, bar) in [(false, bar), (true, bar), (false, |_| &[[0, 0, 255]; 4])] {
+        let (_, _, parsed) = accented_notice_page(0, right_bar, bar);
+        assert_eq!(parsed.chat.top, 70);
+        let messages = parsed.messages;
+        assert_eq!(
+            messages.iter().map(|m| m.kind).collect::<Vec<_>>(),
+            ["image", "image", "image", "text"]
+        );
+        assert_eq!(messages[0].bounds[1], 70);
+        assert!(messages[0].cut);
+        assert_eq!(messages[3].text, "请讲解这组练习中的难题");
+    }
+    // A 16-pixel strip exceeds the 15-pixel allowance at this width.
+    let (_, chat, wide) = accented_notice_page(0, false, |_| &[[38, 126, 240]; 16]);
+    assert_eq!(wide.chat, chat);
+}
+
+#[test]
+fn fs_read_049_accented_notice_history_joins_both_pages() {
+    use answer_autopilot::cursor::reader::sequence::{fresh_join, history_page, wrap_viewport};
+
+    let (bottom, chat, latest) = accented_notice_page(0, false, notice_bar);
+    let (up, _, previous) = accented_notice_page(80, false, notice_bar);
+    let bottom_view = (&bottom, chat, latest.chat);
+    let latest = wrap_viewport(latest.messages, 0, bottom_view);
+    let (older, shift) = history_page(
+        previous.messages,
+        1,
+        bottom_view,
+        (&up, chat, previous.chat),
+    );
+    assert_eq!(shift, Some(80));
+    let joined = fresh_join(older, &latest, &latest, shift).unwrap();
+    assert_eq!(
+        joined.iter().map(|m| m.kind).collect::<Vec<_>>(),
+        ["image", "image", "image", "text"]
+    );
+    assert!(joined.iter().all(|m| !m.cut));
+    assert_eq!(joined[0].bounds[1], 105);
 }
 
 #[test]

@@ -269,7 +269,7 @@ mod replay {
                                 }
                                 runs.push(
                                     engine
-                                        .ready(db, &st, t, step["duty"] == true)?
+                                        .ready(db, &st, t)?
                                         .into_iter()
                                         .map(|j| (j.name, j.priority))
                                         .collect::<Vec<_>>(),

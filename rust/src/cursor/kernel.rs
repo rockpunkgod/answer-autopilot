@@ -81,15 +81,18 @@ fn enabled(db: &Connection, st: &Settings) -> Result<(Vec<Value>, Vec<String>)> 
         .collect();
     Ok((rows, names))
 }
-fn open_work(db: &Connection, groups: &[String]) -> Result<bool> {
-    Ok(rows(db,"SELECT DISTINCT group_name FROM questions WHERE status IN ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED','SENDING')",[])?.iter().any(|r|groups.iter().any(|g|r["group_name"]==*g)))
-}
-fn calibrating(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM kv WHERE key LIKE 'calibrate:%')",
-        [],
-        |r| r.get(0),
-    )?)
+fn idle_activity(db: &Connection, in_answer_window: bool) -> Result<()> {
+    let message = if in_answer_window {
+        "空闲，等待下一件到期的事或新消息".to_owned()
+    } else {
+        let sql = format!(
+            "SELECT COUNT(*) FROM questions q WHERE {}",
+            crate::worker::NOT_STARTED
+        );
+        let waiting: i64 = db.query_row(&sql, [], |row| row.get(0))?;
+        format!("作答时段外：照常收题，{waiting} 单等作答时段开始")
+    };
+    activity(db, &message, &Value::Null, &Value::Null)
 }
 pub fn paused(db: &mut Connection, time: f64) -> Result<Option<&'static str>> {
     if ledger::kv(db, "paused")?.as_ref().is_some_and(truthy) {
@@ -240,22 +243,57 @@ fn open_window(st: &Settings, stop: &Arc<AtomicBool>) -> Result<WindowService> {
 #[derive(Default)]
 struct Background {
     archive: Option<thread::JoinHandle<()>>,
+    idle_checked: f64,
     probe: Option<thread::JoinHandle<()>>,
     identity: Option<(String, String, bool)>,
 }
 impl Background {
-    fn archive(&mut self, db: &Connection, st: &Settings, time: f64) -> Result<()> {
-        if !truthy(&st.values["archive_enabled"])
+    fn archive_due(
+        &mut self,
+        db: &Connection,
+        st: &Settings,
+        time: f64,
+        in_answer_window: bool,
+    ) -> Result<bool> {
+        if !in_answer_window
+            || !truthy(&st.values["archive_enabled"])
             || st.values["archive_repo_dir"]
                 .as_str()
                 .is_none_or(|s| s.trim().is_empty())
             || self.archive.as_ref().is_some_and(|h| !h.is_finished())
         {
-            return Ok(());
+            return Ok(false);
+        }
+        if st.values["duty_hours"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
+            if time - self.idle_checked < 600. {
+                return Ok(false);
+            }
+            self.idle_checked = time;
         }
         let last = ledger::kv(db, "archive:last_run")?
             .and_then(|v| ledger::event_timestamp_value(&v["at"]));
         if last.is_some_and(|v| time - v < 11. * 3600.) {
+            return Ok(false);
+        }
+        let sql = format!(
+            "SELECT NOT EXISTS(SELECT 1 FROM questions WHERE status IN ({}))",
+            overview::OPEN
+        );
+        Ok(db.query_row(&sql, [], |row| row.get(0))?)
+    }
+    fn archive(
+        &mut self,
+        db: &Connection,
+        st: &Settings,
+        time: f64,
+        in_answer_window: bool,
+    ) -> Result<()> {
+        if !self.archive_due(db, st, time, in_answer_window)? {
             return Ok(());
         }
         let home = st.home.clone();
@@ -283,12 +321,12 @@ impl Background {
                     let _ = event(
                         db,
                         "INFO",
-                        &format!("非值守整理：归档 {} 道题{result}{tail}", v["count"]),
+                        &format!("空闲整理：归档 {} 道题{result}{tail}", v["count"]),
                         &Value::Null,
                     );
                 }
                 Err(e) => {
-                    let _ = event(db, "WARN", &format!("非值守整理失败：{e}"), &Value::Null);
+                    let _ = event(db, "WARN", &format!("空闲整理失败：{e}"), &Value::Null);
                 }
             }
         }));
@@ -362,7 +400,6 @@ struct State {
     reader: Reader,
     sends: BTreeMap<String, (f64, u64)>,
     last_deadline: f64,
-    idle_checked: f64,
 }
 pub fn select_job(
     ready: &[ReadJob],
@@ -413,7 +450,7 @@ impl State {
         st: &Settings,
         groups: &[Value],
         names: &[String],
-        on: bool,
+        in_answer_window: bool,
         stop: &AtomicBool,
     ) -> Result<f64> {
         let time = epoch();
@@ -422,7 +459,7 @@ impl State {
             watch_deadlines(db, st, time)?;
         }
         self.reader.scan(db, &mut ui.desktop, st)?;
-        let ready = self.reader.ready(db, st, time, on)?;
+        let ready = self.reader.ready(db, st, time)?;
         let sends = queue::schedule(
             db,
             names,
@@ -431,7 +468,7 @@ impl State {
             true,
         )?;
         let selected = urgent_send(select_job(&ready, &sends.ready, &self.sends), &sends.ready);
-        let (mut table, mut idle) = self.reader.table(db, st, time, on, &ready)?;
+        let (mut table, mut idle) = self.reader.table(db, st, time, &ready)?;
         for group in groups {
             let g = s(group, "name");
             let name = format!("send:{g}");
@@ -497,12 +534,7 @@ impl State {
         )?;
         match selected {
             None => {
-                activity(
-                    db,
-                    "空闲，等待下一件到期的事或新消息",
-                    &Value::Null,
-                    &Value::Null,
-                )?;
+                idle_activity(db, in_answer_window)?;
                 Ok(idle.max(0.3))
             }
             Some((name, false, _)) => {
@@ -711,34 +743,16 @@ pub fn run(
                         st.values["ack_text"].as_str().unwrap_or("收到").into();
                 }
             }
-            background.probe(db, &st, time)?;
-            let (groups, names) = enabled(db, &st)?;
-            let on = in_duty(&st, Utc::now());
-            let reason = paused(db, time)?;
-            if reason.is_some() || !on && !open_work(db, &names)? && !calibrating(db)? {
-                activity(
-                    db,
-                    reason.unwrap_or("非值守时段，手上的题已全部答完，等待值守开始"),
-                    &Value::Null,
-                    &Value::Null,
-                )?;
-                if reason.is_none() {
-                    background.archive(db, &st, time)?
-                }
+            let in_answer_window = in_duty(&st, Utc::now());
+            if in_answer_window {
+                background.probe(db, &st, time)?;
+            }
+            if let Some(reason) = paused(db, time)? {
+                activity(db, reason, &Value::Null, &Value::Null)?;
                 return Ok(number(&st, "poll_seconds", 15.).clamp(1., 4.));
             }
-            if st.values["duty_hours"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-                && time - state.idle_checked >= 600.
-            {
-                state.idle_checked = time;
-                if !open_work(db, &names)? {
-                    background.archive(db, &st, time)?
-                }
-            }
+            let (groups, names) = enabled(db, &st)?;
+            background.archive(db, &st, time, in_answer_window)?;
             model_tick(&st, &mut store, None).map_err(error)?;
             let db = store.connection_mut();
             if window.is_none() {
@@ -754,7 +768,7 @@ pub fn run(
                 let helper = scope
                     .spawn(|| keep_dispatching(&done, &stop, &st, &mut model_tick, other, pace));
                 let finish = Finish(&done, helper.thread().clone());
-                let result = state.turn(db, ui, &st, &groups, &names, on, &stop);
+                let result = state.turn(db, ui, &st, &groups, &names, in_answer_window, &stop);
                 drop(finish);
                 if helper.join().is_err() {
                     let _ = event(
@@ -787,6 +801,40 @@ pub fn run(
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+    #[test]
+    fn archive_idle_sweep_and_waiting_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = Settings::load(dir.path());
+        st.values["archive_enabled"] = json!(true);
+        st.values["archive_repo_dir"] = json!(dir.path().join("unused"));
+        st.values["duty_hours"] = json!("");
+        let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+        let db = store.connection();
+        let mut bg = Background::default();
+        db.execute(
+            "INSERT INTO questions(group_name,student,status,ack_state) VALUES
+             ('fixture','甲','READY','PENDING'), ('fixture','乙','COLLECTING','PENDING'),
+             ('fixture','丙','READY','SENT'), ('fixture','丁','ANSWERING','PENDING')",
+            [],
+        )
+        .unwrap();
+        idle_activity(db, false).unwrap();
+        assert_eq!(
+            ledger::kv(db, "activity:window").unwrap().unwrap()["what"],
+            "作答时段外：照常收题，2 单等作答时段开始"
+        );
+        assert!(!bg.archive_due(db, &st, 1000., true).unwrap());
+        db.execute("UPDATE questions SET status='SENT'", []).unwrap();
+        assert!(!bg.archive_due(db, &st, 1599., true).unwrap());
+        assert!(bg.archive_due(db, &st, 1600., true).unwrap());
+
+        st.values["duty_hours"] = json!("12:00-13:00");
+        assert!(!bg.archive_due(db, &st, 1601., false).unwrap());
+        assert!(bg.archive_due(db, &st, 1601., true).unwrap());
+        put(db, "archive:last_run", &json!({"at":1601.})).unwrap();
+        assert!(!bg.archive_due(db, &st, 1602., true).unwrap());
+    }
+
     fn run_for(store: &mut Store, busy: Duration) -> usize {
         let st = Settings::load(Path::new("."));
         let (done, stop) = (AtomicBool::new(false), AtomicBool::new(false));

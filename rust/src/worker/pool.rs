@@ -73,15 +73,6 @@ impl Pool {
         store: &mut Store,
         busy: Option<&str>,
     ) -> Result<(), String> {
-        let time = now();
-        let settle = cfg.values["settle_seconds"].as_f64().unwrap_or(20.);
-        store
-            .connection()
-            .execute(
-                "UPDATE questions SET status='READY' WHERE status='COLLECTING' AND updated_at<=? AND group_name IS NOT ?",
-                rusqlite::params![time - settle, busy],
-            )
-            .map_err(|e| e.to_string())?;
         // The marker and the make-up ticket must survive interruption together.
         {
             let tx = store
@@ -109,7 +100,7 @@ impl Pool {
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
-        let jobs = super::ready_jobs(store, time).map_err(|e| e.to_string())?;
+        let jobs = super::scheduled(store, cfg, Utc::now(), busy).map_err(|e| e.to_string())?;
         let sender = self.sender.as_ref().ok_or("模型工作队列已关闭")?;
         for job in jobs {
             let mut ids = self.inflight.lock().unwrap_or_else(|e| e.into_inner());

@@ -130,23 +130,26 @@ fn epoch(s: &str) -> Option<f64> {
             / 1e6,
     )
 }
-const OPEN: &str = "'COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED','SENDING'";
+pub(crate) const OPEN: &str = "'COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED','SENDING'";
 pub fn late_questions(db: &Connection, s: &Settings, now: f64) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     for row in rows(
         db,
         &format!(
-            "SELECT id,group_name,student,status,ack_state,created_at FROM questions WHERE status IN ({OPEN})"
+            "SELECT id,group_name,student,status,ack_state,created_at FROM questions q
+             WHERE status IN ({OPEN}) AND NOT ({})",
+            crate::worker::NOT_STARTED
         ),
         [],
     )? {
-        let Some(created) = epoch(strv(&row, "created_at")) else {
+        let Some(since) = get(db, &format!("deadline_from:{}", row["id"]))?
+            .as_f64()
+            .filter(|t| *t > 0.)
+            .or_else(|| epoch(strv(&row, "created_at")))
+        else {
             continue;
         };
-        let restarted = get(db, &format!("deadline_from:{}", row["id"]))?
-            .as_f64()
-            .unwrap_or_default();
-        let age = now - created.max(restarted);
+        let age = now - since;
         let kind = if age > number(s, "answer_deadline_minutes") * 60. {
             "answer"
         } else if age > number(s, "ack_deadline_minutes") * 60.

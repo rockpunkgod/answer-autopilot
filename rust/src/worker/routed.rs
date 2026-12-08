@@ -204,6 +204,9 @@ pub fn run_native(st: &Settings, job: Job, exe: &Path) -> WorkResult<()> {
         Job::Model(id) | Job::Review(id) => id,
     };
     let mut db = Store::open(&st.home.join("autopilot.db"))?;
+    if matches!(job, Job::Model(_)) && !start_model(&mut db, st, id, Utc::now())? {
+        return Ok(());
+    }
     let local = local_intent::Ollama::new(st)?;
     if matches!(job, Job::Review(_)) {
         return review::supplement(&mut db, id, &local);

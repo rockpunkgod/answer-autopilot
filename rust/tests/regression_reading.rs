@@ -59,7 +59,7 @@ fn fs_read_012_first_unread_badge_breaks_normal_read_ties() {
         reader.notify(group, "侧栏出现未读角标（2 条）", true, when);
     }
     reader.notify("fixture-z", "当前打开的群画面有变化", true, when);
-    let ready = reader.ready(db, &settings, when, true).unwrap();
+    let ready = reader.ready(db, &settings, when).unwrap();
     assert_eq!(
         ready
             .iter()
@@ -68,49 +68,69 @@ fn fs_read_012_first_unread_badge_breaks_normal_read_ties() {
         ["fixture-z", "fixture-a", "fixture-b"]
     );
     assert_eq!(ready[0].priority, ready[1].priority);
-    let select = |reader: &mut Reader, on_duty| {
-        let ready = reader.ready(db, &settings, when, on_duty).unwrap();
+    let select = |reader: &mut Reader| {
+        let ready = reader.ready(db, &settings, when).unwrap();
         let sends = queue::schedule(db, &enabled, when, 300., true).unwrap();
         select_job(&ready, &sends.ready, &Default::default())
     };
-    assert_eq!(
-        select(&mut reader, true),
-        Some(("read:fixture-z".into(), false))
-    );
+    assert_eq!(select(&mut reader), Some(("read:fixture-z".into(), false)));
 
     db.execute(
         "INSERT INTO questions(group_name,student,status) VALUES('fixture-a','合成学生甲','NEEDS_CONTEXT')",
         [],
     )
     .unwrap();
-    assert_eq!(select(&mut reader, true), Some(("context".into(), false)));
+    assert_eq!(select(&mut reader), Some(("context".into(), false)));
 
     db.execute(
         "INSERT INTO questions(group_name,student,status,ack_state) VALUES('fixture-b','合成学生乙','READY','DUE')",
         [],
     )
     .unwrap();
-    assert_eq!(
-        select(&mut reader, true),
-        Some(("send:fixture-b".into(), true))
-    );
+    assert_eq!(select(&mut reader), Some(("send:fixture-b".into(), true)));
 
     reader.notify("fixture-b", "侧栏出现未读角标", true, when);
-    assert_eq!(
-        select(&mut reader, true),
-        Some(("read:fixture-b".into(), false))
-    );
+    assert_eq!(select(&mut reader), Some(("read:fixture-b".into(), false)));
+}
 
-    let mut off_duty = Reader::default();
-    off_duty.notify("fixture-z", "侧栏出现未读角标", true, when);
-    let ready = off_duty.ready(db, &settings, when, false).unwrap();
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_read_050_reads_and_task_table_continue_outside_the_answer_window() {
+    use answer_autopilot::cursor::reader::Reader;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let db = store.connection();
+    let mut st = Settings::load(dir.path());
+    st.values["duty_hours"] = json!("19:00-08:00");
+    st.values["duty_timezone"] = json!("Asia/Tokyo");
+    st.values["test_mode"] = json!(false);
+    st.values["groups"] = json!(["fixture-reading", "fixture-closed", "fixture-retry"]);
+    let moment = utc("2026-11-27T12:00:00+09:00");
+    assert!(!in_duty(&st, moment));
+    let when = moment.timestamp() as f64;
+    db.execute(
+        "INSERT INTO groups(name, enabled, retry_at) VALUES ('fixture-reading',1,0),('fixture-closed',0,0),('fixture-retry',1,?)",
+        [when + 120.],
+    )
+    .unwrap();
+    let mut reader = Reader::default();
+    let ready = reader.ready(db, &st, when).unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].name, "read:fixture-reading");
+    let (table, _) = reader.table(db, &st, when, &ready).unwrap();
+    let state = |name: &str| &table.iter().find(|r| r["group"] == name).unwrap()["state"];
+    assert_eq!(state("fixture-reading"), "READY");
+    assert_eq!(state("fixture-closed"), "SUSPENDED");
+    assert_eq!(state("fixture-retry"), "BLOCKED");
+
+    store
+        .put("calibrate:fixture-retry", &json!({"skip_open":false}))
+        .unwrap();
+    let ready = reader.ready(db, &st, when).unwrap();
     assert_eq!(
-        ready.iter().map(|job| job.kind).collect::<Vec<_>>(),
-        ["context"]
-    );
-    assert_eq!(
-        select(&mut off_duty, false),
-        Some(("send:fixture-b".into(), true))
+        (ready[0].name.as_str(), ready[0].priority),
+        ("read:fixture-retry", 3)
     );
 }
 
@@ -1862,7 +1882,7 @@ fn fs_read_041_unconfirmed_reads_add_up_to_the_overdue_limit_through_the_readers
         outcome.starts_with("ok") && outcome.ends_with("+alert") && asked == 15,
         "{outcome} {asked}"
     );
-    // A count left by a read ten hours ago (duty ended, group off, service stopped) was not being
+    // A count left by a read ten hours ago (paused, group off, service stopped) was not being
     // retried: the round starts again, also when the stored messages are past the resync time.
     let old = "2025-12-31T14:00:00+09:00";
     for tail_seen in [seen, old] {

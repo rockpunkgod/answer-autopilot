@@ -119,14 +119,11 @@ pub(super) fn view(
     let writing_down = truthy(writing) && writing["available"] == false;
     let archive = get(db, "archive:last_run")?;
     let archive_error = truthy(&archive["error"]);
-    let mut group_line = if on(s, "test_mode") {
+    let group_line = if on(s, "test_mode") {
         format!("测试模式：全天只读「{}」", cfg(s, "test_group"))
     } else {
         format!("{}/{} 个群开启", enabled.len(), groups.len())
     };
-    if !duty {
-        group_line.push_str("，非值守时段不收新题")
-    }
     let nodes = vec![
         node(
             "read",
@@ -136,10 +133,8 @@ pub(super) fn view(
                 "bad"
             } else if enabled.is_empty() {
                 "off"
-            } else if duty {
-                "ok"
             } else {
-                "idle"
+                "ok"
             },
             None,
             vec![
@@ -342,7 +337,7 @@ pub(super) fn view(
         ),
         node(
             "archive",
-            "非值守归档",
+            "作答时段空闲归档",
             "已答的题写成 Markdown，痛点汇总",
             if !on(s, "archive_enabled") {
                 "off"

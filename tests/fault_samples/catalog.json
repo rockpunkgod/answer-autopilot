@@ -9,11 +9,11 @@
     {
       "case_id": "FS-READ-001",
       "domain": "reading",
-      "title": "跨天与跨值守时段边界及测试模式群隔离",
+      "title": "跨午夜及周末作答时段边界与测试模式群隔离",
       "reproducible_offline": true,
       "suite": "regression_reading",
       "test_name": "fs_read_001_cross_midnight_and_weekend_duty_windows",
-      "historical_ref": "值守时段跨午夜及周末提前值守；测试模式严禁开启正式群"
+      "historical_ref": "作答时段跨午夜及周末提前开始；测试模式只读指定群"
     },
     {
       "case_id": "FS-READ-002",
@@ -113,7 +113,7 @@
     {
       "case_id": "FS-READ-012",
       "domain": "reading",
-      "title": "冷启动首次未读角标在同级定时读取中先调度，保留发送、补语境和值守规则",
+      "title": "冷启动首次未读角标在同级定时读取中先调度，全天保留发送与补语境的优先级",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "regression_reading",
@@ -1900,6 +1900,72 @@
       "suite": "vision_lib",
       "test_name": "grading::fs_vision_033_question_marks",
       "historical_ref": "合成半页看图输出与原色卷面标记"
+    },
+    {
+      "case_id": "FS-READ-049",
+      "domain": "reading",
+      "title": "浅蓝色置顶公告容许两侧窄蓝条，公告下方截断照片进入补读并可跨屏拼接",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_chat",
+      "test_name": "fs_read_049_accented_notice_exposes_cut_photo",
+      "historical_ref": "AA-080 合成双行公告、窄条和超宽对照；同套件 fs_read_049_accented_notice_history_joins_both_pages 验证两屏恢复整图"
+    },
+    {
+      "case_id": "FS-READ-050",
+      "domain": "reading",
+      "title": "作答时段外照常调度读群并显示任务，保留群开关、退避与人工校准",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "fs_read_050_reads_and_task_table_continue_outside_the_answer_window",
+      "historical_ref": "AA-081 合成调度表；工作台读取另由 requested_read_reaches_the_window_outside_the_answer_window 覆盖"
+    },
+    {
+      "case_id": "FS-TICKET-055",
+      "domain": "ticket",
+      "title": "全天收题与本地补发并入，开工后计算重试期限，先回收到再等候发送讲解",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_055_waiting_ticket_starts_its_clock_on_worker_admission",
+      "historical_ref": "AA-081 合成未开始工单、跨时段排队及全天设置"
+    },
+    {
+      "case_id": "FS-TICKET-056",
+      "domain": "ticket",
+      "title": "已开工、重试与工作台手动重开单在时段外继续，同一学生串行",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_056_started_and_manually_reopened_tickets_finish_outside_window",
+      "historical_ref": "AA-081 合成不同处理阶段、旧版重启和人工重开工单"
+    },
+    {
+      "case_id": "FS-INFRA-016",
+      "domain": "infrastructure",
+      "title": "自动归档在作答时段内且无在办工单时才开始",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::kernel::dispatch_tests::archive_idle_sweep_and_waiting_activity",
+      "historical_ref": "AA-081 合成作答时段、在办工单、全天空闲检查间隔和上次归档时间"
+    },
+    {
+      "case_id": "FS-INFRA-017",
+      "domain": "infrastructure",
+      "title": "开工前无超时告警，手动重试保留开始时刻，工作台与后台从开工起提示超时",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_017_waiting_deadlines_and_manual_retry",
+      "historical_ref": "AA-081 合成等待工单、工作台重试与模拟时钟"
+    },
+    {
+      "case_id": "FS-TICKET-057",
+      "domain": "ticket",
+      "title": "窗内建单从建单计时，窗外等待的工单从开工计时，再次处理保留原起点",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_057_deadline_origin_by_creation_window",
+      "historical_ref": "AA-081 合成开窗边界与延后开工"
     }
   ]
 }

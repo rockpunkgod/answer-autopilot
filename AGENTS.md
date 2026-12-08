@@ -6,7 +6,7 @@
 
 ## 1. 项目目标与业务边界
 
-Answer Autopilot 是在 Windows 企业微信桌面端无人值守运行的英语答疑系统：后台零侵入读消息（Win32 `PrintWindow` + `PostMessage`）→ 归题与原图 OCR / 批改识别 → 本地 Ollama 意图分流 → DeepSeek 题型规划、原卷检索、按 ANSWER 课程 Skill 作答与多重核验 → 分段拟人化发送 → 邮件告警、手机局域网接管与非值守归档。
+Answer Autopilot 是在 Windows 企业微信桌面端无人值守运行的英语答疑系统：后台零侵入读消息（Win32 `PrintWindow` + `PostMessage`）→ 归题与原图 OCR / 批改识别 → 本地 Ollama 意图分流 → DeepSeek 题型规划、原卷检索、按 ANSWER 课程 Skill 作答与多重核验 → 分段拟人化发送 → 邮件告警、手机局域网接管与空闲归档。
 
 **单一事实来源（SSOT）索引：**
 
@@ -43,7 +43,7 @@ Answer Autopilot 是在 Windows 企业微信桌面端无人值守运行的英语
    - 发出前学生补发并入同一工单重答；同一学生维持连续对话上下文；缺题面先往前翻记录，翻不到再请补发；多题先拆任务逐个讲；
    - 作文、写作、素材类必须走写作 Skill，禁止路由至阅读；
    - 请学生重拍清晰图**唯一标准是人眼能否看清印刷字**（挡住/涂改/拍糊/漏拍），程序没认出但人眼能看清的必须改识别，不得推给学生；
-   - 值守时段仅控制收题：时段外不收新题，已收工单必须答完、发完再停。
+   - 全天读群收题。自动处理只在作答时段内开始，时段外的新题等到开窗后再回“收到”、讲解；已开始的工单答完、发完。工作台手动重判、重生成照常执行。
 4. **全配置可前端化。** 新增设置项必须同步更新 `rust/src/settings_defaults.json`、`rust/src/config.rs`、`rust/src/settings_view.rs`（及必要路由 `rust/src/workbench_router.rs`）和 `helpdesk/autopilot/ui/app.js`。
 5. **外部课程仓库只读。** `E:\作业帮\.tools\ANSWER-acceptance-1c388a0` 只读不改；群交付规范见 `helpdesk/autopilot/answer_spec.md`。
 6. **授权边界。** 未经用户明确授权，严禁执行 `git commit`、`git push`、正式发布、替换 GitHub Release、重启或修改正在运行的生产实例。

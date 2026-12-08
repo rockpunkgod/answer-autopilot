@@ -13,7 +13,12 @@ struct WindowJobs {
 }
 
 impl WindowJobs {
-    fn perform(&mut self, st: &Settings, request: &Value) -> Result<Value> {
+    fn perform(
+        &mut self,
+        st: &Settings,
+        request: &Value,
+        open: impl FnOnce(&Settings, &Arc<AtomicBool>) -> Result<WindowService>,
+    ) -> Result<Value> {
         let group = request["group"]
             .as_str()
             .ok_or_else(|| error("缺少调度群名"))?;
@@ -50,16 +55,8 @@ impl WindowJobs {
         } else {
             Value::Null
         };
-        if action == "read"
-            && !in_duty(st, Utc::now())
-            && !ledger::kv(&db, &format!("calibrate:{group}"))?
-                .as_ref()
-                .is_some_and(truthy)
-        {
-            return Ok(json!({"executed":false}));
-        }
         if self.window.is_none() {
-            self.window = Some(open_window(st, &self.stop)?);
+            self.window = Some(open(st, &self.stop)?);
         }
         let ui = self.window.as_mut().unwrap();
         let (mode, cache, hours, known) = read_config(st);
@@ -124,10 +121,48 @@ pub fn serve(home: &Path) -> std::result::Result<(), Box<dyn std::error::Error>>
         let line = line?;
         let result = serde_json::from_str::<Value>(&line)
             .map_err(error)
-            .and_then(|request| jobs.perform(&Settings::load(home), &request));
+            .and_then(|request| jobs.perform(&Settings::load(home), &request, open_window));
         let reply = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
         writeln!(output, "{reply}")?;
         output.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requested_read_reaches_the_window_outside_the_answer_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+        let db = store.connection();
+        let mut st = Settings::load(dir.path());
+        let moment = Utc::now();
+        let start = moment + chrono::Duration::hours(3);
+        let end = start + chrono::Duration::hours(1);
+        st.values["duty_hours"] = json!(format!("{}-{}", start.format("%H:%M"), end.format("%H:%M")));
+        st.values["weekend_duty_start"] = json!(start.format("%H:%M").to_string());
+        st.values["duty_timezone"] = json!("UTC");
+        st.values["test_mode"] = json!(false);
+        st.values["groups"] = json!(["fixture-reading", "fixture-closed"]);
+        assert!(!in_duty(&st, moment));
+        db.execute(
+            "INSERT INTO groups(name, enabled) VALUES ('fixture-reading',1),('fixture-closed',0)",
+            [],
+        )
+        .unwrap();
+        let mut jobs = WindowJobs::default();
+        // Stop at the window factory. This exercises the request path without opening WeCom.
+        let mut request = |group: &str| {
+            jobs.perform(&st, &json!({"action":"read", "group":group}), |_, _| {
+                Err(error("synthetic window requested"))
+            })
+        };
+        assert!(request("fixture-reading").unwrap_err().to_string().contains("synthetic window requested"));
+        assert_eq!(request("fixture-closed").unwrap()["executed"], false);
+        put(db, "paused", &json!(true)).unwrap();
+        assert_eq!(request("fixture-reading").unwrap()["executed"], false);
+    }
 }

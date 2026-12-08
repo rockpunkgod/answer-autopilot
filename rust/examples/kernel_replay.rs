@@ -103,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 if let Some(note) = v["note"].as_str() {
                     engine.notify(&s(&v["group"]), note, v["urgent"] == true, time)
                 }
-                let jobs = engine.ready(db, &st, time, v["on"] == true)?;
+                let jobs = engine.ready(db, &st, time)?;
                 let q = queue::schedule(
                     db,
                     &names,

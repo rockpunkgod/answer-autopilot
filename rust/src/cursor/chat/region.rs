@@ -2,6 +2,33 @@ use super::{Box4, Error, PhotoCheck, Result, Row, UNREAD, contrast, sub, top_pil
 use image::RgbImage;
 use std::collections::{BTreeSet, HashMap};
 
+fn panel_edge(im: &RgbImage, row: u32, right: bool) -> [u8; 3] {
+    let w = im.width();
+    let margin = (w / 100).max(2);
+    let max_bar = (w / 100).max(8);
+    let pixel = |x: u32| im.get_pixel(if right { w - 1 - x } else { x }, row).0;
+    // Channel spread is 33 on the panel, 51 on the antialiased edge and over 180 in the bar.
+    let spread = |[r, g, b]: [u8; 3]| r.max(g).max(b) - r.min(g).min(b);
+    let probe = pixel(margin);
+    if spread(probe) < 48 {
+        return probe;
+    }
+    let start = (0..margin)
+        .rev()
+        .find(|&x| spread(pixel(x)) < 48)
+        .map_or(0, |x| x + 1);
+    for x in margin + 1..=(start + max_bar).min(w - 1) {
+        let color = pixel(x);
+        if spread(color) < 48 {
+            if (start..x).any(|i| spread(pixel(i)) >= 70) {
+                return color;
+            }
+            break;
+        }
+    }
+    probe
+}
+
 /// The group announcement stays fixed while bubbles scroll underneath it.
 pub(super) fn pinned_bottom(im: &RgbImage, background: [u8; 3], rows: &[Row]) -> Option<u32> {
     let (w, h) = im.dimensions();
@@ -23,17 +50,24 @@ pub(super) fn pinned_bottom(im: &RgbImage, background: [u8; 3], rows: &[Row]) ->
         if y >= h {
             continue;
         }
-        let margin = (w / 100).max(2);
-        let fill = im.get_pixel(margin, y).0;
+        let fill = panel_edge(im, y, false);
         if fill[0] >= fill[1]
             || fill[1] >= fill[2]
             || fill == background
-            || im.get_pixel(w - 1 - margin, y).0 != fill
+            || panel_edge(im, y, true) != fill
         {
             continue;
         }
+        let margin = (w / 100).max(2);
+        let last_probe = (margin + (w / 100).max(8)).min(w - 1);
+        // The antialiased bar tips can be 11 levels off the fill, the chat background at least 24.
         let spans_panel = |row| {
-            im.get_pixel(margin, row).0 == fill && im.get_pixel(w - 1 - margin, row).0 == fill
+            [false, true].into_iter().all(|right| {
+                (margin..=last_probe).any(|offset| {
+                    let x = if right { w - 1 - offset } else { offset };
+                    contrast(im.get_pixel(x, row).0, fill) <= 12
+                })
+            })
         };
         let start = (0..y).rev().take_while(|&row| spans_panel(row)).count() as u32;
         let end = (y..h).find(|&row| !spans_panel(row)).unwrap_or(h);

@@ -183,6 +183,7 @@ fn kv(db: &Connection, k: &str) -> Result<Option<Value>, String> {
 }
 pub fn settings_view(settings: &Settings, db: &Connection, bundle: &Path) -> Result<Value, String> {
     let mut value = settings.public();
+    value["duty_hours_hint"] = json!("全天收题，仅在作答时段内开始处理新题并调用 DeepSeek。时段外收到的题，到点后先回“收到”再讲解。留空表示全天作答，跨午夜可填 20:00-08:00。");
     let home = &settings.home;
     let deepseek = key(home, "deepseek.key", "DEEPSEEK_API_KEY");
     let u2 = key(home, "u2.key", "UNISOUND_API_KEY");

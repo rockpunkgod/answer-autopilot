@@ -9,7 +9,7 @@ use crate::{
     local_intent::{self, LocalModel},
     store::{Store, rows},
 };
-use chrono::{Local, SecondsFormat};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use rusqlite::{TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
@@ -73,6 +73,15 @@ pub fn recover(store: &mut Store, st: &Settings) -> WorkResult<()> {
             params![g, st.initially_enabled(g)],
         )?;
     }
+    // A supplement or restart can clear the only evidence of work done by an older worker.
+    let started = format!("SELECT q.id,q.created_at FROM questions q
+        WHERE q.status IN ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED','SENDING')
+        AND NOT {NOT_STARTED} AND NOT EXISTS (SELECT 1 FROM kv WHERE key='deadline_from:' || q.id)");
+    for row in rows(&tx, &started, [])? {
+        let since =
+            crate::cursor::ledger::event_timestamp_value(&row["created_at"]).unwrap_or_else(now);
+        put(&tx, &format!("deadline_from:{}", qid(&row)?), &json!(since))?;
+    }
     tx.execute(
         "UPDATE questions SET status='READY' WHERE status='CLASSIFYING'",
         [],
@@ -85,22 +94,38 @@ pub fn recover(store: &mut Store, st: &Settings) -> WorkResult<()> {
     tx.commit()?;
     Ok(())
 }
+
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub enum Job {
     Review(i64),
     Model(i64),
 }
-pub fn scheduled(store: &Store, settle: f64, time: f64) -> WorkResult<Vec<Job>> {
+/// Shared with the workbench and deadline watchdog. Older tickets may predate the start marker.
+pub(crate) const NOT_STARTED: &str = "(q.status IN ('COLLECTING','READY') AND q.ack_state='PENDING'
+    AND COALESCE(q.ack_at,0)=0 AND q.attempts=0 AND q.next_try_at=0 AND q.context_searched=0
+    AND q.last_error IS NULL AND q.intent_result IS NULL AND q.grading IS NULL
+    AND q.kind IS NULL AND q.plan IS NULL AND q.context_plan IS NULL
+    AND NOT EXISTS (SELECT 1 FROM kv WHERE key='deadline_from:' || q.id))";
+
+pub fn scheduled(
+    store: &Store,
+    st: &Settings,
+    moment: DateTime<Utc>,
+    busy: Option<&str>,
+) -> WorkResult<Vec<Job>> {
     let db = store.connection();
+    let time = moment.timestamp_micros() as f64 / 1e6;
+    let settle = st.values["settle_seconds"].as_f64().unwrap_or(20.);
     db.execute(
-        "UPDATE questions SET status='READY' WHERE status='COLLECTING' AND updated_at<=?",
-        [time - settle],
+        "UPDATE questions SET status='READY' WHERE status='COLLECTING' AND updated_at<=? AND group_name IS NOT ?",
+        params![time - settle, busy],
     )?;
-    ready_jobs(store, time)
+    ready_jobs(store, time, crate::duty::in_duty(st, moment))
 }
-fn ready_jobs(store: &Store, time: f64) -> WorkResult<Vec<Job>> {
+fn ready_jobs(store: &Store, time: f64, on_duty: bool) -> WorkResult<Vec<Job>> {
     let db = store.connection();
     let mut jobs = Vec::new();
+    // A review decides whether an incoming text belongs to the ticket. Intake runs all day.
     for row in rows(db, "SELECT key FROM kv WHERE key LIKE 'review:%'", [])? {
         if let Some(id) = s(&row["key"])
             .strip_prefix("review:")
@@ -109,11 +134,61 @@ fn ready_jobs(store: &Store, time: f64) -> WorkResult<Vec<Job>> {
             jobs.push(Job::Review(id))
         }
     }
-    for row in rows(db,"SELECT q.id FROM questions q WHERE q.status IN ('READY','CLASSIFIED') AND q.next_try_at<=? AND NOT EXISTS (
-        SELECT 1 FROM questions earlier WHERE earlier.group_name=q.group_name AND earlier.student=q.student AND earlier.id<q.id
-        AND earlier.status IN ('READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING')) ORDER BY q.id",[time])?{jobs.push(Job::Model(qid(&row)?))}
+    let sql = format!("{} ORDER BY q.id", model_candidates());
+    for row in rows(db, &sql, params![on_duty, time])? {
+        jobs.push(Job::Model(qid(&row)?));
+    }
     Ok(jobs)
 }
+
+fn model_candidates() -> String {
+    // Finish work that already started (including an explicit reclassification) before the next
+    // new ticket for this student. Within each class keep the existing ticket order.
+    format!("WITH open AS (
+        SELECT q.id,q.group_name,q.student,q.status,q.next_try_at,q.created_at,{NOT_STARTED} AS waiting
+        FROM questions q WHERE q.status IN ('READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING'))
+        SELECT q.id,q.waiting,q.created_at FROM open q WHERE q.status IN ('READY','CLASSIFIED')
+        AND q.next_try_at<=?2 AND (?1 OR NOT q.waiting)
+        AND NOT EXISTS (SELECT 1 FROM open other WHERE other.group_name=q.group_name
+            AND other.student=q.student AND other.id<>q.id AND (other.status IN ('CLASSIFYING','ANSWERING')
+            OR other.waiting<q.waiting OR (other.waiting=q.waiting AND other.id<q.id)))")
+}
+
+/// Recheck eligibility on dequeue. The first admitted worker starts the ticket's deadline clock.
+pub fn start_model(
+    store: &mut Store,
+    st: &Settings,
+    id: i64,
+    moment: DateTime<Utc>,
+) -> WorkResult<bool> {
+    let tx = store
+        .connection_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let time = moment.timestamp_micros() as f64 / 1e6;
+    let sql = format!("{} AND q.id=?3", model_candidates());
+    let Some(row) = rows(
+        &tx,
+        &sql,
+        params![crate::duty::in_duty(st, moment), time, id],
+    )?
+    .pop() else {
+        return Ok(false);
+    };
+    let since = crate::cursor::ledger::event_timestamp_value(&row["created_at"])
+        .filter(|&created| {
+            row["waiting"] != 1
+                || DateTime::from_timestamp(created.floor() as i64, 0)
+                    .is_some_and(|at| crate::duty::in_duty(st, at))
+        })
+        .unwrap_or(time);
+    tx.execute(
+        "INSERT OR IGNORE INTO kv(key,value) VALUES(?,?)",
+        params![format!("deadline_from:{id}"), json!(since).to_string()],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
 pub fn retry(
     store: &Store,
     row: &Value,

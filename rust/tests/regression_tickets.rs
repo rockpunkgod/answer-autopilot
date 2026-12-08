@@ -92,6 +92,328 @@ fn msg<'a>(group: &'a str, sender: &'a str, kind: &'a str, text: &'a str) -> Stu
     }
 }
 
+fn answer_window() -> (
+    tempfile::TempDir,
+    Store,
+    answer_autopilot::config::Settings,
+    chrono::DateTime<chrono::Utc>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let mut st = answer_autopilot::config::Settings::load(dir.path());
+    st.values.insert("duty_hours".into(), "19:00-08:00".into());
+    st.values
+        .insert("duty_timezone".into(), "Asia/Tokyo".into());
+    let opens = "2026-12-08T19:00:00+09:00".parse().unwrap();
+    (dir, store, st, opens)
+}
+
+#[test]
+fn fs_ticket_055_waiting_ticket_starts_its_clock_on_worker_admission() {
+    use answer_autopilot::worker::{self, Job};
+    use chrono::TimeDelta;
+
+    struct Offline;
+    impl LocalModel for Offline {
+        fn model(&self) -> &str {
+            "fixture"
+        }
+        fn chat(
+            &self,
+            _: &Value,
+            _: Option<Duration>,
+            _: Option<Duration>,
+        ) -> Result<Value, String> {
+            Err("offline fixture".into())
+        }
+    }
+
+    let (_dir, mut store, mut st, opens) = answer_window();
+    let morning = opens - TimeDelta::hours(10);
+    let before = opens - TimeDelta::seconds(1);
+    let closed = opens + TimeDelta::hours(13);
+    let at = morning.to_rfc3339();
+    let seconds = morning.timestamp() as f64;
+    let add = |store: &mut Store, words: &str, time| {
+        record_student(
+            store.connection_mut(),
+            &msg("测试", "学生甲", "text", words),
+            true,
+            time,
+            &at,
+        )
+        .unwrap()
+        .0
+    };
+    let row = |store: &Store, id| {
+        rows(
+            store.connection(),
+            "SELECT * FROM questions WHERE id=?",
+            [id],
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+    };
+    let id = add(&mut store, "请讲第一题", seconds);
+    assert!(
+        worker::scheduled(&store, &st, before, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(row(&store, id)["status"], "READY");
+
+    // Local intake can still merge a supplement, without starting an answer or its deadline.
+    assert_eq!(add(&mut store, "还有第二题", seconds + 200.), id);
+    assert_eq!(
+        worker::scheduled(&store, &st, before, None).unwrap(),
+        [Job::Review(id)]
+    );
+    worker::review::supplement(&mut store, id, &Offline).unwrap();
+    assert_eq!(row(&store, id)["status"], "COLLECTING");
+    assert_eq!(add(&mut store, "请一起解释原因", seconds + 210.), id);
+    assert!(
+        worker::scheduled(&store, &st, before, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!worker::start_model(&mut store, &st, id, before).unwrap());
+    assert_eq!(row(&store, id)["ack_state"], "PENDING");
+
+    assert_eq!(
+        worker::scheduled(&store, &st, opens, None).unwrap(),
+        [Job::Model(id)]
+    );
+    // A job left in the channel until closing has still made no model call.
+    assert!(!worker::start_model(&mut store, &st, id, closed).unwrap());
+    let key = format!("deadline_from:{id}");
+    assert!(store.get(&key).unwrap().is_none());
+    let next_open = opens + TimeDelta::days(1);
+    assert!(worker::start_model(&mut store, &st, id, next_open).unwrap());
+    let start = next_open.timestamp() as f64;
+    assert_eq!(store.get(&key).unwrap(), Some(json!(start)));
+
+    st.values.insert("max_attempts".into(), 1.into());
+    st.values
+        .insert("answer_deadline_minutes".into(), 60.into());
+    store
+        .connection()
+        .execute("UPDATE questions SET status='CLASSIFYING' WHERE id=?", [id])
+        .unwrap();
+    worker::retry(
+        &store,
+        &row(&store, id),
+        "CLASSIFYING",
+        "fixture",
+        false,
+        &st,
+        start + 1.,
+    )
+    .unwrap();
+    assert_eq!(row(&store, id)["status"], "READY");
+    assert!(worker::start_model(&mut store, &st, id, next_open + TimeDelta::minutes(2)).unwrap());
+    assert_eq!(store.get(&key).unwrap(), Some(json!(start)));
+    worker::retry(
+        &store,
+        &row(&store, id),
+        "READY",
+        "fixture",
+        false,
+        &st,
+        start + 3601.,
+    )
+    .unwrap();
+    assert_eq!(row(&store, id)["status"], "FAILED");
+
+    // A second waiting question has a deterministic single-stem plan. Its normal classification
+    // makes the acknowledgement due at opening. Replay the receipt to check the delivery delay.
+    let words = "这道题为什么不选B？";
+    let receipt = add(&mut store, words, seconds);
+    let stem = "12. What does the student mean?";
+    let (ticket, photo) = record_student(
+        store.connection_mut(),
+        &msg("测试", "学生甲", "image", stem),
+        true,
+        seconds + 1.,
+        &at,
+    )
+    .unwrap();
+    assert_eq!(ticket, receipt);
+    assert!(
+        worker::scheduled(&store, &st, before, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        worker::scheduled(&store, &st, opens, None).unwrap(),
+        [Job::Model(receipt)]
+    );
+    assert!(worker::start_model(&mut store, &st, receipt, opens).unwrap());
+    let page =
+        json!({"id":photo,"question_id":receipt,"kind":"image","image_number":1,"text":stem});
+    let mut q =
+        json!({"id":receipt,"parts":[{"kind":"text","text":words},page],"image_catalog":[page]});
+    let mut row_for_receipt = row(&store, receipt);
+    assert!(matches!(
+        worker::begin(
+            &mut store,
+            &st,
+            &mut row_for_receipt,
+            &mut q,
+            &Offline,
+            opens.timestamp() as f64
+        )
+        .unwrap(),
+        worker::IntakeOutcome::Classified
+    ));
+    let db = store.connection();
+    let delay = st.values["answer_delay_seconds"].as_f64().unwrap();
+    let ready = |time| {
+        answer_autopilot::cursor::queue::schedule(db, &["测试".into()], time, delay, true)
+            .unwrap()
+            .ready
+    };
+    let ack_at = opens.timestamp() as f64;
+    assert_eq!(ready(ack_at)["测试"]["kind"], "ack");
+    db.execute(
+        "UPDATE questions SET status='ANSWERED',ack_state='SENT',ack_at=? WHERE id=?",
+        params![ack_at, receipt],
+    )
+    .unwrap();
+    assert!(ready(ack_at + delay - 1.).is_empty());
+    assert_eq!(ready(ack_at + delay)["测试"]["kind"], "answer");
+}
+
+#[test]
+fn fs_ticket_057_deadline_origin_by_creation_window() {
+    use answer_autopilot::worker::start_model;
+    use chrono::TimeDelta;
+
+    let (_dir, mut store, st, opens) = answer_window();
+    let admitted = opens + TimeDelta::minutes(5);
+    for (student, created, expected) in [
+        ("甲", opens - TimeDelta::seconds(1), admitted),
+        ("乙", opens, opens),
+    ] {
+        let db = store.connection();
+        db.execute(
+            "INSERT INTO questions(group_name,student,status,created_at) VALUES('fixture',?,'READY',?)",
+            params![student, created.to_rfc3339()],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        for when in [admitted, admitted + TimeDelta::minutes(1)] {
+            assert!(start_model(&mut store, &st, id, when).unwrap());
+            assert_eq!(
+                store.get(&format!("deadline_from:{id}")).unwrap(),
+                Some(json!(expected.timestamp() as f64))
+            );
+        }
+    }
+}
+
+#[test]
+fn fs_ticket_056_started_and_manually_reopened_tickets_finish_outside_window() {
+    use answer_autopilot::worker::{self, Job::Model};
+    use chrono::TimeDelta;
+
+    let (_dir, mut store, st, opens) = answer_window();
+    let closed = opens - TimeDelta::minutes(1);
+    let created = opens - TimeDelta::hours(12);
+    for (id, student, status) in [
+        (1, "甲", "READY"),
+        (2, "甲", "READY"),
+        (3, "乙", "READY"),
+        (4, "乙", "CLASSIFIED"),
+        (5, "丙", "CLASSIFYING"),
+        (6, "丁", "ANSWERING"),
+        (7, "戊", "READY"),
+        (8, "己", "READY"),
+        (9, "庚", "READY"),
+    ] {
+        store.connection().execute(
+            "INSERT INTO questions(id,group_name,student,status,created_at,updated_at) VALUES(?,'测试',?,?,?,?)",
+            params![id, student, status, created.to_rfc3339(), created.timestamp()],
+        ).unwrap();
+    }
+    store
+        .put("deadline_from:2", &json!(created.timestamp()))
+        .unwrap();
+    let db = store.connection();
+    db.execute("UPDATE questions SET attempts=1 WHERE id=3", [])
+        .unwrap();
+    db.execute(
+        "UPDATE questions SET ack_state='SENT',ack_at=? WHERE id=7",
+        [created.timestamp()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE questions SET next_try_at=? WHERE id=8",
+        [closed.timestamp() + 3],
+    )
+    .unwrap();
+    db.execute("UPDATE questions SET context_searched=1 WHERE id=9", [])
+        .unwrap();
+    worker::recover(&mut store, &st).unwrap();
+    // An old in-flight answer can receive a supplement immediately after restart. Recollection
+    // clears its plan and retry fields, but must preserve its original clock and off-hours eligibility.
+    let added = closed - TimeDelta::minutes(3);
+    assert_eq!(
+        record_student(
+            store.connection_mut(),
+            &msg("测试", "丁", "text", "补充第二题的题干"),
+            false,
+            added.timestamp() as f64,
+            &added.to_rfc3339(),
+        )
+        .unwrap()
+        .0,
+        6
+    );
+    let jobs = worker::scheduled(&store, &st, closed, None).unwrap();
+    assert_eq!(
+        jobs,
+        [Model(2), Model(3), Model(5), Model(6), Model(7), Model(9)]
+    );
+    let jobs = worker::scheduled(&store, &st, closed + TimeDelta::seconds(3), None).unwrap();
+    assert!(jobs.contains(&Model(8)));
+    assert!(worker::start_model(&mut store, &st, 5, closed).unwrap());
+    assert_eq!(
+        store.get("deadline_from:5").unwrap().unwrap().as_f64(),
+        Some(created.timestamp() as f64)
+    );
+    assert!(worker::start_model(&mut store, &st, 2, closed).unwrap());
+    assert_eq!(
+        store.get("deadline_from:2").unwrap(),
+        Some(json!(created.timestamp()))
+    );
+    // Reopening the window must not dispatch the older waiting ticket alongside the manual job.
+    store
+        .connection()
+        .execute("UPDATE questions SET status='CLASSIFYING' WHERE id=2", [])
+        .unwrap();
+    assert!(
+        !worker::scheduled(&store, &st, opens, None)
+            .unwrap()
+            .contains(&Model(1))
+    );
+    assert!(!worker::start_model(&mut store, &st, 1, opens).unwrap());
+    store
+        .connection()
+        .execute("UPDATE questions SET status='SENT' WHERE id IN (2,3)", [])
+        .unwrap();
+    assert!(
+        worker::scheduled(&store, &st, opens, None)
+            .unwrap()
+            .contains(&Model(1))
+    );
+    assert!(
+        worker::scheduled(&store, &st, closed, None)
+            .unwrap()
+            .contains(&Model(4))
+    );
+}
+
 #[test]
 fn fs_ticket_007_teacher_mentions_preserve_pending_work_and_isolate_unresolved_reminders() {
     use answer_autopilot::{

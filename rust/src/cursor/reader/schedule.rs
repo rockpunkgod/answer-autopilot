@@ -247,13 +247,7 @@ impl Reader {
         Ok(())
     }
     /// A group's first unread alert breaks ties between ordinary polls only.
-    pub fn ready(
-        &mut self,
-        db: &Connection,
-        st: &Settings,
-        when: f64,
-        on_duty: bool,
-    ) -> Result<Vec<ReadJob>> {
+    pub fn ready(&mut self, db: &Connection, st: &Settings, when: f64) -> Result<Vec<ReadJob>> {
         let configured = st.values["groups"]
             .as_array()
             .into_iter()
@@ -292,12 +286,6 @@ impl Reader {
                 continue;
             }
             let calibrate = ledger::kv(db, &format!("calibrate:{group}"))?.is_some();
-            if !on_duty && !calibrate {
-                task.notice = Notice::Ordinary;
-                task.note.clear();
-                task.ready_since = 0.;
-                continue;
-            }
             if task.release <= 0. {
                 task.release = when
             } else {
@@ -449,12 +437,7 @@ impl Reader {
     ) -> Result<Option<String>> {
         cancelled(stop)?;
         self.scan(db, d, st)?;
-        let jobs = self.ready(
-            db,
-            st,
-            epoch(),
-            crate::duty::in_duty(st, chrono::Utc::now()),
-        )?;
+        let jobs = self.ready(db, st, epoch())?;
         if let Some(job) = jobs.first() {
             self.run_job(db, d, nav, st, job, stop)?;
             Ok(Some(job.group.clone()))

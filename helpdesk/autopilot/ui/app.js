@@ -58,13 +58,13 @@ async function refreshShell() {
   else if (o.paused) { text = '已暂停'; cls = 'warn'; }
   else if (o.remote) { text = '手机接管中'; cls = 'warn'; }
   else if (o.test_mode) { text = '测试模式'; cls = 'warn'; }
-  else if (!o.duty.active) { text = '非值守时段'; cls = 'info'; }
+  else if (!o.duty.active) { text = '作答时段外，照常收题'; cls = 'info'; }
   pill.className = 'pill ' + cls; pill.textContent = text;
   $('#pauseBtn').textContent = o.paused ? '恢复运行' : '暂停全部';
   $('#pauseBtn').className = 'btn' + (o.paused ? ' primary' : '');
   const banners = [];
   if ((o.late || []).length) banners.push(['bad', `有 ${o.late.length} 道题超时：` + o.late.map(l => `#${l.id} ${l.student} ${l.kind === 'answer' ? `${l.minutes} 分钟未答完（时限 ${o.deadlines.answer} 分钟）` : `${l.minutes} 分钟未回“收到”（时限 ${o.deadlines.ack} 分钟）`}`).join('；'), '#/questions', '查看']);
-  if (o.test_mode) banners.push(['warn', `测试模式：全天值守，只处理「${o.test_mode.group}」群；其他群暂停读取和发送。`, '#/settings', '关闭测试模式']);
+  if (o.test_mode) banners.push(['warn', `测试模式：全天收题、全天作答，只处理「${o.test_mode.group}」群；其他群暂停读取和发送。`, '#/settings', '关闭测试模式']);
   if (o.remote) banners.push(['warn', `“${o.remote}”正在操作企业微信窗口，程序暂停读取和发送；闲置 3 分钟或离开那一页会自动交还。`, '#/wecom', '查看']);
   if (!o.groups.length) banners.push(['info', '欢迎使用，请先添加需要答疑的企业微信群。', '#/groups', '添加群']);
   if ((o.held || []).length) banners.push(['bad', `有 ${o.held.length} 道题的一段消息发送结果无法确认，已暂停这道题（群照常读取）：#${o.held.join('、#')}。请打开题目，确认“已发出”或“补发”。`, '#/questions', '去处理']);
@@ -81,7 +81,7 @@ async function refreshShell() {
     ? `周一至周五 ${esc(o.duty.hours)}<br>周六、周日 ${esc(o.duty.weekend_start)}-${esc(o.duty.hours.split('-')[1])}`
     : esc(o.duty.hours || '全天');
   $('#navStatus').innerHTML = `心跳 ${o.service.heartbeat_age == null ? '—' : o.service.heartbeat_age + ' 秒前'}<br>
-    工作进程重启 ${o.service.worker_restarts} 次<br>值守：${schedule}`;
+    工作进程重启 ${o.service.worker_restarts} 次<br>作答时段：${schedule}`;
   return o;
 }
 $('#pauseBtn').onclick = async () => { await act('/api/pause', {paused: !(overview && overview.paused)}); refreshShell(); render(); };
@@ -420,14 +420,14 @@ const FIELDS = [
     ['max_message_chars', '单条消息字数上限', 'number', '回答按自然段逐条发送；超过这个长度的段落会在句末再拆开'],
     ['segment_interval_seconds', '段与段间隔（秒）', 'number', '两条消息之间停顿多久'],
   ]],
-  ['节奏与值守', [
+  ['节奏与作答时段', [
     ['poll_seconds', '每群兜底读取间隔（秒）', 'number', '开启的群在周期内错开读取；检测到新消息会提前读取'],
     ['settle_seconds', '收到前等待（秒）', 'number', '学生停发这么久才算这一问发完，再回“收到”并作答；之后在回答发出前补发的消息也会并进同一道题重新作答'],
-    ['ack_deadline_minutes', '回“收到”时限（分钟）', 'number', '从学生第一条消息算起，超过这个时间还没回“收到”，总览和活动记录会提示'],
-    ['answer_deadline_minutes', '答完时限（分钟）', 'number', '从学生第一条消息算起，讲解要在这个时间内发完。看图判对错最多占用其中五分之一，等不及就先按现有结果作答；模型出错每 2 分钟内重试，过了时限仍失败才记为失败'],
-    ['test_mode', '测试模式', 'boolean', '开启后全天值守，只读、只答、只发「测试」群；其他群的开关不变，但暂停读取和发送（已收下还没发完的题，关掉测试模式后接着发）。测完记得关掉。'],
-    ['duty_hours', '值守时段', 'duty', '只管收新题：时段外不读新消息，但已收下的题会全部答完、发完再停。留空为全天；跨午夜写成 20:00-08:00'],
-    ['weekend_duty_start', '周末开始时间', 'time', '周六、周日按此时间开始，结束时间沿用上面的设置。留空沿用平日时段；全天值守时忽略此项。'],
+    ['ack_deadline_minutes', '回“收到”时限（分钟）', 'number', '从学生第一条消息算起；作答时段外收到的题，从开窗开始处理时算起，超过这个时间还没回“收到”，总览和活动记录会提示'],
+    ['answer_deadline_minutes', '答完时限（分钟）', 'number', '从学生第一条消息算起；作答时段外收到的题，从开窗开始处理时算起，讲解要在这个时间内发完。看图判对错最多占用其中五分之一，等不及就先按现有结果作答；模型出错每 2 分钟内重试，过了时限仍失败才记为失败'],
+    ['test_mode', '测试模式', 'boolean', '开启后全天收题、全天作答，只读、只答、只发「测试」群；其他群的开关不变，但暂停读取和发送（已收下还没发完的题，关掉测试模式后接着发）。测完记得关掉。'],
+    ['duty_hours', '作答时段', 'duty'],
+    ['weekend_duty_start', '周末作答开始', 'time', '周六、周日从此时开始作答，结束时间沿用上面的设置。留空沿用平日时段。'],
     ['duty_timezone', '时区', 'text', '如 Asia/Tokyo、Asia/Shanghai'],
     ['max_attempts', '最多重试次数', 'number', '模型连续失败超过次数后标记为失败'],
   ]],
@@ -457,8 +457,8 @@ const FIELDS = [
     ['u2_timeout_seconds', '每张图等待（秒）', 'number', '10–600 秒；同一张图读过一次就复用结果'],
     ['u2_base_url', 'API 地址', 'text', '默认 https://maas-api.unisound.com/v1（OpenAI 兼容）'],
   ]],
-  ['非值守整理归档', [
-    ['archive_enabled', '非值守时段自动整理', 'boolean', '值守结束、手上的题答完后，把这段时间答完的题整理成 Markdown（原题、答案、学生痛点），提交到下面的仓库。每次只整理上次之后的新题。'],
+  ['空闲整理归档', [
+    ['archive_enabled', '作答时段空闲时自动整理', 'boolean', '作答时段内，手上的题全部办完后，把这段时间答完的题整理成 Markdown（原题、答案、学生痛点），提交到下面的仓库。每次只整理上次之后的新题。'],
     ['archive_repo_dir', '归档仓库目录', 'text', '本机文件夹，例如 D:\\答疑档案；不存在会自动建成 git 仓库'],
     ['archive_remote', 'GitHub 仓库地址', 'text', '例如 https://github.com/你的账号/答疑档案.git，请用私有仓库；留空只在本机提交。推送用本机 git 已登录的账号'],
     ['archive_push', '整理后推送到 GitHub', 'boolean', ''],
@@ -488,7 +488,7 @@ const FIELDS = [
     ['image_lookback_hours', '原图查找范围（小时）', 'number', ''],
     ['read_cursor_mode', '已读位置', 'cursor', '默认并跑，仍按原算法读取。完成真实案例回放和测试群验收后再切换。'],
     ['history_recovery_pages', '原算法最多回查（屏）', 'number', '先查 15、30 屏，仍未找到时按此上限回查。多证据模式最多回查 15 屏。'],
-    ['resync_after_hours', '超过多久不再往回翻（小时）', 'number', '上次读到的消息早于这么久（比如隔了非值守时段、群关过一阵），就不往回翻，按当前画面重新同步：只处理最后一次老师回复之后的学生消息。默认 3；填 0 则总是往回翻。'],
+    ['resync_after_hours', '超过多久不再往回翻（小时）', 'number', '上次读到的消息早于这么久（比如群关过一阵），就不往回翻，按当前画面重新同步：只处理最后一次老师回复之后的学生消息。默认 3；填 0 则总是往回翻。'],
     ['skill_root', '课程 Skill 目录', 'text', 'ANSWER 仓库目录；找不到时用程序内置的副本'],
   ]],
 ];
@@ -509,6 +509,7 @@ pages.settings = {
       else if (type === 'list') control = `<input class="input" data-key="${key}" value="${esc((s[key] || []).join('，'))}">`;
       else if (type === 'model') control = `<input class="input" data-key="${key}" list="models" value="${esc(s[key])}">`;
       else if (type === 'duty') {
+        hint = s.duty_hours_hint;
         const [a, b] = (s.duty_hours || '').split('-');
         control = `<span class="wide"><label><input type="checkbox" id="allDay" ${s.duty_hours ? '' : 'checked'}> 全天</label>
           <input class="input" type="time" id="dutyFrom" value="${esc(a || '20:00')}" style="width:130px"> 至
@@ -591,7 +592,7 @@ pages.settings = {
             `${esc(time(s.archive_last_run.at))}，${s.archive_last_run.count} 道题${s.archive_last_run.pushed ? '，已推送' : s.archive_last_run.committed ? '，已提交到本地' : ''}`) : '还没有整理过'}
             · 已归档到 #${esc(s.archive_last_id || 0)}</div>
           <div class="actions"><button class="btn" id="runArchive" ${hasArchiveDirectory ? '' : 'disabled'}>立即整理一次</button></div>
-          <div class="hint">${hasArchiveDirectory ? '整理结果会显示在活动记录里。' : '请在“非值守整理归档”中填写本机归档仓库目录，然后保存设置。'}</div></div>
+          <div class="hint">${hasArchiveDirectory ? '整理结果会显示在活动记录里。' : '请在“空闲整理归档”中填写本机归档仓库目录，然后保存设置。'}</div></div>
         <div class="card"><h3>搜题服务连接</h3><button class="btn" id="testZyb">检查连接</button>
           <div class="muted small">需要本机作业帮搜题服务在 127.0.0.1:8080 运行。检查连接不会上传图片。</div>
           <div id="zybResult" class="hint"></div></div>

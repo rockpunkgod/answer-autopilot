@@ -181,7 +181,7 @@ pub(crate) fn coerce(name: &str, value: &Value) -> Result<Value, String> {
                     Some((h.parse::<u8>().ok()?, m.parse::<u8>().ok()?))
                 })
                 .filter(|(h, m)| *h < 24 && *m < 60)
-                .ok_or("周末开始时间请填 00:00 至 23:59 之间的时刻")?;
+                .ok_or("周末作答开始时间请填 00:00 至 23:59 之间的时刻")?;
             json!(format!("{:02}:{:02}", pair.0, pair.1))
         }
         "writing_image_side" => json!(integer(value)?.clamp(512, 2048)),

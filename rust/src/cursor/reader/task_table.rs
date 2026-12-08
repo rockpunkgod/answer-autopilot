@@ -5,7 +5,6 @@ impl Reader {
         db: &Connection,
         st: &Settings,
         when: f64,
-        on_duty: bool,
         ready: &[ReadJob],
     ) -> Result<(Vec<Value>, f64)> {
         let mut result = vec![];
@@ -39,8 +38,6 @@ impl Reader {
                         "群已关闭"
                     },
                 )
-            } else if !on_duty && !calibrate {
-                ("SUSPENDED", 0., "非值守时段：不收新题，先把手上的题答完")
             } else if active.is_some() {
                 (
                     "READY",
