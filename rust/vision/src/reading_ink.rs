@@ -26,7 +26,7 @@ static STEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*[(（]?\s*(\d{1,2})?[).．、）\s]*((?:what|which|how|why|where|when|who|according)\b.*)").unwrap()
 });
 
-pub fn locations(readings: &[Row], width: u32, wanted: &HashSet<i32>) -> BTreeMap<i32, BoxRect> {
+pub(crate) fn numbered_stems(readings: &[Row]) -> Vec<(i32, BoxRect, bool)> {
     let mut rows = Vec::new();
     for (b, s, score) in readings {
         if *score < 0.58 {
@@ -48,6 +48,11 @@ pub fn locations(readings: &[Row], width: u32, wanted: &HashSet<i32>) -> BTreeMa
             }
         }
     }
+    rows
+}
+
+pub fn locations(readings: &[Row], width: u32, wanted: &HashSet<i32>) -> BTreeMap<i32, BoxRect> {
+    let rows = numbered_stems(readings);
     let mut out = BTreeMap::new();
     for n in wanted {
         let hits: Vec<_> = rows.iter().filter(|r| r.0 == *n && r.2).collect();

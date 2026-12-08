@@ -16,7 +16,7 @@ use std::{
 mod pixels;
 pub(crate) use pixels::percentile;
 pub use pixels::{Shape, shape};
-pub(crate) const CHECK_VERSION: u32 = 4;
+pub(crate) const CHECK_VERSION: u32 = 8;
 static OPTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]\s*\S").unwrap());
 static OPTION_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]").unwrap());
 static SCORE: LazyLock<Regex> =
@@ -24,9 +24,11 @@ static SCORE: LazyLock<Regex> =
 /// An option row's leading letter. A pen loop around it can hide the full stop, so the letter
 /// may also run straight into the option's capitalised first word ("BValuable").
 static ROW_LABEL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-D](?:[.．、,，]|\s*[A-Z])").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?:[(（\[【]\s*)?([A-D])(?:[.．、,，]|\s*[A-Z])").unwrap());
 static STEM_ROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[(（]?\s*\d{1,2}\s*[.．、)）]\s*[A-Za-z]").unwrap());
+static QUESTION_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:what|which|how|why|where|when|who|according)\b").unwrap());
 type Pos = (usize, usize);
 fn at(v: &Value, (m, i): Pos) -> &Value {
     &v["materials"][m]["items"][i]
@@ -48,6 +50,32 @@ pub(crate) fn reading_rows(v: &Value) -> Vec<(i32, Pos)> {
         }
     }
     out
+}
+fn geometry_rows(v: &Value) -> Vec<(i32, Pos)> {
+    let all = reading_rows(v);
+    // A clipped second passage can repeat the numbering with no readings of its own.
+    // Keep the old unassigned-loop check for a standalone passage.
+    let mut skipped = HashSet::new();
+    for &(n, (m, _)) in &all {
+        if all.iter().any(|&(k, (other, _))| k == n && other != m)
+            && rows(&v["materials"][m]["items"]).iter().all(|r| {
+                !truthy(&r["ids"])
+                    && matches!(text(&r["correction"]).trim(), "" | "?" | "？")
+                    && matches!(text(&r["student"]).trim(), "" | "?" | "？")
+            })
+        {
+            skipped.insert(m);
+        }
+    }
+    all.into_iter().filter(|(_, (m, _))| !skipped.contains(m)).collect()
+}
+fn unique_rows(all: &[(i32, Pos)]) -> BTreeMap<i32, Pos> {
+    all.iter().copied()
+        .filter(|(n, _)| all.iter().filter(|(k, _)| k == n).count() == 1)
+        .collect()
+}
+fn upgrading_circles(v: &Value) -> bool {
+    matches!(v["mark_geometry_checked"].as_u64(), Some(4..=7))
 }
 fn ids(row: &Value) -> Vec<usize> {
     rows(&row["ids"])
@@ -123,9 +151,8 @@ fn independent_ticks(v: &Value) -> BTreeMap<(String, usize), String> {
     out
 }
 pub fn needs_saved_check(v: &Value) -> bool {
-    // Earlier versions did not look for red loops around printed option letters. A loop
-    // may have gone completely unassigned by the older reader; requiring any row's ids
-    // would skip exactly those records. Independently verified original reviews stay intact.
+    // Pre-v4 readings can have unassigned loops; v4 could mistake an assigned loop for
+    // the student's own choice; v5 skipped repeated numbers on facing pages.
     v["mark_geometry_checked"] != CHECK_VERSION
         && truthy(&v["red_marks"])
         && !truthy(&v["original_review"])
@@ -252,28 +279,138 @@ fn move_letters(
     }
     warnings
 }
+type CircledOptions = BTreeMap<i32, BTreeMap<char, Vec<(usize, BoxRect)>>>;
+
+fn page_circles(
+    v: &Value,
+    all: &[(i32, Pos)],
+    readings: &[Row],
+    rings: &[(usize, BoxRect)],
+    boxes: &[BoxRect],
+    anchors: &BTreeMap<i32, BoxRect>,
+) -> Vec<(CircledOptions, BTreeMap<i32, Pos>)> {
+    let mut printed: BTreeMap<i32, Vec<BoxRect>> = BTreeMap::new();
+    for (n, stem, _) in crate::reading_ink::numbered_stems(readings) {
+        if all.iter().any(|(k, _)| *k == n) {
+            printed.entry(n).or_default().push(stem);
+        }
+    }
+    // Repeated numbers must give the same left/right ordering. A difference of two
+    // line heights distinguishes page columns from indentation within a passage.
+    let (mut left_edge, mut split) = (0, i32::MAX);
+    for hits in printed.values() {
+        let &[a, b] = hits.as_slice() else { continue };
+        let (a, b) = if a[0] <= b[0] { (a, b) } else { (b, a) };
+        let h = (a[3] - a[1]).max(b[3] - b[1]);
+        if a[2] <= b[0] && b[0] - a[0] > 2 * h {
+            left_edge = left_edge.max(a[0] + h);
+            split = split.min(b[0] - h / 2);
+        }
+    }
+    if split == i32::MAX || left_edge >= split {
+        return vec![(circled_options(rings, boxes, readings, anchors, None), unique_rows(all))];
+    }
+
+    let mut groups = Vec::new();
+    for bounds @ (l, r) in [(0, split), (split, i32::MAX)] {
+        // Prefer the item's ink IDs. An unassigned item can inherit a column only
+        // when its material's ink all lies there or its printed number is unambiguous.
+        let mut local = Vec::new();
+        let here = |id: &usize| {
+            if let Some((_, ring)) = rings.iter().find(|(k, _)| k == id) {
+                // A loop can protrude into the gutter. Its held label must still
+                // pass the independent same-column check in circled_options.
+                return (l..r).contains(&(ring[0] + (ring[2] - ring[0]) / 2));
+            }
+            id.checked_sub(1).and_then(|i| boxes.get(i))
+                .is_some_and(|b| l <= b[0] && b[2] <= r)
+        };
+        for (m, material) in rows(&v["materials"]).iter().enumerate() {
+            let material_ids: Vec<_> = rows(&material["items"]).iter().flat_map(ids).collect();
+            for &(n, p) in all.iter().filter(|(_, (owner, _))| *owner == m) {
+                let own = ids(at(v, p));
+                let evidence = if own.is_empty() { &material_ids } else { &own };
+                let in_column = if evidence.is_empty() {
+                    printed.get(&n).is_some_and(|hits| {
+                        matches!(hits.as_slice(), [stem] if (l..r).contains(&stem[0]))
+                    })
+                } else {
+                    evidence.iter().all(here)
+                };
+                if in_column {
+                    local.push((n, p));
+                }
+            }
+        }
+        let owners = unique_rows(&local);
+        let mut stems = BTreeMap::new();
+        for n in owners.keys() {
+            if let Some(hits) = printed.get(n).filter(|hits| hits.len() > 1) {
+                let mut same = hits.iter().filter(|b| (l..r).contains(&b[0]));
+                if let (Some(&stem), None) = (same.next(), same.next()) {
+                    stems.insert(*n, stem);
+                }
+            } else if let Some(&stem) = anchors.get(n).filter(|b| (l..r).contains(&b[0])) {
+                stems.insert(*n, stem);
+            }
+        }
+        groups.push((circled_options(rings, boxes, readings, &stems, Some(bounds)), owners));
+    }
+    groups
+}
+
 /// Printed option letters with a red loop drawn around them, by question. The loop must hold the
 /// leading letter of exactly one option row and be centred on that row; the row must sit below
 /// the question's stem with no other printed stem in between in the same column. A question is
-/// left out when any other red mark lies between its stem and the next stem, at any width: a
+/// left out when any other red mark lies between its stem and the next stem in its column: a
 /// loop next to a cross or a written letter may only ring the student's own wrong choice.
 fn circled_options(
     rings: &[(usize, BoxRect)],
     boxes: &[BoxRect],
     readings: &[Row],
     anchors: &BTreeMap<i32, BoxRect>,
-) -> BTreeMap<i32, BTreeMap<char, Vec<usize>>> {
-    let labels = readings
+    bounds: Option<(i32, i32)>,
+) -> CircledOptions {
+    let hidden = readings
         .iter()
-        .filter(|(_, t, score)| *score >= 0.6 && ROW_LABEL.is_match(t.trim_start()))
-        .filter_map(|(b, t, _)| Some((t.trim_start().chars().next()?, *b)))
-        .collect::<Vec<_>>();
-    let stems = readings
-        .iter()
-        .filter(|(_, t, _)| STEM_ROW.is_match(t))
+        .filter(|(b, t, _)| {
+            // The question word itself must start the row (no option prefix).
+            // A missing number may end a question, but never owns a red mark.
+            if !QUESTION_START.is_match(t.trim_start())
+                || bounds.is_some_and(|(l, r)| !(l..r).contains(&b[0]))
+            {
+                return false;
+            }
+            let aligned = || anchors.values().filter(|a| {
+                (a[0] - b[0]).abs() <= b[3] - b[1]
+                    && bounds.is_none_or(|(l, r)| (l..r).contains(&a[0]))
+            });
+            aligned().any(|a| a[1] < b[1]) && aligned().any(|a| b[1] < a[1])
+        })
         .map(|(b, _, _)| *b)
         .collect::<Vec<_>>();
-    let mut out: BTreeMap<i32, BTreeMap<char, Vec<usize>>> = BTreeMap::new();
+    let stems = readings.iter().filter(|(_, t, _)| STEM_ROW.is_match(t))
+        .map(|(b, _, _)| *b).chain(hidden.iter().copied()).collect::<Vec<_>>();
+    // A short unnumbered stem can end before the right-hand option label.
+    let aligned_boundary = |s: &BoxRect, owner: &BoxRect| {
+        bounds.is_none() && hidden.contains(s) && (s[0] - owner[0]).abs() <= s[3] - s[1]
+    };
+    let labels = readings
+        .iter()
+        .filter(|(b, _, score)| *score >= 0.6 && !hidden.contains(b))
+        .filter_map(|(b, t, _)| {
+            let label = ROW_LABEL.captures(t.trim_start())?.get(1)?;
+            Some((label.as_str().chars().next()?, *b))
+        })
+        .collect::<Vec<_>>();
+    // A margin mark in the unprinted gutter could belong to either page. Only
+    // exclude other-page ink beyond a known printed column edge.
+    let ink_bounds = bounds.map(|(l, r)| {
+        let left = readings.iter().map(|(b, _, _)| b[2]).filter(|&x| x <= l).max().unwrap_or(0);
+        let right = readings.iter().map(|(b, _, _)| b[0]).filter(|&x| x >= r).min().unwrap_or(i32::MAX);
+        (left, right)
+    });
+    let mut out = CircledOptions::new();
     for &(id, [l, t, r, b]) in rings {
         let middle = (t + b) / 2;
         let held = labels
@@ -287,17 +424,23 @@ fn circled_options(
         let [&(letter, row)] = held[..] else {
             continue;
         };
-        let column = |a: &BoxRect| a[0] < row[2] && row[0] < a[2];
+        if bounds.is_some_and(|(l, r)| !(l..r).contains(&row[0])) {
+            continue;
+        }
+        let column = |a: &BoxRect| match bounds {
+            Some((l, r)) => (l..r).contains(&a[0]),
+            None => a[0] < row[2] && row[0] < a[2],
+        };
         let Some((&n, stem)) = anchors
             .iter()
-            .filter(|(_, a)| column(a) && a[1] < row[1])
+            .filter(|(_, a)| column(a) && a[1] < row[1]
+                && (bounds.is_none() || a[0] <= row[0] + 3 * (row[3] - row[1]) / 10))
             .max_by_key(|(_, a)| a[1])
         else {
             continue;
         };
-        if stems
-            .iter()
-            .any(|s| column(s) && stem[1] < s[1] && s[1] < row[1])
+        if stems.iter().any(|s| (column(s) || aligned_boundary(s, stem)) && s[1] < row[1]
+            && (stem[1] < s[1] || bounds.is_some() && s[1] == stem[1] && s != stem))
         {
             continue;
         }
@@ -305,44 +448,113 @@ fn circled_options(
             .or_default()
             .entry(letter)
             .or_default()
-            .push(id);
+            .push((id, row));
     }
     out.retain(|n, letters| {
         let stem = anchors[n];
         let below = stems
             .iter()
-            .filter(|s| s[0] < stem[2] && stem[0] < s[2] && s[1] > stem[1])
+            .filter(|s| s[1] > stem[1] && match bounds {
+                Some((l, r)) => (l..r).contains(&s[0]),
+                None => s[0] < stem[2] && stem[0] < s[2] || aligned_boundary(s, &stem),
+            })
             .map(|s| s[1])
             .min()
             .unwrap_or(i32::MAX);
-        let own = letters.values().flatten().collect::<HashSet<_>>();
+        let own = letters.values().flatten()
+            .map(|&(id, _)| id)
+            .collect::<HashSet<_>>();
         !boxes.iter().enumerate().any(|(i, b)| {
             let middle = (b[1] + b[3]) / 2;
             !own.contains(&(i + 1)) && stem[1] <= middle && middle < below
+                && ink_bounds.is_none_or(|(l, r)| b[0] < r && l < b[2])
         })
     });
     out
+}
+/// Look immediately around the OCR row's leading letter. Printed strokes belong inside the
+/// row. A separate stroke in its margin, or a loop enclosing the printed glyph even inside
+/// the OCR box, is independent evidence for the selection. Ignore isolated paper speckles.
+fn has_choice_ink(image: &RgbImage, red: &GrayImage, row: BoxRect, readings: &[Row]) -> PhotoResult<bool> {
+    let [x, y, r, b] = row;
+    let h = b - y;
+    let left = (x - h / 2).max(0);
+    let top = (y - h / 3).max(0);
+    let right = r.min(x + h).min(image.width() as i32);
+    let bottom = (b + h / 3).min(image.height() as i32);
+    if right <= left || bottom <= top {
+        return Ok(true);
+    }
+    let gray = GrayImage::from_fn((right - left) as u32, (bottom - top) as u32, |i, j| {
+        let pixel = image.get_pixel(left as u32 + i, top as u32 + j);
+        image::Luma([crate::ink::grayscale(pixel)])
+    });
+    let mut levels = gray.as_raw().clone();
+    let mid = levels.len() / 2;
+    let paper = *levels.select_nth_unstable(mid).1;
+    let ink = GrayImage::from_fn(gray.width(), gray.height(), |i, j| {
+        let contrast = paper.saturating_sub(gray.get_pixel(i, j)[0]);
+        let is_red = red.get_pixel(left as u32 + i, top as u32 + j)[0] != 0;
+        image::Luma([u8::from(!is_red && contrast >= 30)])
+    });
+    let (_, parts) = crate::ink::components(&ink)?;
+    let strokes = &parts[1..];
+    let tolerance = (h / 16).max(1);
+    Ok(strokes.iter().any(|stroke| {
+        let [l, t, end, base] = stroke.bbox;
+        if stroke.area < (h / 5).max(4) as usize || (end - l).max(base - t) < h / 5 {
+            return false;
+        }
+        // Component boxes are half-open. A clipped stroke or ink belonging to a
+        // neighbouring OCR row cannot establish a local selection of this label.
+        if l == 0 || t == 0 || end == right - left || base == bottom - top {
+            return false;
+        }
+        if readings.iter().any(|(other, _, _)| {
+            *other != row && l + left < other[2] && other[0] < end + left
+                && t + top < other[3] && other[1] < base + top
+        }) {
+            return false;
+        }
+        let in_margin = l + left < x - tolerance && t + top < b && base + top > y
+            || t + top < y - tolerance && base + top >= y
+            || base + top > b + tolerance && t + top <= b;
+        let underlined = (b - tolerance..=b + tolerance).contains(&(t + top))
+            && end - l >= h / 3
+            && end - l > 3 * (base - t)
+            && l + left < x + h / 2;
+        in_margin || underlined || strokes.iter().any(|glyph| {
+            let [a, c, d, e] = glyph.bbox;
+            l < a && d < end && t < c && e < base && e - c >= h / 4
+                && a + left < x + h / 2 && y <= c + top && e + top <= b
+        })
+    }))
 }
 /// A red loop around one printed option, as the only red mark of its question, marks the answer
 /// the teacher expected, so a different choice by the student is wrong. Questions whose reading
 /// already tied other red marks to them are left as they are. Returns the questions settled.
 fn mark_circled(
     v: &mut Value,
-    circled: &BTreeMap<i32, BTreeMap<char, Vec<usize>>>,
+    circled: &CircledOptions,
     unique: &BTreeMap<i32, Pos>,
+    image: &RgbImage,
+    red: &GrayImage,
+    readings: &[Row],
     warnings: &mut Vec<String>,
-) -> HashSet<Pos> {
+) -> PhotoResult<HashSet<Pos>> {
     let mut settled = HashSet::new();
+    let upgrading_circles = upgrading_circles(v);
     for (n, letters) in circled {
         let Some(&p) = unique.get(n) else { continue };
         let [(&option, loops)] = letters.iter().collect::<Vec<_>>()[..] else {
             continue;
         };
+        let is_loop = |id: &usize| loops.iter().any(|(k, _)| k == id);
         // One red box must not support verdicts for two different questions, including
         // across material types. Leave an already disputed assignment to other checks.
         if rows(&v["materials"]).iter().enumerate().any(|(m, g)| {
             rows(&g["items"]).iter().enumerate().any(|(i, r)| {
-                (m, i) != p && ids(r).iter().any(|id| loops.contains(id))
+                (m, i) != p && ids(r).iter().any(&is_loop)
             })
         }) {
             continue;
@@ -350,17 +562,30 @@ fn mark_circled(
         let chosen = option.to_string();
         let item = at_mut(v, p);
         let student = text(&item["student"]).to_owned();
-        if student == chosen || letter(&item["correction"]) {
+        if letter(&item["correction"]) || upgrading_circles && student != chosen {
             continue;
         }
         let mut used = ids(item);
-        if used.iter().any(|k| !loops.contains(k)) {
+        if !used.iter().all(is_loop) {
             continue;
         }
-        used.extend(loops);
+        if student == chosen {
+            let &[(id, row)] = loops.as_slice() else {
+                continue;
+            };
+            let assigned = rows(&item["ids"]);
+            if assigned.is_empty()
+                || !assigned.iter().all(|v| v.as_u64() == Some(id as u64))
+                || truthy(&item["margin_original_verified"])
+                || has_choice_ink(image, red, row, readings)?
+            {
+                continue;
+            }
+        }
+        used.extend(loops.iter().map(|(id, _)| id));
         used.sort_unstable();
         used.dedup();
-        let who = if matches!(student.as_str(), "" | "?") {
+        let who = if student == chosen || matches!(student.as_str(), "" | "?") {
             extend(item, &json!({"student":"?","original_uncertain":true}));
             "学生原选没读清".to_owned()
         } else {
@@ -376,7 +601,27 @@ fn mark_circled(
         ));
         settled.insert(p);
     }
-    settled
+    Ok(settled)
+}
+fn check_page_circles(
+    v: &mut Value,
+    readings: &[Row],
+    image: &RgbImage,
+    mask: &GrayImage,
+    boxes: &[BoxRect],
+    rings: &[(usize, BoxRect)],
+    warnings: &mut Vec<String>,
+) -> PhotoResult<HashSet<Pos>> {
+    let mut settled = HashSet::new();
+    if !rings.is_empty() {
+        let all = geometry_rows(v);
+        let numbers = all.iter().map(|(n, _)| *n).collect();
+        let anchors = locations(readings, image.width(), &numbers);
+        for (circled, owners) in page_circles(v, &all, readings, rings, boxes, &anchors) {
+            settled.extend(mark_circled(v, &circled, &owners, image, mask, readings, warnings)?);
+        }
+    }
+    Ok(settled)
 }
 pub fn verify(
     ocr: &mut PageOcr,
@@ -386,7 +631,7 @@ pub fn verify(
     colour: &str,
     boxes: &[BoxRect],
 ) -> PhotoResult<()> {
-    let all = reading_rows(v);
+    let all = geometry_rows(v);
     if boxes.is_empty() || colour != "红" || v["red_marks"] != boxes.len() || all.is_empty() {
         return Ok(());
     }
@@ -395,15 +640,22 @@ pub fn verify(
         .enumerate()
         .filter_map(|(i, b)| pixels::ring(mask, *b).map(|e| (i + 1, e)))
         .collect::<Vec<_>>();
+    if upgrading_circles(v) {
+        if !rings.is_empty() {
+            let readings = ocr.rows(image, true, false)?;
+            let mut warnings = Vec::new();
+            check_page_circles(v, &readings, image, mask, boxes, &rings, &mut warnings)?;
+            for warning in warnings {
+                crate::grade_page::add_warning(v, &warning);
+            }
+        }
+        return Ok(());
+    }
     if rings.is_empty() && !all.iter().any(|(_, p)| truthy(&at(v, *p)["ids"])) {
         return Ok(());
     }
     let shapes = boxes.iter().map(|b| shape(mask, *b)).collect::<Vec<_>>();
-    let unique: BTreeMap<_, _> = all
-        .iter()
-        .copied()
-        .filter(|(n, _)| all.iter().filter(|(k, _)| k == n).count() == 1)
-        .collect();
+    let unique = unique_rows(&all);
     let letters = stem_letters(v, &all);
     let independent = independent_ticks(v);
     let notes = all
@@ -427,6 +679,8 @@ pub fn verify(
     let readings = ocr.rows(image, true, false)?;
     let (w, h) = (f64::from(image.width()), f64::from(image.height()));
     let anchors = locations(&readings, image.width(), &unique.keys().copied().collect());
+    let mut warnings = move_letters(v, &letters, &unique, &anchors, &readings, mask, boxes);
+    let settled = check_page_circles(v, &readings, image, mask, boxes, &rings, &mut warnings)?;
     let mut ticks: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     for (&n, loc) in &anchors {
         let center = f64::from(loc[1] + loc[3]) / 2.;
@@ -451,9 +705,6 @@ pub fn verify(
             }
         }
     }
-    let mut warnings = move_letters(v, &letters, &unique, &anchors, &readings, mask, boxes);
-    let circled = circled_options(&rings, boxes, &readings, &anchors);
-    let settled = mark_circled(v, &circled, &unique, &mut warnings);
     let (scores, highlights) = if notes.is_empty() {
         Default::default()
     } else {
@@ -693,6 +944,17 @@ mod tests {
     fn row(b: BoxRect, s: &str) -> Row {
         (b, s.into(), 0.97)
     }
+    fn paper(red: &GrayImage, pencil: &GrayImage) -> RgbImage {
+        RgbImage::from_fn(red.width(), red.height(), |x, y| {
+            if red.get_pixel(x, y)[0] != 0 {
+                image::Rgb([205, 36, 51])
+            } else if pencil.get_pixel(x, y)[0] != 0 {
+                image::Rgb([125; 3])
+            } else {
+                image::Rgb([245; 3])
+            }
+        })
+    }
     fn page() -> Vec<Row> {
         let mut rows = Vec::new();
         let stems = [
@@ -795,19 +1057,22 @@ mod tests {
         let unique = reading_rows(&v).into_iter().collect::<BTreeMap<_, _>>();
         let anchors = locations(&rows, 1200, &unique.keys().copied().collect());
         assert_eq!(anchors.len(), 5);
-        let circled = circled_options(&loops, &boxes, &rows, &anchors);
+        let circled = circled_options(&loops, &boxes, &rows, &anchors, None);
         assert_eq!(
             circled,
             BTreeMap::from([
-                (1, BTreeMap::from([('A', vec![1])])),
-                (3, BTreeMap::from([('C', vec![3])])),
-                (4, BTreeMap::from([('B', vec![4])])),
+                (1, BTreeMap::from([('A', vec![(1, rows[1].0)])])),
+                (3, BTreeMap::from([('C', vec![(3, rows[13].0)])])),
+                (4, BTreeMap::from([('B', vec![(4, rows[17].0)])])),
             ]),
             "the keyword loop holds no option letter; question 5 has another red mark"
         );
 
         let mut warnings = Vec::new();
-        let settled = mark_circled(&mut v, &circled, &unique, &mut warnings);
+        let mut pencil = GrayImage::new(mask.width(), mask.height());
+        ellipse(&mut pencil, (80., 595.), (24., 28.));
+        let image = paper(&mask, &pencil);
+        let settled = mark_circled(&mut v, &circled, &unique, &image, &mask, &rows, &mut warnings).unwrap();
         let item = |n: usize| &v["materials"][0]["items"][n - 1];
         assert_eq!(
             (item(1)["mark"].as_str(), item(1)["correction"].as_str()),
@@ -830,11 +1095,11 @@ mod tests {
 
         // A reading that also ties another red mark to the question keeps its verdict.
         let mut both = v.clone();
-        let other = BTreeMap::from([(2, BTreeMap::from([('B', vec![8])]))]);
-        mark_circled(&mut both, &other, &unique, &mut Vec::new());
+        let other = BTreeMap::from([(2, BTreeMap::from([('B', vec![(8, rows[7].0)])]))]);
+        mark_circled(&mut both, &other, &unique, &image, &mask, &rows, &mut Vec::new()).unwrap();
         assert_eq!(both["materials"][0]["items"][1]["mark"], "对");
 
-        v["mark_geometry_checked"] = 4.into();
+        v["mark_geometry_checked"] = CHECK_VERSION.into();
         assert!(!needs_saved_check(&v));
     }
 
@@ -858,6 +1123,219 @@ mod tests {
     }
 
     #[test]
+    fn fs_vision_035_repeated_numbers_on_facing_pages() {
+        for marked_right in [false, true] {
+            let mut readings = Vec::new();
+            let mut red = GrayImage::new(720, 640);
+            for i in 0..4 {
+                let left_y = 110 + 124 * i;
+                let right_y = left_y - 70; // Opposite page's next stem can be closer vertically.
+                let n = i + 1;
+                readings.push(row([20, left_y, 232, left_y + 22],
+                    &format!("{n}. Why did the clock stop?")));
+                readings.push(row([620, right_y, 718, right_y + 22],
+                    &format!("{n}. How di")));
+                for (k, label) in ["A. Tin", "B. Wood", "C. Clay", "D. Glass"].iter().enumerate() {
+                    let x = if k % 2 == 0 { 40 } else { 312 };
+                    let y = left_y + 28 + 32 * (k as i32 / 2);
+                    readings.push(row([x, y, x + 125, y + 24], label));
+                }
+                let (x, y) = if marked_right {
+                    readings.push(row([620, right_y + 60, 718, right_y + 84], "D. Gla"));
+                    (627, right_y + 72)
+                } else {
+                    (319, left_y + 72)
+                };
+                if i < 2 {
+                    ellipse(&mut red, (f64::from(x), f64::from(y)), (19., 17.));
+                } else if i == 2 {
+                    strokes(&mut red, &[(x.into(), y.into()), ((x+16).into(), (y+6).into())]);
+                }
+            }
+            let boxes = crate::ink::red_marks(&red).unwrap();
+            let rings: Vec<_> = boxes.iter().enumerate()
+                .filter_map(|(i, &b)| pixels::ring(&red, b).map(|ring| (i + 1, ring)))
+                .collect();
+            assert_eq!((boxes.len(), rings.len()), (3, 2));
+            let image = paper(&red, &GrayImage::new(red.width(), red.height()));
+            let items: Vec<_> = (1..=4).map(|n| json!({
+                "number":n, "mark":"未批改", "student":"?", "ids":[], "correction":""
+            })).collect();
+            let blank = json!({"type":"阅读理解", "items":items});
+            let mut active = blank.clone();
+            for i in 0..2 {
+                active["items"][i]["student"] = json!("D");
+                active["items"][i]["ids"] = json!([i + 1]);
+            }
+            active["items"][0]["mark"] = json!("未作答");
+            active["items"][2] = json!({"number":3,"mark":"错","student":"?","ids":[3],"correction":"A"});
+            for (version, owner) in [(4, usize::from(marked_right)), (5, usize::from(!marked_right))] {
+                let mut v = json!({"materials":[blank, blank], "mark_geometry_checked":version, "red_marks":3});
+                v["materials"][owner] = active.clone();
+                assert!(needs_saved_check(&v));
+                assert_eq!(geometry_rows(&v), vec![
+                    (1, (owner, 0)), (2, (owner, 1)), (3, (owner, 2)), (4, (owner, 3))
+                ]);
+                let mut warnings = Vec::new();
+                let settled = check_page_circles(&mut v, &readings, &image, &red, &boxes, &rings, &mut warnings).unwrap();
+                assert_eq!(settled, HashSet::from([(owner, 0), (owner, 1)]));
+                for i in 0..2 {
+                    assert_eq!(at(&v, (owner, i)), &json!({
+                        "number":i+1,"mark":"错","student":"?","original_uncertain":true,
+                        "ids":[i+1],"correction":"D","paired_mark_verified":true,
+                        "evidence":"红笔圈出本题印刷 D 选项，学生原选没读清。"
+                    }));
+                }
+                assert_eq!(v["materials"][1-owner], blank);
+                for i in [2, 3] {
+                    assert_eq!(at(&v, (owner, i)), &active["items"][i]);
+                }
+                assert_eq!(warnings.len(), 2);
+            }
+            if marked_right {
+                // The right rings are unassigned; the only known mark for the left
+                // passage is on question 3. Matching numbers alone must not transfer them.
+                let mut unclaimed = active.clone();
+                for i in 0..2 {
+                    unclaimed["items"][i]["student"] = json!("B");
+                    unclaimed["items"][i]["ids"] = json!([]);
+                }
+                let mut extra = red.clone();
+                let mut extra_boxes = boxes.clone();
+                extra_boxes.push(strokes(&mut extra, &[(280., 400.), (302., 407.)]));
+                unclaimed["items"][2]["ids"] = json!([4]);
+                let original = json!({"materials":[unclaimed, blank], "red_marks":4});
+                let mut v = original.clone();
+                let extra_image = paper(&extra, &GrayImage::new(extra.width(), extra.height()));
+                assert!(check_page_circles(&mut v, &readings, &extra_image, &extra,
+                    &extra_boxes, &rings, &mut Vec::new()).unwrap().is_empty());
+                assert_eq!(v, original);
+
+                // A second red mark just left of the right stem may be in its margin.
+                let mut extra_boxes = boxes.clone();
+                extra_boxes.push(strokes(&mut red, &[(582., 100.), (597., 109.)]));
+                let image = paper(&red, &GrayImage::new(red.width(), red.height()));
+                let mut v = json!({"materials":[blank, active], "red_marks":4, "mark_geometry_checked":4});
+                let settled = check_page_circles(&mut v, &readings, &image, &red,
+                    &extra_boxes, &rings, &mut Vec::new()).unwrap();
+                assert_eq!(settled, HashSet::from([(1, 1)]));
+                assert_eq!(at(&v, (1, 0)), &active["items"][0]);
+            }
+        }
+        obscured_option_and_stem();
+    }
+
+    fn obscured_option_and_stem() {
+        let mut readings = vec![
+            row([103, 902, 630, 937], "1. Why was the bridge closed?"),
+            row([578, 970, 1064, 1013], "(D. Wind damaged the rail."),
+            row([98, 1011, 619, 1044], "2. Where did the team meet?"),
+            row([582, 1043, 887, 1092], "B Outside the station"),
+            row([578, 1079, 875, 1132], "D.Inside the hall"),
+            row([97, 1119, 510, 1154], "WHICH tool did they borrow?"),
+            row([145, 1156, 578, 1192], "Steel pins from a workshop"),
+            row([85, 1226, 595, 1273], "4. Who repaired the railing?"),
+        ];
+        for (i, y) in [902, 1011, 1119, 1226].into_iter().enumerate() {
+            readings.push(row([1170, y, 1260, y + 30], &format!("{}. Why d", i + 1)));
+        }
+        readings.push(row([125, 973, 573, 1009], "C. Rain covered the road."));
+        let mut red = GrayImage::new(1280, 1420);
+        let mut boxes = Vec::new();
+        for i in 0..5 {
+            let y = 400. + 60. * f64::from(i);
+            boxes.push(strokes(&mut red, &[(120., y), (140., y + 9.)]));
+        }
+        ellipse(&mut red, (602., 993.), (30., 33.));
+        ellipse(&mut red, (600., 1101.), (27., 36.));
+        strokes(&mut red, &[(101., 1143.), (154., 1210.)]);
+        boxes.extend([[568, 957, 636, 1030], [570, 1061, 631, 1141], [97, 1139, 158, 1215]]);
+        let rings: Vec<_> = boxes.iter().enumerate()
+            .filter_map(|(i, &b)| pixels::ring(&red, b).map(|ring| (i + 1, ring)))
+            .collect();
+        assert_eq!(rings.iter().map(|p| p.0).collect::<Vec<_>>(), [6, 7]);
+        let mut pencil = GrayImage::new(red.width(), red.height());
+        // Question 1: a clipped line and a separate, fully visible stroke on C's text.
+        strokes(&mut pencil, &[(547., 1005.), (565., 1008.), (596., 1034.)]);
+        strokes(&mut pencil, &[(563., 982.), (565., 995.)]);
+        // Question 2: this stroke crosses the bottom edge, clear of every other OCR row.
+        strokes(&mut pencil, &[(626., 1127.), (625., 1158.)]);
+        // The printed D on question 2, inside both the OCR row and the red circle.
+        for dy in -7_i32..=7 {
+            let arc = (6. * (1. - (f64::from(dy) / 7.).powi(2)).sqrt()).round() as u32;
+            for x in [592, 592 + arc] {
+                pencil.put_pixel(x, (1110 + dy) as u32, Luma([255]));
+            }
+        }
+        let image = paper(&red, &pencil);
+        assert!(has_choice_ink(&image, &red, readings[1].0, &[]).unwrap(),
+            "the fully visible pencil stroke needs C's OCR box to exclude it");
+        let blank = json!({"type":"阅读理解","items":(1..=4).map(|n|
+            json!({"number":n,"mark":"未批改","student":"?","ids":[],"correction":""})
+        ).collect::<Vec<_>>()});
+        let mut old = json!({"materials":[blank, blank],"mark_geometry_checked":7,"red_marks":8});
+        for (i, mark) in ["未作答", "未批改"].iter().enumerate() {
+            extend(at_mut(&mut old, (0, i)), &json!({"student":"D","ids":[6+i],"mark":mark}));
+        }
+        extend(at_mut(&mut old, (0, 2)), &json!({"ids":[8],"mark":"错","correction":"A"}));
+        assert!(needs_saved_check(&old));
+        for prefix in ["(", "（ ", "[", "【  "] {
+            readings[1].1 = format!("{prefix}D. Wind damaged the rail.");
+            let mut v = old.clone();
+            let settled = check_page_circles(&mut v, &readings, &image, &red, &boxes, &rings, &mut Vec::new()).unwrap();
+            assert_eq!(settled, HashSet::from([(0, 0), (0, 1)]));
+            for i in 0..2 {
+                let item = at(&v, (0, i));
+                assert_eq!(item["mark"], "错");
+                assert_eq!(item["correction"], "D");
+                assert_eq!(item["student"], "?");
+                assert_eq!(item["paired_mark_verified"], true);
+            }
+            for i in [2, 3] {
+                assert_eq!(at(&v, (0, i)), at(&old, (0, i)));
+            }
+            assert_eq!(v["materials"][1], blank);
+        }
+
+        for circle in [false, true] {
+            let mut local = pencil.clone();
+            if circle {
+                ellipse(&mut local, (595., 1110.), (14., 15.));
+            } else {
+                strokes(&mut local, &[(558., 1100.), (562., 1105.), (568., 1094.)]);
+            }
+            let image = paper(&red, &local);
+            let mut v = old.clone();
+            let settled = check_page_circles(&mut v, &readings, &image, &red, &boxes, &rings, &mut Vec::new()).unwrap();
+            assert_eq!(settled, HashSet::from([(0, 0)]), "local pencil circle: {circle}");
+            assert_eq!(at(&v, (0, 1)), at(&old, (0, 1)));
+        }
+
+        let anchors = BTreeMap::from([(2, readings[2].0), (4, readings[7].0)]);
+        readings[6].1 = "A. The spare pins".into();
+        let third = [133, 1150, 180, 1198];
+        assert!(circled_options(&[(1, third)], &[third], &readings, &anchors, Some((0, 1142))).is_empty());
+        // The same boundary also blocks a right-hand option beyond the short stem's width.
+        readings[6].0 = [578, 1156, 875, 1192];
+        let third = [569, 1150, 619, 1198];
+        assert!(circled_options(&[(1, third)], &[third], &readings, &anchors, None).is_empty());
+        for (x, words) in [(210, "Which tool was missing?"), (97, "A. Which tool to use")] {
+            let mut prose = readings.clone();
+            prose[5] = row([x, 1119, 510, 1154], words);
+            let found = circled_options(&rings, &boxes, &prose, &anchors, Some((0, 1142)));
+            assert!(!found.contains_key(&2), "the third mark still vetoes question 2");
+        }
+
+        // After the last numbered stem, aligned prose must not separate its option
+        // from its owner. Test the same geometry rule with only this final ring.
+        readings.push(row([87, 1280, 505, 1314], "What followed was a long wait."));
+        readings.push(row([100, 1320, 530, 1356], "B. A day later"));
+        let last = [86, 1317, 135, 1360];
+        let found = circled_options(&[(1, last)], &[last], &readings, &anchors, Some((0, 1142)));
+        assert_eq!(found[&4][&'B'][0].0, 1);
+    }
+
+    #[test]
     fn fs_vision_026_red_loop_does_not_duplicate_another_items_evidence() {
         let mut v = json!({"materials":[
             {"material":"Reading","type":"阅读理解","items":[
@@ -868,15 +1346,106 @@ mod tests {
             ]}
         ],"red_marks":1});
         let unique = reading_rows(&v).into_iter().collect::<BTreeMap<_, _>>();
-        let circled = BTreeMap::from([(1, BTreeMap::from([('A', vec![1])]))]);
+        let circled = BTreeMap::from([(1, BTreeMap::from([('A', vec![(1, [0, 0, 30, 20])])]))]);
+        let mask = GrayImage::new(40, 30);
+        let image = paper(&mask, &mask);
         let before = v.clone();
         let mut warnings = Vec::new();
-        assert!(mark_circled(&mut v, &circled, &unique, &mut warnings).is_empty());
+        assert!(mark_circled(&mut v, &circled, &unique, &image, &mask, &[], &mut warnings).unwrap().is_empty());
         assert_eq!(v, before);
         assert!(warnings.is_empty());
         // Without another owner's conflicting evidence, an unassigned loop can settle its row.
         v["materials"][1]["items"][0]["ids"] = json!([]);
-        assert_eq!(mark_circled(&mut v, &circled, &unique, &mut warnings).len(), 1);
+        assert_eq!(mark_circled(&mut v, &circled, &unique, &image, &mask, &[], &mut warnings).unwrap().len(), 1);
         assert_eq!(v["materials"][0]["items"][0]["correction"], "A");
+    }
+
+    #[test]
+    fn fs_vision_034_only_red_evidence_for_a_student_choice() {
+        let readings = page();
+        let mut red = GrayImage::new(1200, 1060);
+        for centre in [(738., 235.), (738., 415.), (80., 595.), (738., 720.)] {
+            ellipse(&mut red, centre, (32., 34.));
+        }
+        strokes(&mut red, &[(930., 755.), (951., 770.)]); // Another mark in question 4.
+        let boxes = crate::ink::red_marks(&red).unwrap();
+        assert_eq!(boxes.len(), 5);
+        let rings: Vec<_> = boxes.iter().enumerate()
+            .filter_map(|(i, &rect)| pixels::ring(&red, rect).map(|ring| (i + 1, ring)))
+            .collect();
+        let mut pencil = GrayImage::new(red.width(), red.height());
+        ellipse(&mut pencil, (80., 595.), (23., 25.)); // Same option in question 3.
+        strokes(&mut pencil, &[(75., 219.), (91., 246.)]); // Other option in question 1.
+        let mut image = paper(&red, &pencil);
+        for cy in [235, 415] {
+            // A printed D and its full stop within the OCR row are not a pencil selection.
+            for dy in -12_i32..=12 {
+                let curve = (11. * (1. - (f64::from(dy) / 12.).powi(2)).sqrt()) as u32;
+                for x in [727, 728, 728 + curve, 729 + curve] {
+                    image.put_pixel(x, (cy + dy) as u32, image::Rgb([30; 3]));
+                }
+            }
+            image.put_pixel(744, (cy + 11) as u32, image::Rgb([30; 3]));
+        }
+        let old = json!({"materials":[{"type":"阅读理解","items":[
+            {"number":"1","student":"D","mark":"未作答","correction":"","ids":[1]},
+            {"number":"2","student":"D","mark":"未批改","correction":"","ids":[2]},
+            {"number":"3","student":"C","mark":"未批改","correction":"","ids":[3]},
+            {"number":"4","student":"B","mark":"未批改","correction":"","ids":[4]},
+            {"number":"5","student":"A","mark":"未批改","correction":"","ids":[]}
+        ]}],"red_marks":5,"mark_geometry_checked":4});
+        assert!(needs_saved_check(&old));
+        let unique = reading_rows(&old).into_iter().collect::<BTreeMap<_, _>>();
+        let anchors = locations(&readings, red.width(), &unique.keys().copied().collect());
+        let circled = circled_options(&rings, &boxes, &readings, &anchors, None);
+        for version in [Value::Null, json!(4)] {
+            let mut v = old.clone();
+            v["mark_geometry_checked"] = version;
+            let mut warnings = Vec::new();
+            let settled = mark_circled(&mut v, &circled, &unique, &image, &red, &readings, &mut warnings).unwrap();
+            assert_eq!(settled, HashSet::from([(0, 0), (0, 1)]));
+            for (i, id) in [(0, 1), (1, 2)] {
+                let item = at(&v, (0, i));
+                assert_eq!(item["student"], "?");
+                assert_eq!(item["original_uncertain"], true);
+                assert_eq!(item["mark"], "错");
+                assert_eq!(item["correction"], "D");
+                assert_eq!(item["paired_mark_verified"], true);
+                assert_eq!(item["ids"], json!([id]));
+                assert_eq!(item["evidence"], "红笔圈出本题印刷 D 选项，学生原选没读清。");
+            }
+            for i in 2..5 {
+                assert_eq!(at(&v, (0, i)), at(&old, (0, i)));
+            }
+            assert_eq!(warnings.len(), 2);
+            v["mark_geometry_checked"] = CHECK_VERSION.into();
+            assert!(!needs_saved_check(&v));
+        }
+
+        // A close pencil circle can fit entirely inside the OCR bounds around a printed D.
+        let mut close = image.clone();
+        for y in 214..=256 {
+            for x in 720..=750 {
+                let radius = ((f64::from(x) - 735.) / 14.).hypot((f64::from(y) - 235.) / 19.);
+                if (radius - 1.).abs() < 0.07 {
+                    close.put_pixel(x, y, image::Rgb([144; 3]));
+                }
+            }
+        }
+        assert!(has_choice_ink(&close, &red, readings[4].0, &readings).unwrap());
+        let mut underlined = image.clone();
+        for x in 720..745 {
+            underlined.put_pixel(x, 261, image::Rgb([144; 3]));
+        }
+        assert!(has_choice_ink(&underlined, &red, readings[4].0, &readings).unwrap());
+
+        // Even a correctly located ring cannot explain the read if its ID is missing or disputed.
+        for ids in [json!([]), json!([1, 5]), json!([1, "unknown"])] {
+            let mut v = old.clone();
+            at_mut(&mut v, (0, 0))["ids"] = ids;
+            let original = at(&v, (0, 0)).clone();
+            mark_circled(&mut v, &circled, &unique, &image, &red, &readings, &mut Vec::new()).unwrap();
+            assert_eq!(at(&v, (0, 0)), &original);
+        }
     }
 }

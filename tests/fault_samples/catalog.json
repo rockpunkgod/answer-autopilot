@@ -2020,6 +2020,26 @@
       "suite": "lib",
       "test_name": "workbench_router::cache_photos::files::tests::opened_file_boundary",
       "historical_ref": "AA-082 临时目录内外的合成文件句柄"
+    },
+    {
+      "case_id": "FS-VISION-034",
+      "domain": "vision_text",
+      "title": "唯一红圈被读成学生原选时按订正处理，同项另有铅笔笔迹或同题另有红笔时保留原判",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::tests::fs_vision_034_only_red_evidence_for_a_student_choice",
+      "historical_ref": "AA-084：合成选项行、红圈、铅笔笔迹和第 4 版已保存记录"
+    },
+    {
+      "case_id": "FS-VISION-035",
+      "domain": "vision_text",
+      "title": "两页重号、圈弧读成括号或下一题题号被遮时，按同栏题干边界核对红圈订正",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::tests::fs_vision_035_repeated_numbers_on_facing_pages",
+      "historical_ref": "AA-084：第 590 单重核；合成错行双页、括号选项、无号题干及末题后正文。越界划线和邻行笔画不算自选，标签旁的局部铅笔勾、小圈保留原判"
     }
   ]
 }
