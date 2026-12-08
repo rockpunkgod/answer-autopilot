@@ -66,14 +66,34 @@ pub fn reading_transcript<'a>(photos:&[&Value],numbers:&BTreeSet<String>,include
     }rows
 }
 pub fn supporting_quote(item:&Value,quote:&str)->String{
-    if !(4..=48).contains(&words("(?i)[a-z]+(?:['’][a-z]+)?",quote).len()){return String::new()}
+    if !(4..=48).contains(&QUOTE_TOKEN.find_iter(quote).filter(|m|m.as_str().as_bytes()[0].is_ascii_alphabetic()).count()){return String::new()}
     printed_quote(s(item,"passage"),quote)
 }
+// Keep original byte offsets so the student sees the printed punctuation and line breaks.
+static QUOTE_TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    let word = r"[A-Za-z]+(?:-[ \t]*\r?\n[ \t]*[A-Za-z]+)*";
+    regex::Regex::new(&format!("{word}(?:['‘’]{word})?|[0-9]+")).unwrap()
+});
 pub(super) fn printed_quote(passage:&str,quote:&str)->String{
-    let re=rx(r"[A-Za-z]+(?:['’][A-Za-z]+)?|[0-9]+");
-    let ms:Vec<_>=re.find_iter(passage).flatten().collect();let norm=|s:&str|s.to_ascii_lowercase().replace('’',"'");let w:Vec<_>=ms.iter().map(|m|norm(m.as_str())).collect();
-    let plain=rx(r"\[\d+\]").replace_all(quote,"");let wanted:Vec<_>=re.find_iter(&plain).flatten().map(|m|norm(m.as_str())).collect();if wanted.is_empty(){return String::new()}
-    for(i,row)in w.windows(wanted.len()).enumerate(){if row==wanted.as_slice(){let literal=&passage[ms[i].start()..ms[i+wanted.len()-1].end()];if !literal.contains("[…]"){return literal.into()}}}String::new()
+    static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[A-Za-z]+(?:['‘’][A-Za-z]+)?|[0-9]+").unwrap());
+    let norm=|s:&str|s.to_ascii_lowercase().replace(['‘','’'],"'").replace(['-',' ','\t','\r','\n'],"");
+    let plain=rx(r"\[\d+\]").replace_all(quote,"");
+    let locate = |tokens: &regex::Regex| {
+        let wanted: Vec<_> = tokens.find_iter(&plain).map(|m| norm(m.as_str())).collect();
+        if wanted.is_empty() { return None; }
+        let ms: Vec<_> = tokens.find_iter(passage).collect();
+        let words: Vec<_> = ms.iter().map(|m| norm(m.as_str())).collect();
+        words.windows(wanted.len()).enumerate().find_map(|(i, row)| {
+            let literal = &passage[ms[i].start()..ms[i + row.len() - 1].end()];
+            (row == wanted && !literal.contains("[…]")).then_some(literal)
+        })
+    };
+    // Preserve matching of ordinary hyphenated compounds even at a line ending.
+    locate(&WORD).or_else(|| {
+        if (passage.contains('-') && passage.contains('\n')) || (quote.contains('-') && quote.contains('\n')) {
+            locate(&QUOTE_TOKEN)
+        } else { None }
+    }).unwrap_or_default().to_owned()
 }
 pub fn source_text(items:&Value)->String{
     let mut grouped:Vec<(String,Vec<String>)>=vec![];

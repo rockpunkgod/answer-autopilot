@@ -1322,6 +1322,42 @@
       "historical_ref": "AA-059 第 524 单“E.Achievingmore no longer…”被报缺少所引选项并重答一次，合成卷面"
     },
     {
+      "case_id": "FS-VERIFY-020",
+      "domain": "verification",
+      "title": "单票模板列明引文，跨行断词仍能按印刷原文核实，缺引文记录原因",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_020_semantic_quote",
+      "historical_ref": "AA-079 生产只读核对：480、551、580 单原文复核空判定"
+    },
+    {
+      "case_id": "FS-VERIFY-021",
+      "domain": "verification",
+      "title": "多数支持最终讲解时，向学生说明卷面订正及原文理由",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_021_correction_majority",
+      "historical_ref": "AA-079 生产只读核对：568、577 单未说明订正"
+    },
+    {
+      "case_id": "FS-VERIFY-022",
+      "domain": "verification",
+      "title": "复核无多数票或多数选项与最终讲解不同时，请学生带着两个选项问老师",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_022_uncertain_correction",
+      "historical_ref": "AA-079 生产只读核对：568、577 单未说明订正，合成分歧与失败回包"
+    },
+    {
+      "case_id": "FS-VERIFY-023",
+      "domain": "verification",
+      "title": "只涉及内部参考或最终答案已与订正一致时，不追加订正说明",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_023_private_conflicts",
+      "historical_ref": "AA-079 生产只读核对：568、577 单未说明订正，合成触发边界"
+    },
+    {
       "case_id": "FS-READ-033",
       "domain": "reading",
       "title": "选群时跳过当前打开的会话所在行：刚点开的是别的群，就不再点它",

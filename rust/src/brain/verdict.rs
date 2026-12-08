@@ -89,7 +89,6 @@ pub fn messages(
         "上面的"
     };
     user.push_str(&format!("已有一份答案：{}，它和{which}不一致。请只做判决，不写讲解：{locate}，再按课程方法判断答案，已有答案对就维持，不对就改。\n只输出 JSON：",ours.iter().map(|(n,a)|format!("{n} {a}")).collect::<Vec<_>>().join("，")));
-    user.push_str(if reading{r#"{"题号": {"answer": "答案", "reason": "一句话原文或词义依据"}}"#}else{r#"{"题号": {"before": "空前一句", "after": "空后一句", "answer": "答案", "reason": "一句话理由"}}"#});
     let mut quoted: BTreeSet<u32> = items(&t["semantic_numbers"])
         .iter()
         .filter_map(|v| v.as_u64().and_then(|i| i.try_into().ok()))
@@ -101,9 +100,23 @@ pub fn messages(
                 .copied(),
         );
     }
-    if !quoted.is_empty() {
-        user.push_str(&format!("\n第{}题还须给 quote 字段，从按本卷题号定位的正文逐字引用连续 4 至 28 个英文单词，说明这句话怎样区分所选项和最接近的竞争项。材料不足时略去该题。",quoted.iter().map(u32::to_string).collect::<Vec<_>>().join("、")));
+    let mut template = json!({});
+    for n in ours.keys() {
+        let mut row = json!({"answer":"答案","reason":"一句话理由"});
+        if !reading {
+            row["before"] = json!("空前一句");
+            row["after"] = json!("空后一句");
+        }
+        if quoted.contains(n) {
+            row["quote"] = json!("原文逐字引用");
+        }
+        template[n.to_string()] = row;
     }
+    user.push_str(&template.to_string());
+    if !quoted.is_empty() {
+        user.push_str("\n有 quote 字段的题，从该题印刷正文逐字引用连续 4 至 48 个英文单词。材料不足时略去该题。");
+    }
+    user.push_str("\nreason 用对学生说话的口吻，一句话说清原文依据和另一个选项错在哪。需逐字引用时把引文放在 quote。不要提资料、作业帮、复核、投票、判定、模型、系统或程序。");
     (system_user(system, user.into()), quoted)
 }
 pub fn parse(
@@ -114,17 +127,17 @@ pub fn parse(
     support: impl Fn(&Value, &str) -> String,
 ) -> Value {
     let mut out = json!({});
-    let Some((start, end)) = reply
-        .find('{')
-        .zip(reply.rfind('}'))
-        .filter(|(a, b)| a <= b)
-    else {
-        return out;
+    let Some(start) = reply.find('{') else {
+        return json!({"_dropped":["没有 JSON"]});
     };
-    let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&reply[start..=end]) else {
-        return out;
+    let Some(parsed) = reply[start..].rfind('}')
+        .and_then(|end| serde_json::from_str::<serde_json::Map<String, Value>>(&reply[start..=start+end]).ok()) else {
+        return json!({"_dropped":["JSON 无效"]});
     };
+    let mut missing: BTreeSet<_> = ours.keys().copied().collect();
+    let mut dropped = BTreeSet::new();
     for (number, item) in parsed {
+        if number.starts_with('_') { continue; }
         let digits = number
             .chars()
             .filter(char::is_ascii_digit)
@@ -132,22 +145,28 @@ pub fn parse(
         let Ok(n) = digits.parse::<u32>() else {
             continue;
         };
-        let raw_answer = crate::config::spelling(&item["answer"]);
-        let answer = raw_answer.trim();
-        if !crate::config::truthy(&item["answer"]) || answer.is_empty() {
-            continue;
-        }
         if !ours.contains_key(&n) {
             continue;
         }
+        missing.remove(&n);
+        let raw_answer = crate::config::spelling(&item["answer"]);
+        let answer = raw_answer.trim();
+        if !crate::config::truthy(&item["answer"]) || answer.is_empty() {
+            dropped.insert("没给答案");
+            continue;
+        }
         let reason = s(&item["reason"]).trim();
-        let mut suffix = String::new();
-        if quoted.contains(&n) {
-            let quote = support(&t["_semantic_items"][&digits], s(&item["quote"]));
-            if quote.is_empty() || reason.is_empty() {
-                continue;
-            }
-            suffix = format!("“{quote}” ");
+        let raw_quote = s(&item["quote"]).trim();
+        let quote = if raw_quote.is_empty() { String::new() } else {
+            support(&t["_semantic_items"][n.to_string()], raw_quote)
+        };
+        if quoted.contains(&n) && quote.is_empty() {
+            dropped.insert(if raw_quote.is_empty() { "缺原文引文" } else { "引文在原文里找不到" });
+            continue;
+        }
+        if reason.is_empty() {
+            dropped.insert("缺理由");
+            continue;
         }
         let a = if matches!(answer.as_bytes().first(), Some(b'A'..=b'G'))
             && !answer
@@ -159,8 +178,12 @@ pub fn parse(
         } else {
             front(answer, 60)
         };
-        suffix.push_str(front(reason, 120));
-        out[n.to_string()] = json!([a, suffix]);
+        let reason = front(reason, 120);
+        out[n.to_string()] = if quote.is_empty() { json!([a, reason]) } else {
+            json!([a, format!("“{quote}” {reason}"), quote])
+        };
     }
+    if !missing.is_empty() { dropped.insert("没给答案"); }
+    if !dropped.is_empty() { out["_dropped"] = json!(dropped); }
     out
 }

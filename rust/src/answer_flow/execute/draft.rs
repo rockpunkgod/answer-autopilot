@@ -17,6 +17,13 @@ fn split(answer: &str) -> (String, String) {
     (b.into(), s.into())
 }
 
+fn cloze_source(ctx: &Review, q: &Value, t: &Value, body: &mut String) -> Result<()> {
+    let (text, detail) = cloze::disclose(q, t, body);
+    *body = text;
+    if !detail.is_empty() { ctx.event("INFO", &detail)?; }
+    Ok(())
+}
+
 fn prepare<T: Transport>(
     ctx: &Review,
     teacher: &mut Teacher<T>,
@@ -144,6 +151,8 @@ pub(super) fn one<T: Transport>(
     };
     let (mut body, mut summary) = split(&answer);
     let mut details = Vec::new();
+    let mut reviewed = false;
+    let mut deferred_mark = None;
     if is_writing(&kind) {
         if kind == "应用文"
             && let Some(again) = reread::genre(ctx, teacher, q, t, &body)?
@@ -209,6 +218,7 @@ pub(super) fn one<T: Transport>(
             {
                 (body, summary) = split(&again);
             }
+            reviewed = true;
             if let Some(result) = report {
                 details.extend(semantic::assessment(&summary, &result, &t["_semantic_items"]).1);
             }
@@ -234,11 +244,12 @@ pub(super) fn one<T: Transport>(
                 body = b;
                 summary = s;
             }
-            let (b, note) = cloze::disclose(q, t, &body);
-            body = b;
-            if !note.is_empty() {
-                ctx.event("INFO", &note)?;
+            // The existing cloze source note only covers blank 46. When that
+            // correction is under review, pick its one note from the final summary.
+            if reviewed {
+                deferred_mark = t["_paper_conflicts"]["46"]["mark"].as_str().map(str::to_owned);
             }
+            if deferred_mark.is_none() { cloze_source(ctx, q, t, &mut body)?; }
         }
         body = if checked_batch {
             segments::humanize(&body, None)
@@ -249,7 +260,6 @@ pub(super) fn one<T: Transport>(
             (body, summary) =
                 gap_review::checked_draft(ctx, teacher, q, t, &body, &summary, &facts)?;
         }
-        body = verdict::explain_paper_conflicts(body, &summary, t);
         (body, summary) = repairs::repair_printed_draft(q, t, &body, &summary);
         summary = followup::summary(q, t, &body, &summary);
         body = followup::finish_reading_choice(t, &body, &summary);
@@ -294,6 +304,15 @@ pub(super) fn one<T: Transport>(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("任务{}", ctx.index));
+    if let Some(mark) = deferred_mark
+        && keys::summary_answers(&summary, false)["46"].as_str()
+            .is_none_or(|a| a == mark || !matches!(a.as_bytes(), [b'A'..=b'G']))
+    {
+        cloze_source(ctx, q, t, &mut body)?;
+    }
+    if reviewed {
+        verdict::explain_paper_conflicts(ctx, &mut body, &summary, t)?;
+    }
     Ok(Draft {
         body,
         summary,

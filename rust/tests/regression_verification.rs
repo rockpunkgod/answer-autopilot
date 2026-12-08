@@ -421,12 +421,13 @@ fn fs_verify_004_seven_five_duplicate_option_guard_blocks_invalid_rewrite() {
     };
 
     let q = json!({"image_catalog": [], "grading": {}, "answer_keys": []});
-    let mut task = json!({"type": "七选五", "targets": "36-37", "images": []});
-    let disputes =
-        json!({"37": {"letter": "A", "quote": "Sentence A", "reason": "semantic match"}});
+    let passage = "A lamp shines inside the cabin.";
+    let mut task = json!({"type": "七选五", "targets": "36-37", "images": [],
+        "_semantic_items":{"37":{"passage":passage}}});
+    let disputes = json!({"37": {"letter": "A", "quote": passage, "reason": "semantic match"}});
 
     // Semantic verdict wants blank 37 -> A, which collides with blank 36 = A.
-    let mut models = MockModels::new(vec![Ok(json!({"37": ["A", "语义一致"]}))], vec![]);
+    let mut models = MockModels::new(vec![Ok(json!({"37": ["A", "语义一致", passage]}))], vec![]);
     let out = verdict::check(
         &ctx,
         &mut models,
@@ -445,4 +446,313 @@ fn fs_verify_004_seven_five_duplicate_option_guard_blocks_invalid_rewrite() {
             .unwrap_or("")
             .contains("同一选项填入两个空")
     );
+}
+
+fn with_review(run: impl FnOnce(&Review<'_>)) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("review.db")).unwrap();
+    run(&Review {
+        cfg: &Settings::load(dir.path()),
+        db: store.connection(),
+        row: &json!({"id":120,"group_name":"合成群"}),
+        index: 1,
+        total: 1,
+    });
+}
+
+fn warning(ctx: &Review) -> String {
+    ctx.db
+        .query_row(
+            "SELECT text FROM events WHERE level='WARN' ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn marked(kind: &str, mark: &str) -> (Value, Value) {
+    (
+        json!({"image_catalog":[{"id":310,"image_number":1}],
+        "grading":{"images":[{"message_id":310,"materials":[{"type":kind,
+            "items":[{"number":39,"mark":"错","correction":mark}]}]}]}}),
+        json!({"type":kind,"targets":"39","images":[1]}),
+    )
+}
+
+#[test]
+fn fs_verify_020_semantic_quote() {
+    use answer_autopilot::{
+        answer_flow::evidence::supporting_quote,
+        brain::verdict::{messages, parse},
+    };
+    let printed = "The keeper’s lamp glowed “remark-\r\nably bright” after sunset";
+    let quote = "the keeper's lamp glowed \"remarkably bright\" after sunset";
+    let ours = [(39, "B".to_owned()), (40, "D".to_owned())].into();
+    for kind in ["阅读理解", "七选五"] {
+        let mut t = json!({"type":kind,"targets":"39","semantic_numbers":[39],
+            "_semantic_items":{"39":{"passage":printed}}});
+        let (prompt, quoted) = messages("", &json!({}), &t, &ours, &[], "", "", "");
+        let content = prompt[1]["content"].as_str().unwrap();
+        let example = content
+            .split_once("只输出 JSON：")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        let template: Value = serde_json::from_str(example).unwrap();
+        assert_eq!(template["39"]["quote"], "原文逐字引用");
+        assert!(template["40"].get("quote").is_none());
+        assert_eq!(template["39"].get("before").is_some(), kind == "七选五");
+        assert!(content.contains("4 至 48") && content.contains("对学生说话"));
+        let one = [(39, "B".to_owned())].into();
+        let ballot = |reply: &str| parse(reply, &t, &one, &quoted, supporting_quote);
+        let valid = ballot(
+            &json!({"39":{"answer":"C","reason":"灯在日落后仍然明亮。","quote":quote}}).to_string(),
+        );
+        assert_eq!(valid["39"][2], printed);
+        assert_eq!(supporting_quote(&json!({"passage":quote}), printed), quote);
+        assert!(
+            supporting_quote(
+                &json!({"passage":printed}),
+                &quote.replace("bright", "quiet")
+            )
+            .is_empty()
+        );
+        let missing = ballot(r#"{"39":{"answer":"C","reason":"灯依然亮着。"}}"#);
+        for (reply, cause) in [
+            ("文字", "没有 JSON"),
+            ("{", "JSON 无效"),
+            (r#"{"39":{"reason":"依据"}}"#, "没给答案"),
+            (
+                r#"{"39":{"answer":"C","quote":"four other unrelated words"}}"#,
+                "引文在原文里找不到",
+            ),
+        ] {
+            assert_eq!(ballot(reply)["_dropped"], json!([cause]));
+        }
+        assert_eq!(
+            ballot(&json!({"39":{"answer":"C","quote":quote}}).to_string())["_dropped"],
+            json!(["缺理由"])
+        );
+        with_review(|ctx| {
+            let dispute = json!({"39":{"letter":"C","reason":"灯仍然亮着。","quote":printed}});
+            let mut failed = MockModels::new(vec![Ok(missing)], vec![]);
+            assert!(
+                verdict::check(
+                    ctx,
+                    &mut failed,
+                    &json!({}),
+                    &mut t,
+                    "选 B。",
+                    "39 B",
+                    &dispute
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert!(warning(ctx).contains("复核没给出判定（缺原文引文）"));
+            assert_eq!((failed.verdict_calls, failed.answer_calls), (1, 0));
+            let mut model =
+                MockModels::new(vec![Ok(valid)], vec![Ok("应选 C。\n【汇总】39 C".into())]);
+            assert_eq!(
+                verdict::check(
+                    ctx,
+                    &mut model,
+                    &json!({}),
+                    &mut t,
+                    "选 B。",
+                    "39 B",
+                    &dispute
+                )
+                .unwrap()
+                .as_deref(),
+                Some("应选 C。\n【汇总】39 C")
+            );
+            assert_eq!((model.verdict_calls, model.answer_calls), (1, 1));
+            let mut delivered = "应选 C。".to_owned();
+            verdict::explain_paper_conflicts(ctx, &mut delivered, "39 C", &t).unwrap();
+            assert_eq!(delivered, "应选 C。");
+        });
+    }
+}
+
+#[test]
+fn fs_verify_021_correction_majority() {
+    for (kind, answer, quoted, reason, usable) in [
+        (
+            "阅读理解",
+            "B",
+            true,
+            "鸟群飞向南方，A 却说它们留下了",
+            true,
+        ),
+        ("七选五", "F", true, "鸟群飞向南方，A 却说它们留下了", true),
+        (
+            "完形填空",
+            "C",
+            true,
+            "鸟群飞向南方，A 却说它们留下了",
+            true,
+        ),
+        ("七选五", "F", false, "鸟群飞向南方，A 却说它们留下了", true),
+        ("阅读理解", "B", false, "资料中的判定", false),
+        ("阅读理解", "B", false, "", false),
+    ] {
+        with_review(|ctx| {
+            let (q, mut t) = marked(kind, "A");
+            let printed = "The birds flew south before winter";
+            t["_semantic_items"] = json!({"39":{"passage":printed}});
+            let vote = if quoted {
+                answer_autopilot::brain::verdict::parse(
+                    &json!({"39":{"answer":answer,"reason":reason,"quote":printed.to_lowercase()}})
+                        .to_string(),
+                    &t,
+                    &[(39, answer.to_owned())].into(),
+                    &[39].into(),
+                    answer_autopilot::answer_flow::evidence::supporting_quote,
+                )
+            } else {
+                json!({"39":[answer,reason]})
+            };
+            let mut model = MockModels::new(vec![Ok(vote.clone()), Ok(vote)], vec![]);
+            let summary = format!("39 {answer}");
+            let mut body = format!("鸟群迁徙，所以选 {answer}。");
+            assert!(
+                verdict::check(ctx, &mut model, &q, &mut t, &body, &summary, &json!({}))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!((model.verdict_calls, model.answer_calls), (2, 0));
+            let original_warn = warning(ctx);
+            verdict::explain_paper_conflicts(ctx, &mut body, &summary, &t).unwrap();
+            let (_, last) = body.rsplit_once("\n\n").unwrap();
+            assert!(last.starts_with(&format!("第39题你订正的是 A，我上面讲的是 {answer}。")));
+            assert!(last.contains(&format!("还是 {answer} 更说得通")));
+            assert!(!last.contains("拿不太准"));
+            assert_eq!(last.contains(printed), quoted);
+            if usable {
+                assert!(last.contains(reason));
+            } else {
+                assert!(last.contains("理由就是上面讲的那几句。"));
+            }
+            assert!(last.contains(if quoted {
+                "可以把这句原文拿去问问老师"
+            } else {
+                "可以拿这题去问问老师"
+            }));
+            assert_eq!(body.matches("你订正的是").count(), 1);
+            for forbidden in [
+                "待定",
+                "复核",
+                "投票",
+                "判定",
+                "模型",
+                "系统",
+                "程序",
+                "作业帮",
+                "资料",
+                "你卷面上的订正",
+                "现有依据还不能定论",
+                "【汇总】",
+            ] {
+                assert!(!body.contains(forbidden));
+            }
+            let delivered = format!("{body}\n【汇总】{summary}");
+            assert_eq!(
+                answer_autopilot::segments::split_summary(&delivered),
+                (body.as_str(), summary.as_str())
+            );
+            assert_eq!(
+                warning(ctx),
+                format!("答案核对：已向学生说明与订正不同：第39题（订正 A，讲 {answer}）")
+            );
+            let warnings: Vec<String> = ctx
+                .db
+                .prepare("SELECT text FROM events WHERE level='WARN' ORDER BY id")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(warnings, [original_warn, warning(ctx)]);
+        });
+    }
+}
+
+#[test]
+fn fs_verify_022_uncertain_correction() {
+    let vote = |letter| Ok(json!({"39":[letter,"这一句说的是先后顺序。"]}));
+    for (ballots, final_letter) in [
+        (vec![vote("B"), vote("C"), vote("D")], "B"),
+        (vec![Err("离线".into()); 3], "B"),
+        (vec![vote("B"), vote("B")], "D"),
+    ] {
+        with_review(|ctx| {
+            let (q, mut t) = marked("阅读理解", "A");
+            let all_failed = ballots.iter().all(Result::is_err);
+            let mut model = MockModels::new(ballots, vec![]);
+            let mut body = format!("这题选 {final_letter}。");
+            assert!(
+                verdict::check(
+                    ctx,
+                    &mut model,
+                    &q,
+                    &mut t,
+                    "这题选 B。",
+                    "39 B",
+                    &json!({})
+                )
+                .unwrap()
+                .is_none()
+            );
+            if all_failed {
+                assert!(warning(ctx).contains("复核没给出判定（离线）"));
+            }
+            verdict::explain_paper_conflicts(ctx, &mut body, &format!("39 {final_letter}"), &t)
+                .unwrap();
+            assert!(body.contains(&format!("你订正的是 A，我上面是按 {final_letter} 讲的。")));
+            assert!(body.contains("我拿不太准") && body.ends_with("以老师讲的为准。"));
+            assert!(!body.contains("资料") && !body.contains("我又对着原文"));
+            assert_eq!(
+                warning(ctx),
+                format!("答案核对：已向学生说明与订正不同：第39题（订正 A，讲 {final_letter}）")
+            );
+        });
+    }
+}
+
+#[test]
+fn fs_verify_023_private_conflicts() {
+    for (source, final_letter) in [("key", "B"), ("semantic", "B"), ("correction", "A")] {
+        with_review(|ctx| {
+            let (mut q, mut t) = marked("阅读理解", "A");
+            let mut disputes = json!({});
+            if source != "correction" {
+                q["grading"] = json!({});
+            }
+            if source == "key" {
+                q["answer_keys"] = json!([{"image":1,"key":"39. A","student_key":{"39":"A"}}]);
+            } else if source == "semantic" {
+                disputes = json!({"39":{"letter":"A","reason":"另一种解读"}});
+            }
+            let vote = Ok(json!({"39":[final_letter,"这一句限定了方向。"]}));
+            let mut model =
+                MockModels::new(vec![vote; 2], vec![Ok("这题选 A。\n【汇总】39 A".into())]);
+            let revised =
+                verdict::check(ctx, &mut model, &q, &mut t, "这题选 B。", "39 B", &disputes)
+                    .unwrap();
+            assert_eq!(revised.is_some(), source == "correction");
+            assert_eq!(
+                model.verdict_calls,
+                if source == "semantic" { 1 } else { 2 }
+            );
+            let draft = revised.as_deref().unwrap_or("这题选 B。\n【汇总】39 B");
+            let (original, summary) = answer_autopilot::segments::split_summary(draft);
+            let mut body = original.to_owned();
+            verdict::explain_paper_conflicts(ctx, &mut body, summary, &t).unwrap();
+            assert_eq!(body, original);
+            assert!(!warning(ctx).contains("已向学生说明"));
+        });
+    }
 }
