@@ -184,7 +184,7 @@ fn v4_cache_matched_strip_preserves_only_its_former_text_boundary() {
     use answer_autopilot::cursor::{read_anchor, state::PARSER_VERSION};
     use serde_json::json;
 
-    assert_eq!(PARSER_VERSION, 5);
+    assert_eq!(PARSER_VERSION, 6);
     let background = [245, 247, 250];
     let layout = Layout {
         chat: Rect {

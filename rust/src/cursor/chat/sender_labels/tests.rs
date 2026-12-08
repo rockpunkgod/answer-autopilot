@@ -1,0 +1,345 @@
+use super::*;
+use crate::cursor::{
+    chat::{Layout, Row, frame_rows},
+    controls::Rect,
+    read_anchor, receipts, state,
+};
+
+const BG: [u8; 3] = [245, 247, 250];
+
+// Synthetic strokes, rendered by area sampling at fractional device coordinates.
+fn stroke(c: char, x: i32, y: i32) -> bool {
+    let within = |v, l, r| (l..=r).contains(&v);
+    let frame = within(x, 1, 14) && within(y, 2, 15) && (x <= 2 || x >= 13 || y <= 3 || y >= 14);
+    match c {
+        '日' => frame || within(x, 2, 13) && within(y, 8, 9),
+        '目' => frame || within(x, 2, 13) && (within(y, 6, 7) || within(y, 10, 11)),
+        '田' | '由' | '甲' | '申' => {
+            frame
+                || within(x, 2, 13) && within(y, 8, 9)
+                || within(x, 7, 8)
+                    && within(
+                        y,
+                        if matches!(c, '由' | '申') { 0 } else { 2 },
+                        if matches!(c, '甲' | '申') { 18 } else { 15 },
+                    )
+        }
+        '未' | '末' => {
+            within(x, 7, 8) && within(y, 0, 17)
+                || within(y, 3, 4)
+                    && within(
+                        x,
+                        if c == '未' { 3 } else { 0 },
+                        if c == '未' { 12 } else { 15 },
+                    )
+                || within(y, 7, 8)
+                    && within(
+                        x,
+                        if c == '末' { 3 } else { 0 },
+                        if c == '末' { 12 } else { 15 },
+                    )
+                || within(y, 8, 15) && (x == 15 - y || x == y)
+        }
+        _ => panic!("missing synthetic glyph"),
+    }
+}
+
+fn frame(labels: &[(&str, &str, f64)], dx: f32, scale: f32) -> Vec<ChatMessage> {
+    let mut image = RgbImage::from_pixel(360, (labels.len() * 115 + 12) as u32, Rgb(BG));
+    let layout = Layout {
+        background: BG,
+        chat: Rect {
+            left: 0,
+            top: 0,
+            right: 360,
+            bottom: image.height() as i32,
+        },
+        header: Rect::default(),
+        sidebar: Rect::default(),
+        composer: Rect::default(),
+    };
+    let mut rows: Vec<Row> = vec![];
+    for (i, &(glyphs, ocr, confidence)) in labels.iter().enumerate() {
+        let y = 9 + i as u32 * 115;
+        let width = (glyphs.chars().count() as f32 * 19. * scale).ceil() as u32 + 2;
+        for yy in 0..22 {
+            for xx in 0..width {
+                let mut hits = 0;
+                for sy in 0..8 {
+                    for sx in 0..8 {
+                        let x = ((xx as f32 + (sx as f32 + 0.5) / 8. - dx) / scale).floor() as i32;
+                        let y = ((yy as f32 + (sy as f32 + 0.5) / 8.) / scale).floor() as i32;
+                        if x >= 0
+                            && glyphs
+                                .chars()
+                                .nth((x / 19) as usize)
+                                .is_some_and(|c| stroke(c, x % 19, y))
+                        {
+                            hits += 1;
+                        }
+                    }
+                }
+                image.put_pixel(
+                    24 + xx,
+                    y + yy,
+                    Rgb(BG.map(|v| v - (hits * 110 / 64) as u8)),
+                );
+            }
+        }
+        let badge = 24 + width + 2;
+        for yy in y + 2..y + 16 {
+            for x in badge..badge + 42 {
+                if (x - badge) % 7 < 3 || (yy - y) % 7 == 3 {
+                    image.put_pixel(x, yy, Rgb([46, 173, 96]));
+                }
+            }
+        }
+        rows.push((
+            [24, y as i32, (badge - 2) as i32, (y + 18) as i32],
+            ocr.into(),
+            confidence,
+        ));
+        rows.push((
+            [
+                badge as i32,
+                (y + 1) as i32,
+                (badge + 42) as i32,
+                (y + 16) as i32,
+            ],
+            "@微信".into(),
+            0.99,
+        ));
+        let photo = i == 0 && labels.len() > 1;
+        for yy in y + 28..y + if photo { 98 } else { 62 } {
+            for x in 28..182 {
+                let grey = if photo {
+                    40 + ((x * 3 + yy * 5) % 118) as u8
+                } else {
+                    221
+                };
+                image.put_pixel(x, yy, Rgb([grey; 3]));
+            }
+        }
+        if !photo {
+            rows.push((
+                [32, (y + 31) as i32, 180, (y + 56) as i32],
+                format!("请说明合成练习第{i}项的判断理由并给出具体依据"),
+                0.99,
+            ));
+        }
+    }
+    frame_rows(&image, &layout, &rows, &mut |_| None, None, 0)
+        .unwrap()
+        .messages
+}
+
+#[test]
+fn fs_read_051_label_identity_and_old_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("synthetic.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let db = store.connection();
+    db.execute(
+        "INSERT INTO kv(key,value) VALUES('senders:练习组','[\"乙\"]')",
+        [],
+    )
+    .unwrap();
+    let mut rows = frame(
+        &[("甲", "乙", 0.78), ("甲", "甲", 0.97), ("日", "丙", 0.95)],
+        0.,
+        1.,
+    );
+    assert_eq!(
+        rows.iter().map(|m| m.kind).collect::<Vec<_>>(),
+        ["image", "text", "text"]
+    );
+    let old: Vec<_> = rows[..2].iter().rev().map(ChatMessage::record).collect();
+    finish(&mut rows, 5, Some((&path, "练习组"))).unwrap();
+    assert_eq!(state::PARSER_VERSION, 6);
+    assert_eq!(
+        rows.iter().map(|m| m.sender.as_str()).collect::<Vec<_>>(),
+        ["乙", "乙", "丙"]
+    );
+    assert_eq!(rows[1].extra["sender_label_merged"], 1);
+    assert!(rows[0].extra.get("sender_label_merged").is_none());
+    let visible: Vec<_> = rows.iter().map(ChatMessage::record).collect();
+    assert!(!visible[1]["extra"].to_string().contains('甲'));
+    let mut without_legacy = visible[1].clone();
+    without_legacy["extra"] = json!({});
+    assert_eq!(
+        read_anchor::anchor(
+            &[without_legacy],
+            &old[..1],
+            "2026-01-01T12:00:00+09:00",
+            "",
+            true,
+            false,
+            &mut Default::default()
+        ),
+        None
+    );
+    assert_eq!(
+        read_anchor::anchor(
+            &visible,
+            &old,
+            "2026-01-01T12:00:00+09:00",
+            "",
+            false,
+            false,
+            &mut Default::default()
+        ),
+        Some(1)
+    );
+
+    let mut later = frame(&[("甲", "丁", 0.99)], 0.18, 1.012);
+    finish(&mut later, 0, Some((&path, "练习组"))).unwrap();
+    assert_eq!(later[0].sender, "乙");
+    let mut larger = frame(&[("甲", "丁", 0.91)], 0.32, 1.04);
+    finish(&mut larger, 0, Some((&path, "练习组"))).unwrap();
+    assert_eq!(larger[0].sender, "乙");
+    let mut other = frame(&[("甲", "丁", 0.99)], 0.18, 1.012);
+    finish(&mut other, 0, Some((&path, "隔壁组"))).unwrap();
+    assert_eq!(other[0].sender, "丁");
+    assert_eq!(
+        ledger::kv(db, "sender_labels:练习组")
+            .unwrap()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let page = |rows| receipts::ChatPage {
+        rows,
+        chat: Rect::default(),
+    };
+    let before = receipts::capture_boundary(db, "练习组", &page(visible[..2].to_vec())).unwrap();
+    let mut next = frame(&[("甲", "丁", 0.95), ("甲", "丁", 0.94)], 0.18, 1.012);
+    finish(&mut next, 0, Some((&path, "练习组"))).unwrap();
+    let mut after: Vec<_> = next.iter().map(ChatMessage::record).collect();
+    after[0]["fingerprint"] = json!(
+        rows[0]
+            .fingerprint
+            .chars()
+            .map(|c| if c == '1' { '0' } else { '1' })
+            .collect::<String>()
+    );
+    assert!(!receipts::same(&after[0], &visible[0]));
+    after
+        .push(json!({"side":"right","kind":"text","sender":"","text":"收到","fingerprint":"收到"}));
+    struct OnePage(Option<receipts::ChatPage>);
+    impl receipts::Pages for OnePage {
+        fn page(&mut self, _: usize) -> Result<Option<receipts::ChatPage>> {
+            Ok(self.0.take())
+        }
+        fn content_shift(&mut self, _: usize, _: usize) -> Result<Option<i32>> {
+            Ok(None)
+        }
+    }
+    assert_eq!(
+        receipts::recover(&mut OnePage(Some(page(after))), "收到", &before).unwrap(),
+        Some(true)
+    );
+}
+
+#[test]
+fn fs_read_051_known_name_corrects_saved_guess() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("synthetic.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let db = store.connection();
+    db.execute(
+        "INSERT INTO kv(key,value) VALUES('senders:练习组','[\"乙\",\"丙\"]')",
+        [],
+    )
+    .unwrap();
+    let saved = || ledger::kv(db, "sender_labels:练习组").unwrap().unwrap();
+    let mut initial = frame(&[("甲", "丁", 0.99)], 0., 1.);
+    finish(&mut initial, 0, Some((&path, "练习组"))).unwrap();
+    assert_eq!(initial[0].sender, "丁");
+    let original = saved();
+    assert_eq!(original[0][1], "丁");
+
+    let mut corrected = frame(&[("甲", "乙", 0.8), ("甲", "丁", 0.99)], 0., 1.);
+    finish(&mut corrected, 0, Some((&path, "练习组"))).unwrap();
+    assert!(corrected.iter().all(|r| r.sender == "乙"));
+    let canonical = saved();
+    assert_eq!(canonical, json!([[original[0][0], "乙"]]));
+
+    let mut later = frame(&[("甲", "丁", 0.99)], 0.18, 1.012);
+    finish(&mut later, 0, Some((&path, "练习组"))).unwrap();
+    assert_eq!(later[0].sender, "乙");
+    assert_eq!(saved(), canonical);
+
+    for labels in [
+        vec![("甲", "丙", 0.99), ("甲", "丁", 0.9)],
+        vec![("甲", "乙", 0.8), ("甲", "丙", 0.99)],
+        vec![("日", "乙", 0.8), ("日", "丙", 0.99)],
+        vec![("日", "乙", 0.8), ("日", "丙", 0.99), ("日", "丁", 0.9)],
+    ] {
+        let mut ambiguous = frame(&labels, 0., 1.);
+        finish(&mut ambiguous, 0, Some((&path, "练习组"))).unwrap();
+        assert_eq!(
+            ambiguous
+                .iter()
+                .map(|r| r.sender.as_str())
+                .collect::<Vec<_>>(),
+            labels.iter().map(|r| r.1).collect::<Vec<_>>()
+        );
+        assert!(
+            ambiguous
+                .iter()
+                .all(|r| r.extra.get("sender_label_merged").is_none())
+        );
+        assert_eq!(saved(), canonical);
+    }
+}
+
+#[test]
+fn fs_read_051_similar_glyphs_and_ties() {
+    for (a, b) in [
+        ("日", "目"),
+        ("甲", "由"),
+        ("田", "申"),
+        ("甲", "申"),
+        ("由", "申"),
+        ("未", "末"),
+        ("日甲", "日由"),
+        ("甲甲未", "甲甲末"),
+    ] {
+        let mut rows = frame(&[(a, "一", 0.95), (b, "二", 0.8)], 0., 1.);
+        finish(&mut rows, 0, None).unwrap();
+        assert_eq!(
+            (&*rows[0].sender, &*rows[1].sender),
+            ("一", "二"),
+            "{a}/{b}"
+        );
+    }
+    for (scores, expected) in [([0.8, 0.9, 0.8], "二"), ([0.9, 0.9, 0.9], "一")] {
+        let mut rows = frame(
+            &[
+                ("甲", "二", scores[0]),
+                ("甲", "二", scores[1]),
+                ("甲", "一", scores[2]),
+                ("甲", "一", scores[2]),
+                ("甲", "一", scores[2]),
+            ],
+            0.,
+            1.,
+        );
+        finish(&mut rows, 0, None).unwrap();
+        assert!(rows.iter().all(|r| r.sender == expected));
+    }
+    let mut rows = frame(
+        &[("甲", "一", 0.9), ("甲", "二", 0.9), ("甲", "三", 0.99)],
+        0.,
+        1.,
+    );
+    let visual = crate::cursor::fingerprint::visual_sender(b"synthetic icon");
+    rows[2].sender = visual.clone();
+    finish(&mut rows, 0, None).unwrap();
+    assert_eq!(rows[0].sender, "一");
+    assert_eq!(rows[1].sender, "一");
+    assert_eq!(rows[2].sender, visual);
+    assert!(rows[2].extra.get("sender_label_merged").is_none());
+}

@@ -436,6 +436,33 @@ pub fn anchor(
     context: bool,
     changes: &mut Changes,
 ) -> Option<usize> {
+    // Resolve v5 spellings against this saved tail only. The frame carries the
+    // digest of the former OCR reading, never another plaintext sender alias.
+    let mut migrated;
+    let view = if view
+        .iter()
+        .any(|m| m["extra"]["previous_observations"][0]["sender_key"].is_string())
+    {
+        let names: std::collections::BTreeMap<_, _> = tail
+            .iter()
+            .filter(|r| r["side"] == "left")
+            .map(|r| s(r, "sender"))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|name| (super::fingerprint::visual_sender(name.as_bytes()), name))
+            .collect();
+        migrated = view.to_vec();
+        for m in &mut migrated {
+            if let Some(key) = m["extra"]["previous_observations"][0]["sender_key"].as_str()
+                && let Some(name) = names.get(key)
+            {
+                m["extra"]["previous_observations"][0]["sender"] = Value::from(*name);
+            }
+        }
+        &migrated
+    } else {
+        view
+    };
     let visible = view.iter().collect::<Vec<_>>();
     let mut selected_changes = Changes::default();
     let mut best = sequence(

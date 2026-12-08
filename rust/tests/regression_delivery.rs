@@ -633,22 +633,26 @@ const ACK_START: &str = "2026-01-10T10:10:13+09:00";
 const ACK_SEEN: &str = "2026-01-10T10:10:30+09:00";
 
 fn ack_checkpoint(store: &mut Store) -> (i64, f64) {
+    let tail = [
+        json!({"side":"left","kind":"text","sender":ACK_STUDENT,"fingerprint":"fixturecontext"}),
+        json!({"side":"left","kind":"text","sender":ACK_STUDENT,"fingerprint":"fixturequestion"}),
+    ];
+    ack_checkpoint_with(store, &tail, 2)
+}
+
+fn ack_checkpoint_with(store: &mut Store, tail: &[Value], stored: usize) -> (i64, f64) {
     let qid = seed_answered(store, ACK_GROUP, ACK_STUDENT, "READY", "DUE", "");
-    store.connection().execute(
-        "INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,question_id,seen_at) VALUES(?,'left',?,'text','fixturecontext','fixture context','student',?,?)",
-        params![ACK_GROUP, ACK_STUDENT, qid, ACK_START],
-    ).unwrap();
-    store.connection().execute(
-        "INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,question_id,seen_at) VALUES(?,'left',?,'text','fixturequestion','fixture question','student',?,?)",
-        params![ACK_GROUP, ACK_STUDENT, qid, ACK_START],
-    ).unwrap();
+    for row in &tail[..stored] {
+        store.connection().execute(
+            "INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,question_id,seen_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            params![ACK_GROUP,row["side"].as_str(), row["sender"].as_str(),row["kind"].as_str(),
+                row["fingerprint"].as_str(),row["fingerprint"].as_str(),if row["side"]=="right" {"self"}else{"student"},qid,ACK_START],
+        ).unwrap();
+    }
     let at = ledger::event_timestamp(ACK_START).unwrap();
     let mut ui = MockWindow::new(at);
     ui.iso = ACK_START.into();
-    ui.before["tail"] = json!([
-        {"side":"left","kind":"text","sender":ACK_STUDENT,"fingerprint":"fixturecontext"},
-        {"side":"left","kind":"text","sender":ACK_STUDENT,"fingerprint":"fixturequestion"}
-    ]);
+    ui.before["tail"] = json!(tail);
     ui.views.extend([
         Ok(Composer {
             blank: true,
@@ -715,11 +719,9 @@ fn ingest_ack_view(store: &mut Store, group: &str, view: &[Value], first: bool) 
             _: &rusqlite::Connection,
             _: usize,
         ) -> delivery::Result<(String, Option<String>)> {
-            panic!("no photo")
+            Ok(("合成图片".into(), None))
         }
-        fn save_thumb(&mut self, _: usize, _: i64) {
-            panic!("no photo")
-        }
+        fn save_thumb(&mut self, _: usize, _: i64) {}
         fn teacher_ack(&mut self, _: &str) -> Option<bool> {
             panic!("local intent disabled")
         }
@@ -912,6 +914,152 @@ fn fs_delivery_013_short_ack_ambiguous_or_absent_reader_bubbles_do_not_confirm()
     let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
     let (qid, at) = ack_checkpoint(&mut store);
     recover_ack(&mut store, qid, at + 30.0, false);
+}
+
+#[test]
+fn fs_delivery_021_short_ack_across_reader_watermark() {
+    use answer_autopilot::cursor::{
+        fingerprint::text_key,
+        receipts::{self, ChatPage, Pages},
+    };
+    struct Screen(Option<ChatPage>);
+    impl Pages for Screen {
+        fn page(&mut self, _: usize) -> delivery::Result<Option<ChatPage>> {
+            Ok(self.0.take())
+        }
+        fn content_shift(&mut self, _: usize, _: usize) -> delivery::Result<Option<i32>> {
+            panic!("one screen")
+        }
+    }
+    let bubble = |side: &str, kind: &str, sender: &str, text: &str| json!({"side":side,"kind":kind,"sender":sender,"text":text,"fingerprint":text_key(text)});
+    let body = format!("＠{ACK_STUDENT} {ACK_BODY}");
+    for case in [
+        "adjacent",
+        "student",
+        "new clock",
+        "left only",
+        "right gap",
+        "staff",
+        "old",
+        "old in database",
+        "weak anchor",
+        "late preparation",
+        "same body answer",
+        "recipient",
+        "known",
+        "ambiguous",
+        "wrong text",
+        "wrong anchor",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("synthetic.db")).unwrap();
+        let mut tail = vec![
+            bubble("right", "text", "", "first synthetic explanation"),
+            bubble("right", "text", "", "second synthetic explanation"),
+            bubble("left", "image", "甲", "capture thumbnail"),
+            bubble("left", "text", "甲", "synthetic student question"),
+        ];
+        if case == "left only" {
+            tail.drain(..2);
+        }
+        if case == "weak anchor" {
+            for (row, letter) in tail.iter_mut().zip(["a", "b", "image", "c"]) {
+                row["fingerprint"] = json!(letter);
+            }
+        }
+        let stored = tail.len() - 2;
+        let (qid, at) = ack_checkpoint_with(&mut store, &tail, stored);
+        let mut delta = tail[stored..].to_vec();
+        delta[0]["sender"] = json!("乙");
+        delta[0]["fingerprint"] = json!("originalcachefingerprint");
+        delta[1]["sender"] = json!("乙");
+        let ack = bubble("right", "text", "", &body);
+        match case {
+            "student" => delta.push(bubble("left", "text", "丙", "one more question")),
+            "new clock" => delta.push(bubble("center", "text", "", "10:10")),
+            "staff" => delta.push(bubble("left", "text", "合成助教", "manual reply")),
+            "right gap" => delta.push(bubble("right", "text", "", "another outgoing message")),
+            "known" => store
+                .put(
+                    &format!("sender_labels:{ACK_GROUP}"),
+                    &json!([["label1", "甲"], ["label2", "乙"]]),
+                )
+                .unwrap(),
+            "old" | "old in database" => {
+                store
+                    .connection()
+                    .execute(
+                        "INSERT INTO messages(group_name,side,kind,text,role,seen_at)
+                    VALUES(?,'right','text',?,'self','2026-01-10T10:10:05+09:00')",
+                        params![ACK_GROUP, body],
+                    )
+                    .unwrap();
+            }
+            "ambiguous" => delta.extend(tail.clone()),
+            "wrong text" => delta[1]["fingerprint"] = json!("differentquestion"),
+            "wrong anchor" => {
+                store
+                    .connection()
+                    .execute(
+                        "UPDATE messages SET fingerprint='differentanchor' WHERE fingerprint=?",
+                        [tail[0]["fingerprint"].as_str().unwrap()],
+                    )
+                    .unwrap();
+            }
+            "same body answer" | "late preparation" => {
+                let key = format!("delivery_pending:{qid}");
+                let mut intent = store.get(&key).unwrap().unwrap();
+                if case == "late preparation" {
+                    intent["at"] = json!(ledger::event_timestamp(ACK_SEEN).unwrap() + 1.);
+                } else {
+                    intent["kind"] = json!("answer");
+                }
+                store.put(&key, &intent).unwrap();
+            }
+            _ => {}
+        }
+        delta.push(if case == "recipient" {
+            bubble("right", "text", "", "＠FixtureTwo 收到")
+        } else {
+            ack.clone()
+        });
+        let mut visible = tail[..stored].to_vec();
+        if case == "wrong anchor" {
+            visible[0]["fingerprint"] = json!("differentanchor");
+        }
+        if case == "old" {
+            visible.insert(0, ack);
+        }
+        visible.extend(delta.iter().cloned());
+        let mut screen = Screen(Some(ChatPage {
+            rows: visible,
+            chat: Default::default(),
+        }));
+        // The screen source has no timestamp. Exercise that boundary through intake below.
+        if case != "late preparation" {
+            let found =
+                receipts::find_sent(store.connection(), ACK_GROUP, &mut screen, &body, 12).unwrap();
+            assert_eq!(
+                found.receipt,
+                (case == "adjacent").then_some(true),
+                "screen: {case}"
+            );
+        }
+        ingest_ack_view(&mut store, ACK_GROUP, &delta, false);
+        let confirmed = matches!(case, "adjacent" | "student" | "new clock");
+        let pending = store
+            .get(&format!("delivery_pending:{qid}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pending["reader_ack_id"].is_i64(),
+            confirmed,
+            "reader: {case}"
+        );
+        if case != "same body answer" {
+            recover_ack(&mut store, qid, at + 30., confirmed);
+        }
+    }
 }
 
 #[test]

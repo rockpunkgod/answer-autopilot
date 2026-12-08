@@ -1148,6 +1148,19 @@ pub(super) fn read(
             sender_cut: false,
             extra: json!({}),
         };
+        let name_score = |rows: &[Row]| {
+            rows.iter()
+                .filter(|r| !r.1.trim_start().starts_with(['@', '＠']))
+                .map(|r| r.2)
+                .reduce(f64::min)
+                .unwrap_or(0.)
+        };
+        let mut retries = Vec::new();
+        let mut retry = |strip: &RgbImage| {
+            let rows = name_ocr(strip)?;
+            retries.push((glyphs::name(&glyphs::join(&rows)), name_score(&rows)));
+            Some(rows)
+        };
         if side == "left" && height <= 30 && !inside.is_empty() && st.name {
             m.kind = "name";
             m.sender = line_sender(
@@ -1159,7 +1172,7 @@ pub(super) fn read(
                 layout.background,
                 m.cut,
                 emoji_names::templates,
-                name_ocr,
+                &mut retry,
             );
         } else if side == "left"
             && height <= 30
@@ -1169,7 +1182,7 @@ pub(super) fn read(
             && st.name
         {
             m.kind = "name";
-            m.sender = name_strip(im, bounds, name_ocr);
+            m.sender = name_strip(im, bounds, &mut retry);
         } else if paper.contains(&bounds) || height >= 60 && st.dominant < 0.35 && st.flat < 0.5 {
             m.kind = "image";
             m.text.clear();
@@ -1200,14 +1213,39 @@ pub(super) fn read(
                 m.extra["quote"] = q;
             }
         }
+        if m.kind == "name"
+            && !m.cut
+            && !m.sender.is_empty()
+            && !crate::cursor::fingerprint::is_visual_sender(&m.sender)
+        {
+            // Use pixels here even when OCR omitted the badge on one of the rows.
+            let end = green_label_start(&region, layout.background).or_else(|| {
+                (0..region.width())
+                    .find(|&x| (0..region.height()).any(|y| label_green(region.get_pixel(x, y))))
+                    .filter(|&x| x >= 3)
+            });
+            if let Some(signature) =
+                super::sender_labels::signature(&region, layout.background, end)
+            {
+                let score = retries
+                    .iter()
+                    .filter(|(name, _)| name == &m.sender)
+                    .map(|(_, score)| *score)
+                    .reduce(f64::max)
+                    .unwrap_or_else(|| name_score(&inside));
+                m.extra["_label"] = json!([top, score, signature]);
+            }
+        }
         messages.push(m);
     }
     let mut sender = String::new();
     let mut sender_cut = false;
     let mut alias = None;
+    let mut label = None;
     let mut result = vec![];
     for mut m in combine(messages, im, layout, rows) {
         if m.kind == "name" {
+            label = m.extra.get("_label").cloned();
             sender = m.sender;
             sender_cut = m.cut;
             let ocr = glyphs::name(&m.text);
@@ -1217,10 +1255,14 @@ pub(super) fn read(
         if m.side == "left" {
             m.sender = sender.clone();
             m.sender_cut = sender_cut;
+            if let Some(label) = &label {
+                m.extra["_label"] = label.clone();
+            }
             if let Some(ocr) = &alias { m.extra["sender_alias"] = json!(ocr); }
         } else if m.side == "center" || crate::cursor::fingerprint::is_visual_sender(&sender) {
             sender.clear();
             alias = None;
+            label = None;
             sender_cut = false;
         }
         if let Some(thumb) = &m.thumb {

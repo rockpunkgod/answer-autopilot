@@ -1910,6 +1910,15 @@
       "historical_ref": "合成别名、冻结段和模拟输入框"
     },
     {
+      "case_id": "FS-DELIVERY-021",
+      "domain": "delivery",
+      "title": "短回执凭唯一完整尾巴确认，允许学生气泡跨读屏水位及图片指纹变化",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_021_short_ack_across_reader_watermark",
+      "historical_ref": "AA-089 第613单；合成尾巴、入库水位和界面回读，覆盖错收件人、重复气泡、老师插话和缺少右侧锚点"
+    },
+    {
       "case_id": "FS-VISION-033",
       "domain": "vision_text",
       "title": "合并看图结果的学生点题标记，忽略批改符号和重复标记",
@@ -1938,6 +1947,16 @@
       "suite": "regression_reading",
       "test_name": "fs_read_050_reads_and_task_table_continue_outside_the_answer_window",
       "historical_ref": "AA-081 合成调度表；工作台读取另由 requested_read_reaches_the_window_outside_the_answer_window 覆盖"
+    },
+    {
+      "case_id": "FS-READ-051",
+      "domain": "reading",
+      "title": "同屏重复标签按已知名字和置信度归并，同群跨帧沿用标签身份，旧版读屏位置可继续锚定",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::sender_labels::tests::fs_read_051_label_identity_and_old_anchor",
+      "historical_ref": "AA-088 合成标签、照片和文字；fs_read_051_similar_glyphs_and_ties 覆盖近形汉字、视觉身份和同分排序"
     },
     {
       "case_id": "FS-TICKET-055",

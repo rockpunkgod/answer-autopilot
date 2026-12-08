@@ -179,6 +179,88 @@ fn distinctive(tail: &[Value]) -> bool {
             .any(|r| r["kind"] == "image" || txt(r, "fingerprint").chars().count() >= 8)
 }
 
+// A short ACK must not use the unanchored fuzzy paragraph search. OCR may
+// lose the @ and the name/body separator, but not letters of the recipient.
+pub(super) fn exact_addressed_ack(body: &str, student: &str, observed: &str) -> bool {
+    if student.is_empty() || crate::cursor::fingerprint::is_visual_sender(student) {
+        return false;
+    }
+    let Some(rest) = body
+        .strip_prefix(['@', '\u{ff20}'])
+        .and_then(|s| s.strip_prefix(student))
+    else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) || rest.trim().is_empty() {
+        return false;
+    }
+    let actual = observed.trim();
+    actual
+        .strip_prefix(['@', '\u{ff20}'])
+        .unwrap_or(actual)
+        .strip_prefix(student)
+        .is_some_and(|s| s.trim() == rest.trim())
+}
+
+// Only a submitted, addressed ACK may use this comparison. A screenshot and
+// the intake cache can fingerprint the same student photo from different files.
+pub(super) fn ack_tail_end<'a>(
+    db: &Connection,
+    group: &str,
+    rows: impl Iterator<Item = &'a Value>,
+    tail: &[Value],
+) -> Result<Option<usize>> {
+    if tail.len() < 2
+        || !tail.iter().any(|r| {
+            (r["kind"] == "text" && txt(r, "fingerprint").chars().count() >= 8)
+                || (r["side"] == "right" && r["kind"] == "image")
+        })
+        || !tail.iter().any(|r| r["side"] == "right")
+        || tail.iter().any(|r| txt(r, "fingerprint").is_empty())
+    {
+        return Ok(None);
+    }
+    let labels = ledger::kv(db, &format!("sender_labels:{group}"))?.unwrap_or_default();
+    let canonical: HashSet<_> = labels
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| pair[1].as_str())
+        .collect();
+    let same = |row: &Value, prior: &Value| {
+        if cut(row)
+            || row["sender_cut"] == true
+            || row["side"] != prior["side"]
+            || row["kind"] != prior["kind"]
+        {
+            return false;
+        }
+        if row["side"] == "left" && row["kind"] == "image" {
+            return true;
+        }
+        if row["fingerprint"] != prior["fingerprint"] {
+            return false;
+        }
+        if row["side"] == "right" || row["sender"] == prior["sender"] {
+            return true;
+        }
+        let (a, b) = (txt(row, "sender"), txt(prior, "sender"));
+        row["side"] == "left"
+            && row["kind"] == "text"
+            && [a, b].iter().all(|n| (1..=2).contains(&n.chars().count()))
+            && !(canonical.contains(a) && canonical.contains(b))
+    };
+    let bubbles: Vec<_> = rows
+        .enumerate()
+        .filter(|(_, r)| r["side"] != "center")
+        .collect();
+    let mut hits = bubbles
+        .windows(tail.len())
+        .filter(|w| w.iter().zip(tail).all(|((_, r), a)| same(r, a)));
+    let end = hits.next().map(|w| w[tail.len() - 1].0 + 1);
+    Ok(end.filter(|_| hits.next().is_none()))
+}
+
 pub fn overlap(older: &[Value], newer: &[Value], stationary: bool, media_change: bool) -> usize {
     'sizes: for n in (1..=older.len().min(newer.len())).rev() {
         if stationary && (n != older.len() || n != newer.len()) {
@@ -440,6 +522,96 @@ pub fn recover(source: &mut impl Pages, body: &str, before: &Value) -> Result<Op
     Ok(None)
 }
 
+pub(super) fn prior_ack(
+    db: &Connection,
+    group: &str,
+    student: &str,
+    body: &str,
+    prepared: f64,
+    before_id: i64,
+) -> Result<bool> {
+    let first_minute = (prepared / 60.).floor() * 60.;
+    let recent = |row: &Value, date: &str| {
+        exact_addressed_ack(body, student, txt(row, "text"))
+            && ledger::event_timestamp(txt(row, date)).is_some_and(|t| t >= first_minute)
+    };
+    if ledger::recent(db, group, 300)?
+        .iter()
+        .any(|r| recent(r, "at"))
+    {
+        return Ok(true);
+    }
+    let prior = crate::store::rows(
+        db,
+        "SELECT text,seen_at FROM messages
+        WHERE group_name=? AND side='right' AND kind='text' AND id<? ORDER BY id DESC LIMIT 60",
+        rusqlite::params![group, before_id],
+    )?;
+    Ok(prior.iter().any(|r| recent(r, "seen_at")))
+}
+
+// The ordinary page search is shared with answer paragraphs and receives no
+// intent kind. Only its DB-backed fallback can identify a submitted short ACK.
+fn find_short_ack(
+    db: &Connection,
+    group: &str,
+    source: &mut impl Pages,
+    body: &str,
+) -> Result<Option<bool>> {
+    let pending = crate::store::rows(
+        db,
+        "SELECT q.student,k.value FROM questions q JOIN kv k ON k.key='delivery_pending:'||q.id
+         WHERE q.group_name=?1 AND q.ack_state='DUE' AND json_extract(k.value,'$.text')=?2
+         AND NOT EXISTS (SELECT 1 FROM questions a LEFT JOIN kv p ON p.key='delivery_pending:'||a.id
+             WHERE a.group_name=?1 AND a.status='SENDING'
+             AND (p.value IS NULL OR json_extract(p.value,'$.text')=?2))",
+        [group, body],
+    )?;
+    let [ticket] = pending.as_slice() else {
+        return Ok(None);
+    };
+    let intent = ledger::decode(txt(ticket, "value"))?;
+    let student = txt(ticket, "student");
+    let Some(prepared) = intent["at"].as_f64().filter(|t| *t > 0.) else {
+        return Ok(None);
+    };
+    let Some(tail) = intent["before"]["tail"].as_array() else {
+        return Ok(None);
+    };
+    if intent["kind"] != "ack"
+        || intent["phase"] != "submitting"
+        || intent["before"]["version"] != 4
+        || !exact_addressed_ack(body, student, body)
+        || tail
+            .iter()
+            .any(|r| r["side"] == "right" && r["fingerprint"] == text_key(body))
+        || intent["reader_after_id"].as_i64().is_none()
+        || prior_ack(db, group, student, body, prepared, i64::MAX)?
+    {
+        return Ok(None);
+    }
+    let Some(page) = source.page(0)? else {
+        return Ok(None);
+    };
+    let Some(end) = ack_tail_end(db, group, page.rows.iter(), tail)? else {
+        return Ok(None);
+    };
+    let mut receipts = page.rows.iter().enumerate().filter(|(_, r)| {
+        r["side"] == "right"
+            && r["kind"] == "text"
+            && exact_addressed_ack(body, student, txt(r, "text"))
+    });
+    let Some((i, ack)) = receipts.next() else {
+        return Ok(None);
+    };
+    // On screen there are no durable student/staff roles. Leave a nonempty
+    // gap to the reader, which checks the roles and insertion times.
+    Ok(
+        (receipts.next().is_none() && i == end && !cut(ack) && !ack["extra"]["quote"].is_object())
+            .then_some(true),
+    )
+}
+
 pub fn find_sent(
     db: &Connection,
     group: &str,
@@ -453,7 +625,10 @@ pub fn find_sent(
         after_anchor: false,
     };
     if key.chars().count() < 20 {
-        return Ok(unknown());
+        return Ok(Found {
+            receipt: find_short_ack(db, group, source, body)?,
+            after_anchor: false,
+        });
     }
     let entries = ledger::recent(db, group, 300)?;
     if entries.iter().any(|e| text_key(txt(e, "text")) == key) {

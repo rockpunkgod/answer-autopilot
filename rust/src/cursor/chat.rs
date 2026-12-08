@@ -6,6 +6,7 @@ pub fn dhash(image: &image::RgbImage, size: usize) -> String {
 }
 mod glyphs;
 pub(super) mod region;
+mod sender_labels;
 
 use super::controls::{Layout, Rect};
 use super::delivery::{Error, Result};
@@ -36,8 +37,12 @@ pub struct ChatMessage {
 }
 impl ChatMessage {
     pub fn record(&self) -> Value {
+        let mut extra = self.extra.clone();
+        if let Some(fields) = extra.as_object_mut() {
+            fields.remove("_label");
+        }
         json!({"side":self.side,"sender":self.sender,"kind":self.kind,"text":self.text,
-            "box":self.bounds,"fingerprint":self.fingerprint,"cut":self.cut,"sender_cut":self.sender_cut,"extra":self.extra})
+            "box":self.bounds,"fingerprint":self.fingerprint,"cut":self.cut,"sender_cut":self.sender_cut,"extra":extra})
     }
 }
 pub struct ParsedChat {
@@ -75,11 +80,22 @@ pub fn parse_chat(
     photo: Option<&mut PhotoCheck<'_>>,
     previous_cursor: u8,
 ) -> Result<ParsedChat> {
+    parse_group(frame, layout, ocr, photo, previous_cursor, None)
+}
+
+pub(super) fn parse_group(
+    frame: &Pixels,
+    layout: &Layout,
+    ocr: &mut PageOcr,
+    photo: Option<&mut PhotoCheck<'_>>,
+    previous_cursor: u8,
+    group: Option<(&std::path::Path, &str)>,
+) -> Result<ParsedChat> {
     let crop = frame_crop(frame, layout.chat)?;
     let raw = ocr
         .rows(&crop, false, false)
         .map_err(|e| Error::Navigation(e.to_string()))?;
-    let mut parsed = parse_rows(
+    let mut parsed = frame_rows(
         &crop,
         layout,
         &raw,
@@ -116,6 +132,7 @@ pub fn parse_chat(
             }
         }
     }
+    sender_labels::finish(&mut parsed.messages, previous_cursor, group)?;
     Ok(parsed)
 }
 
@@ -174,6 +191,19 @@ fn v4_strip_text(m: &ChatMessage, old: &[ChatMessage]) -> Vec<Value> {
 }
 
 pub fn parse_rows(
+    crop: &RgbImage,
+    layout: &Layout,
+    raw: &[Row],
+    name_ocr: &mut dyn FnMut(&RgbImage) -> Option<Vec<Row>>,
+    photo: Option<&mut PhotoCheck<'_>>,
+    previous_cursor: u8,
+) -> Result<ParsedChat> {
+    let mut parsed = frame_rows(crop, layout, raw, name_ocr, photo, previous_cursor)?;
+    sender_labels::finish(&mut parsed.messages, previous_cursor, None)?;
+    Ok(parsed)
+}
+
+fn frame_rows(
     crop: &RgbImage,
     layout: &Layout,
     raw: &[Row],

@@ -83,6 +83,7 @@ pub struct Screen {
     pub layout: Layout,
     bitmap: Arc<RgbImage>,
     plain: Option<ParsedChat>,
+    label_group: Option<(PathBuf, String)>,
 }
 impl Screen {
     pub fn signature(&self) -> String {
@@ -100,12 +101,15 @@ impl Screen {
     }
     fn parse_plain<'a>(&'a mut self, d: &DesktopWindow) -> Result<&'a ParsedChat> {
         if self.plain.is_none() {
-            self.plain = Some(chat::parse_chat(
+            self.plain = Some(chat::parse_group(
                 &self.frame.pixels,
                 &self.layout,
                 &mut *lock(d)?,
                 None,
                 0,
+                self.label_group
+                    .as_ref()
+                    .map(|(p, g)| (p.as_path(), g.as_str())),
             )?);
         }
         Ok(self.plain.as_ref().unwrap())
@@ -171,12 +175,15 @@ impl NativeNavigation {
                 self.lookback_hours,
             )
         };
-        chat::parse_chat(
+        chat::parse_group(
             &s.frame.pixels,
             &s.layout,
             &mut *lock(d)?,
             Some(&mut check),
             previous_cursor,
+            s.label_group
+                .as_ref()
+                .map(|(p, g)| (p.as_path(), g.as_str())),
         )
     }
     pub fn capture(&mut self, d: &mut DesktopWindow, group: &str) -> Result<Screen> {
@@ -198,6 +205,7 @@ impl NativeNavigation {
             layout: v.layout,
             bitmap,
             plain: None,
+            label_group: self.db_path.as_ref().map(|p| (p.clone(), group.to_owned())),
         })
     }
     fn remember_count(&self, g: &str, count: u32) -> Result<()> {

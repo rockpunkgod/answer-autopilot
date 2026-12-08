@@ -4,28 +4,7 @@ use chrono::TimeZone;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-// A short ACK must not use the unanchored fuzzy paragraph search. OCR may
-// lose the @ and the name/body separator, but not letters of the recipient.
-fn exact_addressed_ack(body: &str, student: &str, observed: &str) -> bool {
-    if student.is_empty() || crate::cursor::fingerprint::is_visual_sender(student) {
-        return false;
-    }
-    let Some(rest) = body
-        .strip_prefix(['@', '\u{ff20}'])
-        .and_then(|s| s.strip_prefix(student))
-    else {
-        return false;
-    };
-    if !rest.starts_with(char::is_whitespace) || rest.trim().is_empty() {
-        return false;
-    }
-    let actual = observed.trim();
-    actual
-        .strip_prefix(['@', '\u{ff20}'])
-        .unwrap_or(actual)
-        .strip_prefix(student)
-        .is_some_and(|s| s.trim() == rest.trim())
-}
+use crate::cursor::receipts::exact_addressed_ack;
 
 fn ack_observation_time(clock: &str, seen_at: &str) -> Option<f64> {
     let (date, hour, minute) = crate::cursor::read_anchor::minute(clock, seen_at)?;
@@ -115,10 +94,68 @@ fn follows_capture(
     Ok(None)
 }
 
+// The reader hands ingest only its anchored delta. Reconstruct the prefix of
+// that delta from committed history, keeping the on-screen cut flags in the
+// delta itself. A tail may straddle the prepare watermark.
+fn anchored_students(
+    db: &Connection,
+    group: &str,
+    pending: &Value,
+    tail: &[Value],
+    view: &[Value],
+    index: usize,
+    mid: i64,
+) -> Result<bool> {
+    let mut stored = crate::store::rows(
+        db,
+        "SELECT id,side,kind,fingerprint,sender,role,seen_at FROM messages
+         WHERE group_name=? AND id<? AND role NOT IN ('context','record','recalled')
+         ORDER BY id DESC LIMIT ?",
+        params![group, mid, index + 32],
+    )?;
+    stored.reverse();
+    let Some(start) = stored.len().checked_sub(index) else {
+        return Ok(false);
+    };
+    if stored[start..].iter().zip(&view[..index]).any(|(a, b)| {
+        a["side"] != b["side"] || a["kind"] != b["kind"] || a["fingerprint"] != b["fingerprint"]
+    }) {
+        return Ok(false);
+    }
+    let combined = stored[..start].iter().chain(view);
+    let Some(after_tail) = crate::cursor::receipts::ack_tail_end(db, group, combined, tail)? else {
+        return Ok(false);
+    };
+    let Some(gap_start) = after_tail.checked_sub(start) else {
+        return Ok(false);
+    };
+    let clock = index
+        .checked_sub(1)
+        .is_some_and(|i| view[i]["side"] == "center");
+    let Some(gap) = stored.get(after_tail..stored.len() - usize::from(clock)) else {
+        return Ok(false);
+    };
+    if gap_start == 0
+        && !s(&view[index], "text")
+            .trim_start()
+            .starts_with(['@', '＠'])
+    {
+        return Ok(false);
+    }
+    let watermark = pending["reader_after_id"].as_i64().unwrap();
+    let prepared = pending["at"].as_f64().unwrap();
+    Ok(gap.iter().zip(&view[gap_start..]).all(|(r, raw)| {
+        r["side"] == "left"
+            && r["role"] == "student"
+            && raw["sender_cut"] != true
+            && raw["sender"] == r["sender"]
+            && r["id"].as_i64().is_some_and(|id| id > watermark)
+            && ledger::event_timestamp(s(r, "seen_at")).is_some_and(|t| t >= prepared)
+    }))
+}
+
 /// Called only after a successful read anchor (not first-read/resync), in the
-/// same transaction that stores a complete right bubble. Its insertion time
-/// alone is not send evidence: require a new adjacent chat clock, the exact
-/// recipient/body, one occurrence and the durable pre-send watermark.
+/// same transaction that stores a complete right bubble.
 pub(in crate::cursor) fn remember(
     db: &rusqlite::Transaction<'_>,
     group: &str,
@@ -131,15 +168,16 @@ pub(in crate::cursor) fn remember(
     if text_key(s(row, "text")).chars().count() >= 20 {
         return Ok(());
     }
-    let Some(clock) = index.checked_sub(1).map(|i| &view[i]) else {
+    let clock = index
+        .checked_sub(1)
+        .map(|i| &view[i])
+        .filter(|r| r["side"] == "center");
+    let observed_minute = clock
+        .filter(|r| r["cut"] != true)
+        .and_then(|r| ack_observation_time(s(r, "text"), seen_at));
+    if clock.is_some() && observed_minute.is_none() {
         return Ok(());
-    };
-    let Some(observed_minute) = (clock["side"] == "center" && clock["cut"] != true)
-        .then(|| ack_observation_time(s(clock, "text"), seen_at))
-        .flatten()
-    else {
-        return Ok(());
-    };
+    }
     if row["cut"] == true || row["extra"]["quote"].is_object() {
         return Ok(());
     }
@@ -173,8 +211,7 @@ pub(in crate::cursor) fn remember(
         let first_minute = (prepared / 60.0).floor() * 60.0;
         if mid <= after_id
             || seen < prepared
-            || observed_minute < first_minute
-            || observed_minute > seen
+            || observed_minute.is_some_and(|m| m < first_minute || m > seen)
         {
             continue;
         }
@@ -183,8 +220,15 @@ pub(in crate::cursor) fn remember(
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let Some(direct) = follows_capture(db, group, after_id, tail, view, index)? else {
-            continue;
+        let direct = if observed_minute.is_some()
+            && let Some(direct) = follows_capture(db, group, after_id, tail, view, index)?
+        {
+            direct
+        } else {
+            if !anchored_students(db, group, &pending, tail, view, index, mid)? {
+                continue;
+            }
+            true
         };
         if before["version"] != 4
             || !direct && !s(row, "text").trim_start().starts_with(['@', '\u{ff20}'])
@@ -203,32 +247,7 @@ pub(in crate::cursor) fn remember(
         {
             continue;
         }
-        // Do not use a replayed receipt seen in the same minute, or a matching
-        // receipt already in the ledger for another ticket/attempt.
-        let old = ledger::recent(db, group, 300)?.iter().any(|entry| {
-            exact_addressed_ack(body, &student, s(entry, "text"))
-                && ledger::event_timestamp(s(entry, "at")).is_some_and(|t| t >= first_minute)
-        });
-        let mut prior = db.prepare("SELECT text,seen_at FROM messages WHERE group_name=? AND side='right' AND kind='text' AND id<? ORDER BY id DESC LIMIT 60")?;
-        let mut duplicate = false;
-        for seen_row in prior.query_map(params![group, mid], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                r.get::<_, Option<String>>(1)?,
-            ))
-        })? {
-            let (text, seen) = seen_row?;
-            if exact_addressed_ack(body, &student, text.as_deref().unwrap_or_default())
-                && seen
-                    .as_deref()
-                    .and_then(ledger::event_timestamp)
-                    .is_some_and(|t| t >= first_minute)
-            {
-                duplicate = true;
-                break;
-            }
-        }
-        if !old && !duplicate {
+        if !crate::cursor::receipts::prior_ack(db, group, &student, body, prepared, mid)? {
             candidates.push((qid, pending));
         }
     }
@@ -263,4 +282,35 @@ pub(super) fn recorded(db: &Connection, row: &Value, body: &str, pending: &Value
         s(row, "student"),
         observed.as_deref().unwrap_or_default(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cursor::receipts::ack_tail_end;
+    use serde_json::json;
+
+    #[test]
+    fn short_sender_fallback_is_only_for_capture_text() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute("CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT)", [])
+            .unwrap();
+        let tail = [
+            json!({"side":"right","kind":"text","fingerprint":"knownparagraph"}),
+            json!({"side":"left","kind":"text","fingerprint":"samequestion","sender":"甲乙"}),
+        ];
+        let mut observed = tail.clone();
+        for (sender, expected) in [("丙丁", Some(2)), ("甲乙丙", None), ("", None)] {
+            observed[1]["sender"] = json!(sender);
+            assert_eq!(
+                ack_tail_end(&db, "练习群", observed.iter(), &tail).unwrap(),
+                expected
+            );
+            assert!(!exact_addressed_ack(
+                "＠甲乙 收到",
+                "甲乙",
+                &format!("@{sender}收到")
+            ));
+        }
+    }
 }
