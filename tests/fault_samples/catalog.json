@@ -2040,6 +2040,26 @@
       "suite": "vision_lib",
       "test_name": "mark_geometry::tests::fs_vision_035_repeated_numbers_on_facing_pages",
       "historical_ref": "AA-084：第 590 单重核；合成错行双页、括号选项、无号题干及末题后正文。越界划线和邻行笔画不算自选，标签旁的局部铅笔勾、小圈保留原判"
+    },
+    {
+      "case_id": "FS-VISION-036",
+      "domain": "vision_text",
+      "title": "题干右侧的红字按印刷题行移归，单个红勾、两行等距或已有独立核实时保留判读",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::row_marks::tests::fs_vision_036_stem_margin",
+      "historical_ref": "AA-085：第 603 单阅读页错挂红框，合成文字与笔迹位置；fs_vision_036_verified_rows_excluded_from_assignments 核验独立核实题从归题计划排除，其他记号正常移归"
+    },
+    {
+      "case_id": "FS-VISION-037",
+      "domain": "vision_text",
+      "title": "完形表按行距复原受遮题号，接触红框合并，移归邻题并补入漏题",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::row_marks::tests::fs_vision_037_cloze_mark_groups",
+      "historical_ref": "AA-085：第 603 单完形页，合成缺损选项表、错挂红框与重复材料；fs_vision_037_touching_tick_is_part_of_correction 核验接触的勾形笔画与另一笔合组后按订正处理"
     }
   ]
 }

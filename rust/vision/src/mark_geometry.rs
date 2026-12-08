@@ -14,9 +14,10 @@ use std::{
     sync::LazyLock,
 };
 mod pixels;
+mod row_marks;
 pub(crate) use pixels::percentile;
 pub use pixels::{Shape, shape};
-pub(crate) const CHECK_VERSION: u32 = 8;
+pub(crate) const CHECK_VERSION: u32 = 9;
 static OPTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]\s*\S").unwrap());
 static OPTION_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]").unwrap());
 static SCORE: LazyLock<Regex> =
@@ -155,8 +156,7 @@ pub fn needs_saved_check(v: &Value) -> bool {
     // the student's own choice; v5 skipped repeated numbers on facing pages.
     v["mark_geometry_checked"] != CHECK_VERSION
         && truthy(&v["red_marks"])
-        && !truthy(&v["original_review"])
-        && !reading_rows(v).is_empty()
+        && row_marks::eligible(v)
 }
 fn annotations(
     boxes: &[BoxRect],
@@ -631,8 +631,30 @@ pub fn verify(
     colour: &str,
     boxes: &[BoxRect],
 ) -> PhotoResult<()> {
+    if boxes.is_empty() || colour != "红" || v["red_marks"] != boxes.len() || !row_marks::eligible(v) {
+        return Ok(());
+    }
+    let readings = ocr.rows(image, true, false)?;
+    let shapes: Vec<_> = boxes.iter().map(|&b| shape(mask, b)).collect();
+    let assignments = row_marks::assignments(v, &readings, boxes, &shapes);
+    if v["mark_geometry_checked"].as_u64().unwrap_or(0) < 8 {
+        verify_reading(ocr, v, image, mask, boxes, &readings, &shapes)?;
+    }
+    row_marks::apply(v, assignments);
+    Ok(())
+}
+
+fn verify_reading(
+    ocr: &mut PageOcr,
+    v: &mut Value,
+    image: &RgbImage,
+    mask: &GrayImage,
+    boxes: &[BoxRect],
+    readings: &[Row],
+    shapes: &[Shape],
+) -> PhotoResult<()> {
     let all = geometry_rows(v);
-    if boxes.is_empty() || colour != "红" || v["red_marks"] != boxes.len() || all.is_empty() {
+    if all.is_empty() {
         return Ok(());
     }
     let rings = boxes
@@ -642,9 +664,8 @@ pub fn verify(
         .collect::<Vec<_>>();
     if upgrading_circles(v) {
         if !rings.is_empty() {
-            let readings = ocr.rows(image, true, false)?;
             let mut warnings = Vec::new();
-            check_page_circles(v, &readings, image, mask, boxes, &rings, &mut warnings)?;
+            check_page_circles(v, readings, image, mask, boxes, &rings, &mut warnings)?;
             for warning in warnings {
                 crate::grade_page::add_warning(v, &warning);
             }
@@ -654,7 +675,6 @@ pub fn verify(
     if rings.is_empty() && !all.iter().any(|(_, p)| truthy(&at(v, *p)["ids"])) {
         return Ok(());
     }
-    let shapes = boxes.iter().map(|b| shape(mask, *b)).collect::<Vec<_>>();
     let unique = unique_rows(&all);
     let letters = stem_letters(v, &all);
     let independent = independent_ticks(v);
@@ -676,11 +696,10 @@ pub fn verify(
     {
         return Ok(());
     }
-    let readings = ocr.rows(image, true, false)?;
     let (w, h) = (f64::from(image.width()), f64::from(image.height()));
-    let anchors = locations(&readings, image.width(), &unique.keys().copied().collect());
-    let mut warnings = move_letters(v, &letters, &unique, &anchors, &readings, mask, boxes);
-    let settled = check_page_circles(v, &readings, image, mask, boxes, &rings, &mut warnings)?;
+    let anchors = locations(readings, image.width(), &unique.keys().copied().collect());
+    let mut warnings = move_letters(v, &letters, &unique, &anchors, readings, mask, boxes);
+    let settled = check_page_circles(v, readings, image, mask, boxes, &rings, &mut warnings)?;
     let mut ticks: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     for (&n, loc) in &anchors {
         let center = f64::from(loc[1] + loc[3]) / 2.;
@@ -708,7 +727,7 @@ pub fn verify(
     let (scores, highlights) = if notes.is_empty() {
         Default::default()
     } else {
-        annotations(boxes, &shapes, &readings, &anchors)
+        annotations(boxes, shapes, readings, &anchors)
     };
     for &(n, p) in &all {
         if unique.get(&n) != Some(&p) || settled.contains(&p) {
@@ -766,9 +785,9 @@ pub fn verify(
                     .get(&(n.to_string(), id[0]))
                     .is_some_and(|l| l == student)
             {
-                if let Some(chosen) = pixels::option_at(&readings, mask, boxes, &id, a, below, true)
+                if let Some(chosen) = pixels::option_at(readings, mask, boxes, &id, a, below, true)
                     .filter(|l| l != student)
-                    && pixels::option_at(&readings, mask, boxes, &id, a, below, false).as_ref()
+                    && pixels::option_at(readings, mask, boxes, &id, a, below, false).as_ref()
                         == Some(&chosen)
                 {
                     extend(
@@ -815,7 +834,7 @@ pub fn verify(
                     .min()
                     .unwrap_or(h as i32);
                 if let Some(chosen) =
-                    pixels::option_at(&readings, mask, boxes, &id, a, below, false)
+                    pixels::option_at(readings, mask, boxes, &id, a, below, false)
                         .filter(|l| l != student)
                 {
                     if let Some([x, y]) = pixels::margin_cross(mask, a)? {
