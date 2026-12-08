@@ -91,7 +91,8 @@ pub fn before_photo_reviews(
     let mut have: BTreeSet<i64> = history.iter().filter_map(|r| r["id"].as_i64()).collect();
     let mut own_ids = have.clone();
     own_ids.insert(id);
-    for &extra in &linked {
+    let background = (makeup["background"] == true).then(|| makeup["source"].as_i64()).flatten();
+    for extra in linked.iter().copied().chain(background) {
         if extra != id
             && !have.contains(&extra)
             && let Some(record) = rows(
@@ -134,10 +135,10 @@ pub fn before_photo_reviews(
             "SELECT id,question_id,kind,text,role,image_path,quote FROM messages WHERE question_id=? ORDER BY id",
             [qid],
         )?;
-        if asked.is_empty()
+        if (asked.is_empty() || background == Some(qid) && !asked.iter().any(|p| p["kind"] == "text"))
             && let Some(source) = store.get(&format!("photo_sources:{qid}"))?
         {
-            asked = sources(db, &source, false)?;
+            asked.extend(sources(db, &source, false)?);
         }
         if !names.iter().any(|n| n == s(&old["student"])) || old["group_name"] != row["group_name"] {
             asked.clear();
@@ -185,6 +186,10 @@ pub fn before_photo_reviews(
         plan: catalog.context,
         own_ids,
     };
+    if let Some(source) = background {
+        result.plan["cache_photo_makeup"] = true.into();
+        result.plan["source_question_ids"] = json!([source]);
+    }
     result.update_numbered_sources();
     Ok(result)
 }

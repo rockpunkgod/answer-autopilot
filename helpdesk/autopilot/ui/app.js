@@ -304,7 +304,7 @@ async function openQuestion(id) {
       : data.delivery && data.delivery.retry ? `<div class="banner warn" style="margin:0 0 12px">发送出错，第 ${data.delivery.retry.attempts} 次重试将在稍后进行：${esc(human(data.delivery.retry.error))}</div>` : ''}
     ${data.timeline && data.timeline.length ? `<h3>处理过程</h3><div class="card timeline">${data.timeline.map(e =>
       `<div><time>${clock(e.at)}</time><span class="lv-${e.level}">${esc(e.text)}</span></div>`).join('')}</div>` : ''}
-    <h3>学生发来的</h3>
+    <h3>学生发来的 ${['localhost','127.0.0.1'].includes(location.hostname) ? '<button class="btn sm" id="addPhotos">补收照片</button>' : ''}</h3>
     ${data.parts.map(p => p.kind === 'image' ? `<div class="bubble img">
         ${p.has_original || p.has_thumb ? `<img src="/api/image?id=${p.id}${p.has_original ? '' : '&variant=thumb'}" data-full="/api/image?id=${p.id}">` : ''}
         <div><div class="muted small">${p.has_original ? '已找到原图' : '只有缩略图'}</div>
@@ -351,6 +351,7 @@ async function openQuestion(id) {
     ${data.history.length ? `<h3>该学生的其他题</h3><div class="card timeline">${data.history.map(h =>
       `<div><time>${clock(h.created_at)}</time><a href="javascript:void 0" data-open="${h.id}">#${h.id} ${esc(h.kind || '')}</a> ${badge(h.status)}</div>`).join('')}</div>` : ''}`;
   $('#drawer').hidden = false;
+  if ($('#addPhotos')) $('#addPhotos').onclick = () => chooseCachePhotos(q.id);
   $('#drawerBody').querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
     const body = {id: q.id, action: b.dataset.act};
     if (['confirm_segment','resend_segment'].includes(body.action)) body.hold_since = data.delivery.hold.since;
@@ -370,6 +371,43 @@ async function openQuestion(id) {
   $('#drawerBody').querySelectorAll('img[data-full]').forEach(img => img.onclick = () => {
     $('#lightbox img').src = img.dataset.full; $('#lightbox').hidden = false; });
   $('#drawerBody').querySelectorAll('[data-open]').forEach(a => a.onclick = () => openQuestion(a.dataset.open));
+}
+async function chooseCachePhotos(id) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'card';
+  dialog.style.cssText = 'width:min(760px,90vw);max-height:85vh;overflow:auto;color:inherit';
+  dialog.innerHTML = `<h3>为 #${id} 补收照片</h3>
+    <p>未发出的题会带着全部照片重新作答；已发出的题会另建一单只补讲新加的照片。</p>
+    <p class="muted small">请核对缩略图和保存时间。同一张照片有多个尺寸时，只选较清楚的一份。</p>
+    <div data-grid style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px">正在查找照片…</div>
+    <div class="actions"><button class="btn" data-cancel>取消</button><button class="btn primary" data-submit disabled>确认补收</button></div>`;
+  document.body.append(dialog);
+  dialog.onclose = () => dialog.remove();
+  dialog.onkeydown = e => { if (e.key === 'Escape') e.stopPropagation(); };
+  const cancel = $('[data-cancel]', dialog), submit = $('[data-submit]', dialog), grid = $('[data-grid]', dialog);
+  cancel.onclick = () => dialog.close();
+  dialog.showModal();
+  try {
+    const {items} = await api('/api/question/photo-candidates?id=' + id);
+    if (!dialog.open) return;
+    grid.innerHTML = items.length ? items.map(p => `<label style="cursor:pointer">
+      <img loading="lazy" alt="候选照片" style="width:100%;height:120px;object-fit:contain" src="/api/question/photo-thumbnail?id=${id}&amp;sha256=${esc(p.sha256)}&amp;size=${p.size}">
+      <input type="checkbox" value="${esc(p.sha256)}"> ${time(p.saved_at * 1000)}
+      <div class="muted small">${p.width} × ${p.height} · ${Math.ceil(p.size / 1024)} KB${p.size_variant ? ' · 可能有同图其他尺寸' : ''}</div></label>`).join('') : '这个时间段没有可补收的照片。';
+    grid.onchange = () => { submit.disabled = !grid.querySelector(':checked'); };
+    submit.onclick = async () => {
+      const photos = Array.from(grid.querySelectorAll(':checked'), box => box.value);
+      submit.disabled = cancel.disabled = true;
+      dialog.oncancel = e => e.preventDefault();
+      try {
+        const result = await api('/api/question/action', {id, action:'add_photos', photos});
+        dialog.close();
+        toast(result.added ? `已补收 ${result.added} 张照片到 #${result.new_id}` : '所选照片已补收');
+        await openQuestion(result.new_id); render();
+      } catch (e) { toast(e.message, true); }
+      finally { cancel.disabled = false; grid.onchange(); dialog.oncancel = null; }
+    };
+  } catch (e) { grid.textContent = e.message; }
 }
 document.addEventListener('click', e => { if (e.target.closest('[data-close]')) $('#drawer').hidden = true; });
 $('#lightbox').onclick = () => { $('#lightbox').hidden = true; };

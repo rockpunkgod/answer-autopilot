@@ -11,6 +11,10 @@ mod completion;
 mod cloze_grid;
 mod gap_photo;
 mod paper_ocr;
+#[cfg(feature = "native-ocr")]
+pub(crate) fn original_text(path: &std::path::Path) -> Result<String> {
+    paper_ocr::with_engine(|ocr| answer_vision::paper::original_text(ocr, path).map_err(|e| e.to_string()))
+}
 use paper_ocr::{printed_line_order,reading_blocks};
 pub use reading::{same_stem,inference_paragraph,matches_visible_options,visual as visual_choices};
 pub use completion::{cloze_items,paired_options};

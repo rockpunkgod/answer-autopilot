@@ -183,9 +183,13 @@ pub fn record_student(
 ) -> Result<(i64, i64)> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let qid = attach(&tx, msg, local_intent, now, at)?;
-    tx.execute("INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,image_path,role,question_id,seen_at,quote) VALUES(?,'left',?,?,?,?,?,'student',?,?,?)",
-        params![msg.group,msg.sender,msg.kind,msg.fingerprint,msg.text,msg.image_path,qid,at,msg.quoted_json])?;
-    let mid = tx.last_insert_rowid();
+    let mid = record_part(&tx, msg, qid, at)?;
     tx.commit()?;
     Ok((qid, mid))
+}
+
+pub(crate) fn record_part(tx: &Transaction<'_>, msg: &StudentMessage<'_>, qid: i64, at: &str) -> Result<i64> {
+    tx.execute("INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,image_path,role,question_id,seen_at,quote) VALUES(?,'left',?,?,?,?,?,'student',?,?,?)",
+        params![msg.group,msg.sender,msg.kind,msg.fingerprint,msg.text,msg.image_path,qid,at,msg.quoted_json])?;
+    Ok(tx.last_insert_rowid())
 }

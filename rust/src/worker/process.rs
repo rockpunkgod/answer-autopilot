@@ -228,7 +228,8 @@ fn classified(
     let supplement = store
         .get(&format!("supplement_of:{id}"))?
         .unwrap_or_default();
-    if !truthy(&plan["needs_answer"]) && pending.is_empty() && !truthy(&supplement) {
+    let cache_makeup = q["context_plan"]["cache_photo_makeup"] == true;
+    if !truthy(&plan["needs_answer"]) && pending.is_empty() && !truthy(&supplement) && !cache_makeup {
         if truthy(&q["missing_originals"]) {
             photo_conflicts::request_only(store, row, "CLASSIFYING", truthy(&st.values["ack_text"]))?;
             return Ok(false);
@@ -289,6 +290,11 @@ fn classified(
             .map(|p| &p["id"])
             .collect::<Vec<_>>()
     );
+    if cache_makeup {
+        for key in ["photo_makeup_of", "cache_photo_makeup", "source_question_ids"] {
+            ctx[key] = q["context_plan"][key].clone();
+        }
+    }
     if let Some(p) = q.get("writing_recheck_photos") {
         ctx["writing_recheck_photos"] = p.clone()
     }
@@ -366,7 +372,7 @@ pub fn model_job(
             photo_conflicts::request_only(store, &row, &phase, truthy(&st.values["ack_text"]))?;
             return Ok(());
         }
-        let decision = if lost && phase == "READY" {
+        let decision = if (lost || q["context_plan"]["cache_photo_makeup"] == true) && phase == "READY" {
             // Plan with the remaining pages even if the incomplete batch looks
             // like a reminder or an acknowledgement to the local text router.
             let claimed = store.connection().execute("UPDATE questions SET status='CLASSIFYING'

@@ -53,6 +53,11 @@ impl Actions for MockKeeperActions {
 
 struct MockHost;
 impl Host for MockHost {
+    fn original_text(&mut self, path: &std::path::Path) -> Result<String, String> {
+        assert!(path.is_file());
+        assert!(path.parent().unwrap().ends_with("originals"));
+        Ok("合成题图识别文字".into())
+    }
     fn execute(
         &mut self,
         _: HostOperation,
@@ -70,6 +75,379 @@ impl Host for MockHost {
             status: 200,
             data: br#"{"is_available":true,"balance_infos":[]}"#.to_vec(),
         })
+    }
+}
+
+struct PhotoFixture {
+    home: tempfile::TempDir,
+    app: Workbench,
+    db: Store,
+    rt: Runtime<'static>,
+}
+
+impl PhotoFixture {
+    fn new(status: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("fixture-cache");
+        fs::create_dir(&cache).unwrap();
+        let mut app = Workbench::open(home.path(), home.path()).unwrap();
+        app.settings.values["wecom_cache_root"] = json!(cache);
+        let db = Store::open(&home.path().join("autopilot.db")).unwrap();
+        db.connection().execute(
+            "INSERT INTO questions(id,group_name,student,status,created_at,kind,answer,plan,grading,ack_state,ack_at,updated_at)
+             VALUES(1,'合成群','甲',?,'2026-01-01T00:00:00Z','阅读理解','原讲解','[]','{}','SENT',90,100)", [status]
+        ).unwrap();
+        db.connection().execute("INSERT INTO messages(question_id,group_name,sender,side,role,kind,text,seen_at)
+            VALUES(1,'合成群','甲','left','student','text','请说明蓝色圈出的选项','2026-01-01T00:00:00Z')", []).unwrap();
+        let rt = Runtime {
+            moment: "2026-01-07T08:00:00Z".parse().unwrap(),
+            pid: 1,
+            started_at: "",
+            worker_alive: true,
+            worker_restarts: 0,
+            health: &Value::Null,
+        };
+        Self { home, app, db, rt }
+    }
+    fn cache(&self) -> std::path::PathBuf {
+        self.home.path().join("fixture-cache")
+    }
+    fn photo(&self, name: &str, color: u8, width: u32, hours: i64, jpeg: bool) -> String {
+        use sha2::{Digest, Sha256};
+        let path = self.cache().join(name);
+        image::RgbImage::from_pixel(width, width, image::Rgb([color, 90, 190]))
+            .save_with_format(
+                &path,
+                if jpeg {
+                    image::ImageFormat::Jpeg
+                } else {
+                    image::ImageFormat::Png
+                },
+            )
+            .unwrap();
+        let at: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified((at + chrono::Duration::hours(hours)).into())
+            .unwrap();
+        format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+    }
+    fn original(&self, hours: i64) -> String {
+        let hash = self.photo("existing.dat", 37, 120, hours, false);
+        let original = answer_autopilot::originals::retain_original(
+            &self.cache().join("existing.dat"),
+            self.home.path(),
+        )
+        .unwrap();
+        self.db.connection().execute("INSERT INTO messages(question_id,group_name,sender,side,role,kind,text,image_path,seen_at)
+            VALUES(1,'合成群','甲','left','student','image','原页的合成背景文字',?,'2026-01-01T00:00:00Z')",[original.to_str().unwrap()]).unwrap();
+        hash
+    }
+    fn get(&mut self, target: &str) -> Result<answer_autopilot::workbench_router::Reply, ApiError> {
+        self.app
+            .get(target, &json!({"id":"local"}), &self.rt, &mut MockHost)
+    }
+    fn add(&mut self, photos: Value) -> Result<Value, ApiError> {
+        self.app
+            .post(
+                "/api/question/action",
+                &json!({"id":1,"action":"add_photos","photos":photos}),
+                &json!({"id":"local"}),
+                &self.rt,
+                &mut MockHost,
+            )
+            .map(|r| serde_json::from_slice(&r.bytes).unwrap())
+    }
+    fn list(&mut self) -> Vec<Value> {
+        let bytes = self
+            .get("/api/question/photo-candidates?id=1")
+            .unwrap()
+            .bytes;
+        serde_json::from_slice::<Value>(&bytes).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+    fn row(&self, id: i64) -> Value {
+        answer_autopilot::store::rows(
+            self.db.connection(),
+            "SELECT * FROM questions WHERE id=?",
+            [id],
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+    }
+}
+
+#[test]
+fn fs_ticket_058_cache_window() {
+    let mut f = PhotoFixture::new("READY");
+    let fallback = f.photo("old.bin", 20, 60, -3, false);
+    let end = f.photo("end.bin", 22, 60, 1, false);
+    f.photo("outside.bin", 24, 60, 2, false);
+    let small = f.photo("small.bin", 175, 40, 12, false);
+    let big = f.photo("big.bin", 175, 400, 18, true);
+    f.photo("copy.dat", 175, 40, 13, false);
+    assert_eq!(
+        f.list()
+            .iter()
+            .map(|v| v["sha256"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [end, fallback]
+    );
+    let old = f.original(15);
+    let fake = f.cache().join("fake.jpg");
+    fs::write(&fake, b"not an image").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(fake)
+        .unwrap()
+        .set_modified(
+            "2026-01-01T15:00:00Z"
+                .parse::<DateTime<Utc>>()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+    let oversized = f.cache().join("huge.png");
+    fs::copy(f.cache().join("small.bin"), &oversized).unwrap();
+    let oversized = fs::File::options().write(true).open(oversized).unwrap();
+    oversized.set_len(20 * 1024 * 1024 + 1).unwrap();
+    oversized
+        .set_modified(
+            "2026-01-01T15:00:00Z"
+                .parse::<DateTime<Utc>>()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+    let items = f.list();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        (&items[0]["sha256"], &items[1]["sha256"]),
+        (&json!(big), &json!(small))
+    );
+    assert_eq!(items[0]["width"], 400);
+    assert_eq!(items[1]["height"], 40);
+    assert_eq!(
+        items[1]["saved_at"],
+        "2026-01-01T13:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            .timestamp()
+    );
+    assert!(items.iter().all(|v| v["size"].as_u64().unwrap() > 0
+        && v["size_variant"] == true
+        && v.get("path").is_none()));
+    let thumb = |h: &str| format!("/api/question/photo-thumbnail?id=1&sha256={h}");
+    let reply = f.get(&thumb(&big)).unwrap();
+    assert_eq!(reply.mime, "image/jpeg");
+    assert_eq!(image::load_from_memory(&reply.bytes).unwrap().width(), 256);
+    assert_eq!(f.get(&thumb(&old)).err().unwrap().status, 404);
+    let preview_dir = f.home.path().join("photo-previews");
+    fs::create_dir(&preview_dir).unwrap();
+    let preview = preview_dir.join("legacy.png");
+    fs::copy(f.cache().join("existing.dat"), &preview).unwrap();
+    f.db.connection()
+        .execute(
+            "UPDATE messages SET image_path=? WHERE kind='image'",
+            [preview.to_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(f.list(), items);
+
+    let mut f = PhotoFixture::new("READY");
+    let first = f.photo("first", 11, 80, -2, false);
+    let earlier = f.photo("earlier", 44, 40, -4, true);
+    assert_eq!(f.list().len(), 1);
+    f.add(json!([first])).unwrap();
+    assert_eq!(f.list()[0]["sha256"], earlier);
+}
+
+#[test]
+fn fs_infra_018_cache_boundary() {
+    let mut f = PhotoFixture::new("READY");
+    let valid = f.photo("ok", 100, 60, 0, false);
+    let outside = f.photo("outside.png", 25, 160, 0, false);
+    let other = f.home.path().join("outside");
+    fs::create_dir(&other).unwrap();
+    fs::rename(f.cache().join("outside.png"), other.join("private.png")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, f.cache().join("linked")).unwrap();
+    assert_eq!(f.list().len(), 1);
+    for h in ["../outside/private.png", &outside] {
+        assert!(
+            f.get(&format!("/api/question/photo-thumbnail?id=1&sha256={h}"))
+                .is_err()
+        );
+        assert!(f.add(json!([valid, h])).is_err());
+    }
+    assert!(
+        f.get("/api/question/photo-candidates?id=1&path=..")
+            .is_err()
+    );
+    assert!(f.db.get("deadline_from:1").unwrap().is_none());
+    assert!(!f.home.path().join("originals").exists());
+    assert_eq!(f.row(1)["answer"], "原讲解");
+    use sha2::{Digest, Sha256};
+    let cookie = "fixture-phone";
+    let key = format!("{:x}", Sha256::digest(cookie));
+    f.db.put(
+        "remote:devices",
+        &json!({key:{"id":"phone","last_seen":f.rt.moment.timestamp()}}),
+    )
+    .unwrap();
+    let action =
+        json!({"action":"add_photos","id":1,"photos":[valid],"device":{"id":"local"}}).to_string();
+    let size = action.len().to_string();
+    for (method, path) in [
+        ("GET", "/api/question/photo-candidates?id=1"),
+        ("GET", "/api/question/photo-thumbnail?id=1"),
+        ("POST", "/api/question/action"),
+    ] {
+        let request = LocalRequest {
+            method,
+            target: path,
+            port: 8771,
+            headers: vec![
+                ("Host", "fixture:8771"),
+                ("Cookie", "ap_device=fixture-phone"),
+                ("Content-Length", &size),
+            ],
+        };
+        let err = lan::dispatch(
+            &mut f.app,
+            &request,
+            &mut action.as_bytes(),
+            &f.rt,
+            &mut MockHost,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.status, 403);
+    }
+}
+
+#[test]
+fn fs_ticket_059_cache_merge() {
+    let mut f = PhotoFixture::new("ANSWERED");
+    let old = f.original(0);
+    let hash = f.photo("missing", 200, 90, 0, true);
+    let pending = json!({"kind":"ack","phase":"submitting"});
+    f.db.put("delivery_pending:1", &pending).unwrap();
+    assert_eq!(
+        f.add(json!([old, hash, hash])).unwrap(),
+        json!({"new_id":1,"added":1})
+    );
+    let q = f.row(1);
+    assert_eq!(q["status"], "READY");
+    for field in ["answer", "plan", "kind", "grading"] {
+        assert!(q[field].is_null());
+    }
+    assert_eq!(
+        f.db.get("deadline_from:1").unwrap(),
+        Some(json!(f.rt.moment.timestamp() as f64))
+    );
+    assert_eq!(f.db.get("delivery_pending:1").unwrap(), Some(pending));
+    let part = answer_autopilot::store::rows(
+        f.db.connection(),
+        "SELECT * FROM messages WHERE question_id=1 ORDER BY id DESC LIMIT 1",
+        [],
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    for (field, value) in [
+        ("sender", "甲"),
+        ("side", "left"),
+        ("role", "student"),
+        ("kind", "image"),
+        ("text", "合成题图识别文字"),
+    ] {
+        assert_eq!(part[field], value);
+    }
+    assert_eq!(
+        fs::read(part["image_path"].as_str().unwrap()).unwrap(),
+        fs::read(f.cache().join("missing")).unwrap()
+    );
+    assert_eq!(f.add(json!([hash])).unwrap()["added"], 0);
+    assert_eq!(
+        f.db.connection()
+            .query_row(
+                "SELECT count(*) FROM messages WHERE kind='image'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn fs_ticket_060_cache_makeup() {
+    for (state, segments) in [("SENT", 3), ("SENDING", 0), ("SKIPPED", 1)] {
+        let mut f = PhotoFixture::new(state);
+        f.db.connection()
+            .execute(
+                "UPDATE questions SET sent_segments=? WHERE id=1",
+                [segments],
+            )
+            .unwrap();
+        f.original(0);
+        let hash = f.photo("extra.png", 130, 88, 0, false);
+        let source = f.row(1);
+        let added = f.add(json!([hash])).unwrap();
+        assert_eq!(added, json!({"new_id":2,"added":1}));
+        assert_eq!(f.row(1), source);
+        let q = f.row(2);
+        for (field, value) in [
+            ("status", "READY"),
+            ("ack_state", "SENT"),
+            ("group_name", "合成群"),
+            ("student", "甲"),
+        ] {
+            assert_eq!(q[field], value);
+        }
+        assert_eq!(q["ack_at"], source["ack_at"]);
+        assert!(f.db.get("deadline_from:2").unwrap().is_some());
+        let evidence =
+            answer_autopilot::question_context::before_photo_reviews(&f.db, &q, "老师", 1500)
+                .unwrap();
+        assert_eq!(evidence.plan["source_question_ids"], json!([1]));
+        assert_eq!(evidence.plan["photo_makeup_of"], 1);
+        assert_eq!(evidence.catalog.len(), 1);
+        assert_eq!(evidence.catalog[0]["question_id"], 2);
+        let payload = json!({"id":2,"image_catalog":evidence.catalog,"parts":evidence.parts,"history":evidence.history,"context_plan":evidence.plan});
+        let prompt = answer_autopilot::materials::material(&payload, None, &Value::Null).unwrap();
+        for text in [
+            "请说明蓝色圈出的选项",
+            "原页的合成背景文字",
+            "只讲本单新增照片",
+            "合成题图识别文字",
+        ] {
+            assert!(prompt.contains(text), "{text}");
+        }
+        fs::remove_file(f.cache().join("extra.png")).unwrap();
+        assert_eq!(f.add(json!([hash])).unwrap(), json!({"new_id":2,"added":0}));
+        assert_eq!(
+            f.db.connection()
+                .query_row(
+                    "SELECT count(*) FROM messages WHERE question_id=2",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.db.connection()
+                .query_row("SELECT count(*) FROM questions", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
     }
 }
 

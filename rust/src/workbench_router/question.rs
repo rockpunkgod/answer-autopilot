@@ -32,6 +32,22 @@ fn segment_json(parts: &[String]) -> String {
             .join(", ")
     )
 }
+pub(super) fn reset_plan(tx: &Transaction, q: i64, now: f64) -> Result<()> {
+    tx.execute("UPDATE questions SET status='READY',kind=NULL,targets=NULL,reason=NULL,answer=NULL,answer_messages=NULL,plan=NULL,summary=NULL,
+        check_note=NULL,search_result=NULL,intent_result=NULL,context_plan=NULL,grading=NULL,sent_segments=0,send_started_at=NULL,
+        attempts=0,next_try_at=0,last_error=NULL,updated_at=? WHERE id=?",params![now,q])?;
+    Ok(())
+}
+pub(super) fn restart_deadline(tx: &Transaction, q: i64, now: f64, pending_ack: bool) -> Result<()> {
+    if !pending_ack {
+        for prefix in ["delivery_confirmed", "delivery_retry", "delivery_pending"] {
+            tx.execute("DELETE FROM kv WHERE key=?", [format!("{prefix}:{q}")])?;
+        }
+    }
+    tx.execute("DELETE FROM kv WHERE key=?", [format!("late:{q}")])?;
+    put(tx, &format!("deadline_from:{q}"), &json!(now))?;
+    Ok(())
+}
 pub(super) fn action(app: &mut Workbench, body: &Value, rt: &Runtime) -> Result<Value> {
     let id = body.get("id").ok_or_else(|| bad("'id'"))?;
     let q = if let Some(id) = id.as_i64() {
@@ -85,19 +101,9 @@ pub(super) fn action(app: &mut Workbench, body: &Value, rt: &Runtime) -> Result<
                 tx.execute("UPDATE questions SET status=CASE WHEN kind IS NOT NULL THEN 'CLASSIFIED' ELSE 'READY' END,
                     answer=NULL,answer_messages=NULL,summary=NULL,check_note=NULL,sent_segments=0,send_started_at=NULL,attempts=0,next_try_at=0,last_error=NULL,updated_at=? WHERE id=?",params![now,q])?;
             } else {
-                tx.execute("UPDATE questions SET status='READY',kind=NULL,targets=NULL,reason=NULL,answer=NULL,answer_messages=NULL,plan=NULL,summary=NULL,
-                    check_note=NULL,search_result=NULL,intent_result=NULL,context_plan=NULL,grading=NULL,sent_segments=0,send_started_at=NULL,
-                    attempts=0,next_try_at=0,last_error=NULL,updated_at=? WHERE id=?",params![now,q])?;
+                reset_plan(&tx, q, now)?;
             }
-            for prefix in [
-                "delivery_confirmed",
-                "delivery_retry",
-                "delivery_pending",
-                "late",
-            ] {
-                tx.execute("DELETE FROM kv WHERE key=?", [format!("{prefix}:{q}")])?;
-            }
-            put(&tx, &format!("deadline_from:{q}"), &json!(now))?;
+            restart_deadline(&tx, q, now, false)?;
         }
         "set_kind" => {
             let kind = string(body, "kind");

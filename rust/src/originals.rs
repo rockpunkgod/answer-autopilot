@@ -19,6 +19,11 @@ pub fn retain_original(source: &Path, data_dir: &Path) -> io::Result<PathBuf> {
         }
     }
     let data = fs::read(source)?;
+    retain_bytes(&data, source.extension().and_then(|s| s.to_str()), data_dir)
+}
+
+pub(crate) fn retain_bytes(data: &[u8], extension: Option<&str>, data_dir: &Path) -> io::Result<PathBuf> {
+    let directory = data_dir.join("originals");
     if data.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "图片文件为空"));
     }
@@ -26,12 +31,8 @@ pub fn retain_original(source: &Path, data_dir: &Path) -> io::Result<PathBuf> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists && directory.is_dir() => {}
         other => other?,
     }
-    let mut name = format!("{:x}", Sha256::digest(&data));
-    if let Some(suffix) = source
-        .extension()
-        .and_then(|x| x.to_str())
-        .filter(|s| !s.is_empty())
-    {
+    let mut name = format!("{:x}", Sha256::digest(data));
+    if let Some(suffix) = extension.filter(|s| !s.is_empty()) {
         name.push('.');
         name.push_str(&suffix.to_lowercase());
     }
@@ -40,7 +41,7 @@ pub fn retain_original(source: &Path, data_dir: &Path) -> io::Result<PathBuf> {
         let mut tmp = tempfile::Builder::new()
             .suffix(".partial")
             .tempfile_in(&directory)?;
-        tmp.write_all(&data)?;
+        tmp.write_all(data)?;
         match tmp.persist(&target) {
             Ok(_) => {}
             Err(_) if target.is_file() => {}

@@ -275,6 +275,19 @@ fn history_record(item: &Value) -> String {
     )
 }
 
+pub(crate) fn cache_makeup_note(q: &Value) -> Option<String> {
+    let ctx = &q["context_plan"];
+    if ctx["cache_photo_makeup"] != true { return None; }
+    let mut note = String::from("这是工作台补收的照片。按原单学生的请求，只讲本单新增照片的题。原单题图只作背景，不重复讲。");
+    if let Some(old) = list(&q["history"]).iter().find(|h| h["id"] == ctx["photo_makeup_of"]) {
+        for p in list(&old["parts"]).iter().filter(|p| p["role"] == "student") {
+            let label = if p["kind"] == "image" { "原单照片识别文字" } else { "原单学生原话" };
+            note.push_str(&format!("\n{label}：{}", first_chars(txt(&p["text"]), 4000)));
+        }
+    }
+    Some(note)
+}
+
 pub fn material(
     q: &Value,
     order: Option<&PlanningOrder>,
@@ -399,6 +412,7 @@ pub fn material(
         ));
     }
     lines.append(&mut now);
+    lines.extend(cache_makeup_note(q));
     Ok(lines.join("\n\n"))
 }
 

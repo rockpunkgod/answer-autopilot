@@ -1966,6 +1966,51 @@
       "suite": "regression_tickets",
       "test_name": "fs_ticket_057_deadline_origin_by_creation_window",
       "historical_ref": "AA-081 合成开窗边界与延后开工"
+    },
+    {
+      "case_id": "FS-TICKET-058",
+      "domain": "ticket",
+      "title": "补收候选按缓存时间或建单时间筛选，按内容去重、标示尺寸版本并提供缩略图",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_ticket_058_cache_window",
+      "historical_ref": "AA-082 临时目录、合成 PNG/JPEG 与可控保存时间"
+    },
+    {
+      "case_id": "FS-TICKET-059",
+      "domain": "ticket",
+      "title": "未发讲解时补收原图并重判，保留在途回执，重复补收不重复入库",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_ticket_059_cache_merge",
+      "historical_ref": "AA-082 合成工单与离线识图替身"
+    },
+    {
+      "case_id": "FS-TICKET-060",
+      "domain": "ticket",
+      "title": "发送中和已发工单另建补讲，沿用回执与原单背景，仅新增照片进入题图目录",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_ticket_060_cache_makeup",
+      "historical_ref": "AA-082 合成已发送、正在发送与部分发送的工单"
+    },
+    {
+      "case_id": "FS-INFRA-018",
+      "domain": "infrastructure",
+      "title": "补收候选、缩略图与提交限本机，拒绝客户端路径、缓存外文件和目录链接",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_018_cache_boundary",
+      "historical_ref": "AA-082 临时缓存、外部目录与已配对设备的内存请求"
+    },
+    {
+      "case_id": "FS-INFRA-019",
+      "domain": "infrastructure",
+      "title": "缓存文件打开后以实际句柄路径核对边界，越界不读取图片字节",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "workbench_router::cache_photos::files::tests::opened_file_boundary",
+      "historical_ref": "AA-082 临时目录内外的合成文件句柄"
     }
   ]
 }

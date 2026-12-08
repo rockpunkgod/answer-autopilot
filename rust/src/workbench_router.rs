@@ -21,6 +21,7 @@ use tempfile::NamedTempFile;
 
 pub mod http;
 pub mod lan;
+mod cache_photos;
 mod question;
 mod remote;
 pub type Result<T> = std::result::Result<T, ApiError>;
@@ -70,6 +71,12 @@ pub enum HostOperation {
     StopService,
 }
 pub trait Host {
+    fn original_text(&mut self, path: &Path) -> std::result::Result<String, String> {
+        #[cfg(feature = "native-ocr")]
+        { crate::answer_flow::evidence::original_text(path) }
+        #[cfg(not(feature = "native-ocr"))]
+        { let _ = path; Err("此版本未启用本地识图".into()) }
+    }
     fn execute(
         &mut self,
         operation: HostOperation,
@@ -248,6 +255,10 @@ impl Workbench {
     ) -> Result<Reply> {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         match path {
+            cache_photos::LIST | cache_photos::THUMB => {
+                cache_photos::require_local(device)?;
+                cache_photos::get(self, query, path == cache_photos::THUMB)
+            }
             "/api/overview" => Ok(Reply::json(overview(
                 self.store.connection(),
                 &self.settings,
@@ -382,6 +393,10 @@ impl Workbench {
                 overview(self.store.connection(), &self.settings, rt)?
             }
             "/api/question/action" => {
+                if body["action"] == "add_photos" {
+                    cache_photos::require_local(device)?;
+                    return cache_photos::add(self, body, rt, host).map(Reply::json);
+                }
                 return question::action(self, body, rt).map(Reply::json);
             }
             "/api/remote/take"

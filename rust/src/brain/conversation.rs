@@ -137,7 +137,8 @@ pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prom
     if let Some(last)=messages.last_mut() {
         add_page_request(last, plan, t);
         add_asked_answer(last, t);
-        for context in crate::worker::requested_material::guidance(q).as_deref().into_iter().chain(missing) {
+        let makeup = crate::materials::cache_makeup_note(q);
+        for context in crate::worker::requested_material::guidance(q).as_deref().into_iter().chain(missing).chain(makeup.as_deref()) {
             if let Some(content)=last["content"].as_array_mut() { content.push(json!({"type":"text","text":context})); }
             else {last["content"]=format!("{}\n\n{context}",s(&last["content"])).into();}
         }

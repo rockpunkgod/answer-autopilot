@@ -136,6 +136,9 @@ pub fn dispatch(
     if req.method == "OPTIONS" {
         return Err(error(403, "not allowed"));
     }
+    if req.method == "GET" && matches!(path, cache_photos::LIST | cache_photos::THUMB) {
+        return Err(error(403, "补收照片只能在电脑上操作"));
+    }
     if req.method == "GET" && public {
         let (mime, bytes) = workbench_assets::get(
             &app.bundle.join("ui"),
