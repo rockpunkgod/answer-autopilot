@@ -2068,6 +2068,16 @@
       "historical_ref": "AA-093 合成聊天区尺寸与邮件替身"
     },
     {
+      "case_id": "FS-TICKET-063",
+      "domain": "ticket",
+      "title": "点题时按不同共同词补入遗漏的原文页，歧义、重发与整批规划照旧",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_063_unassigned_passage_joins_only_a_clear_match",
+      "historical_ref": "AA-091 第640单，合成五页 OCR 与三个点名讲解任务"
+    },
+    {
       "case_id": "FS-INFRA-018",
       "domain": "infrastructure",
       "title": "补收候选、缩略图与提交限本机，拒绝客户端路径、缓存外文件和目录链接",

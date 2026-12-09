@@ -15,6 +15,7 @@ use answer_vision::{
 };
 
 const REVIEW: &str = include_str!("../../resources/batch_plan_review.txt");
+pub mod passage_pages;
 fn own(p: &Value) -> &str {
     s(p.get("student_text").unwrap_or(&p["text"]))
 }

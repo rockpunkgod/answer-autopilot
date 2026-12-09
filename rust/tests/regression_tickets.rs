@@ -8,6 +8,230 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[cfg(feature = "native-ocr")]
+#[test]
+fn fs_ticket_063_replay_passage_cases() {
+    use answer_autopilot::planning::classifier::passage_pages::attach;
+
+    let Some(path) = std::env::var_os("AA_PAGES_CASES") else {
+        return;
+    };
+    let cases: Vec<Value> = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let mut counts = [0; 3];
+    let mut failed = Vec::new();
+    for case in cases {
+        let expected = &case["expect"];
+        let mut tasks = case["tasks"].as_array().unwrap().clone();
+        let mut want = tasks.clone();
+        let category = if expected["same"] == true {
+            0
+        } else if let Some(additions) = expected["attach"].as_object() {
+            for (task, pages) in additions {
+                let images = want[task.parse::<usize>().unwrap()]["images"]
+                    .as_array_mut()
+                    .unwrap();
+                images.extend(pages.as_array().unwrap().iter().cloned());
+                images.sort_by_key(|n| n.as_i64().unwrap());
+            }
+            1
+        } else {
+            assert_eq!(expected["either"], true);
+            2
+        };
+        attach(&case["q"], &mut tasks, &mut case["ctx"].clone());
+        if category == 2 || tasks == want {
+            counts[category] += 1;
+        } else {
+            for (i, (actual, expected)) in tasks.iter().zip(&want).enumerate() {
+                if actual != expected {
+                    failed.push(format!(
+                        "#{} task {i}: wanted {}, got {}",
+                        case["ticket"], expected["images"], actual["images"]
+                    ));
+                }
+            }
+        }
+    }
+    eprintln!("passed same/attach/either: {counts:?}");
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[cfg(feature = "native-ocr")]
+#[test]
+fn fs_ticket_063_unassigned_passage_joins_only_a_clear_match() {
+    use answer_autopilot::planning::classifier::passage_pages::attach;
+
+    let tasks = vec![
+        json!({"type":"七选五","material":"潮汐","targets":"39","images":[1]}),
+        json!({"type":"阅读理解","material":"C篇：蜂巢","targets":"29","images":[4,5]}),
+        json!({"type":"阅读理解","material":"D篇：哲学","focus":"留意 Socrates 的论证","targets":"33","images":[2]}),
+    ];
+    let mut pages: Vec<_> = [
+        "Consider wisdom, confidence and reflection.",
+        "33. Which puzzle did Socrates design?",
+        "D We study wisdom and confidence. Ask Socrates about reflection. Socrates draws a map. Follow Socrates across it. Socrates pauses. Then Socrates explains.",
+        "How did the hive survive?",
+        "C Beekeepers monitored honeycombs.",
+    ].iter().enumerate().map(|(i, text)| json!({
+        "id":11+i,"question_id":7,"role":"student","kind":"image","image_number":1+i,
+        "text":text,"seen_at":if i==1 || i==2 {"2026-01-06T12:00:00+09:00"} else {"2026-01-06T12:05:00+09:00"}
+    })).collect();
+    let mut expected = tasks.clone();
+    expected[2]["images"] = json!([2, 3]);
+    let check = |pages: &[Value], tasks: &[Value], attaches: bool| {
+        let q = json!({"id":7,"image_catalog":pages});
+        let mut ctx = json!({"scope":"specific","source_question_ids":[7]});
+        let mut planned = tasks.to_vec();
+        let mut want = tasks.to_vec();
+        if attaches {
+            want[2]["images"]
+                .as_array_mut()
+                .unwrap()
+                .push(pages[2]["image_number"].clone());
+        }
+        let notes = attach(&q, &mut planned, &mut ctx);
+        assert_eq!(planned, want);
+        assert_eq!(notes.len(), 1);
+        let number = &pages[2]["image_number"];
+        let action = if attaches {
+            "按共同词并入《D篇：哲学》"
+        } else {
+            "未用上"
+        };
+        assert!(notes[0].starts_with(&format!("图片{number}{action}")));
+    };
+    check(&pages, &tasks, true);
+
+    let mut headings = pages.clone();
+    headings[1]["text"] = "The Atlas. The Atlas. Copper and tin. Copper and tin.".into();
+    headings[2]["text"] =
+        "maps of\nThe shoreline and\nThe coast with\nCopper foil and\nCopper wire".into();
+    check(&headings, &tasks, false);
+    headings[1]["text"] = "Measure friction first. Why does friction change?".into();
+    headings[2]["text"] = "Track friction here. Our poster reads Friction in Action.".into();
+    check(&headings, &tasks, false); // one title-case occurrence of an ordinary word
+
+    for word in ["However", "Before"] {
+        let mut common = pages.clone();
+        common[1]["text"] = format!("Read {word} slowly. Say {word} aloud.").into();
+        common[2]["text"] = format!("Write {word} here. Add {word} there.").into();
+        check(&common, &tasks, false);
+    }
+
+    // The bottom of the assigned photo happens to include a line from the next passage.
+    let mut spillover = pages.clone();
+    spillover[1]["text"] =
+        "Which claim completes the argument?\nAt Meridia the cliffs rise.".into();
+    spillover[2]["text"] = "We reached Meridia by boat. Maps of Meridia show a deep inlet.".into();
+    check(&spillover, &tasks, false);
+    spillover[1]["text"] = "Compare Meridia with the inlet. Why visit Meridia?".into();
+    check(&spillover, &tasks, true);
+    let mut extra = pages[4].clone();
+    extra["id"] = 16.into();
+    extra["image_number"] = 6.into();
+    extra["text"] = "We sailed from meridia.".into();
+    spillover.push(extra);
+    let mut planned = tasks.clone();
+    let notes = attach(
+        &json!({"id":7,"image_catalog":spillover}),
+        &mut planned,
+        &mut json!({"scope":"specific"}),
+    );
+    assert_eq!(planned, tasks);
+    assert_eq!(notes.len(), 2);
+    for n in [3, 6] {
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.starts_with(&format!("图片{n}未用上")))
+        );
+    }
+
+    let mut abbreviations = pages.clone();
+    abbreviations[1]["text"] = "Which gauge was calibrated?".into();
+    abbreviations[2]["text"] = "Several LQMs were packed. Both LQMs were tested.".into();
+    let mut named = tasks.clone();
+    named[2]["focus"] = "比较 LQM 的测量结果".into();
+    check(&abbreviations, &named, true);
+    abbreviations[0]["text"] = "The lqms were calibrated.".into();
+    check(&abbreviations, &named, false);
+
+    let mut general = pages.clone();
+    general[1]["text"] = "Compare cellulose and molecular structure. Networks can grow.".into();
+    general[2]["text"] = "D Networks form molecular layers. Networks use cellulose. Inspect the molecular layers and cellulose.".into();
+    check(&general, &tasks, false);
+    general[2]["text"] = "A guide met Socrates once.".into();
+    general[1]["text"] = pages[1]["text"].clone();
+    check(&general, &tasks, false);
+
+    for kind in ["七选五", "应用文"] {
+        let mut shared = tasks.clone();
+        shared[0]["type"] = kind.into();
+        shared[0]["focus"] = "比较 socrates 的说法".into();
+        check(&pages, &shared, false);
+    }
+    let mut two_names = pages.clone();
+    two_names[3]["text"] = "A design by Corvin. What did Corvin build?".into();
+    two_names[2]["text"] = "Ask Socrates and Corvin. Both Corvin and Socrates replied.".into();
+    check(&two_names, &tasks, false);
+
+    // Put another task's assigned page between the passage and its question page.
+    let mut distant = pages.clone();
+    distant.swap(0, 1);
+    distant[0]["image_number"] = 1.into();
+    distant[1]["image_number"] = 2.into();
+    let mut spaced = tasks.clone();
+    spaced[0]["images"] = json!([2]);
+    spaced[2]["images"] = json!([1]);
+    distant[2]["seen_at"] = "2026-01-06T12:10:00+09:00".into();
+    check(&distant, &spaced, false);
+    distant[2]["seen_at"] = "2026-01-06T12:01:00+09:00".into();
+    check(&distant, &spaced, true);
+    pages[2]["seen_at"] = "2026-01-06T12:10:00+09:00".into();
+    check(&pages, &tasks, true); // catalog neighbors suffice without temporal proximity
+
+    let mut phrase = tasks.clone();
+    phrase[0]["focus"] = "关于 Bay 的故事".into();
+    phrase[2]["focus"] = "留意 New Bay 的变化".into();
+    let mut coast = pages.clone();
+    coast[2]["text"] = "New Bay exports salt. New Bay trades wool.".into();
+    check(&coast, &phrase, true);
+
+    let mut writing = tasks.clone();
+    writing[2]["type"] = "读后续写".into();
+    check(&pages, &writing, false);
+    let q = json!({"id":7,"image_catalog":pages});
+    let mut ctx = json!({"scope":"specific"});
+    for scope in ["all_batch", "remaining_batch"] {
+        let mut planned = tasks.clone();
+        let mut ctx = json!({"scope":scope});
+        assert!(attach(&q, &mut planned, &mut ctx).is_empty());
+        assert_eq!(planned, tasks);
+    }
+    for note in ["重复照片", "重发"] {
+        let mut ctx = json!({"scope":"new","coverage":[{"image":3,"note":note}]});
+        assert!(attach(&q, &mut tasks.clone(), &mut ctx).is_empty());
+    }
+    let mut resent = q.clone();
+    resent["resend"] = json!({"numbers":[33]});
+    assert!(attach(&resent, &mut tasks.clone(), &mut ctx).is_empty());
+    for (field, value) in [
+        ("role", json!("context")),
+        ("question_id", json!(6)),
+        ("crop_source_id", json!(12)),
+    ] {
+        let mut other = q.clone();
+        other["image_catalog"][2][field] = value;
+        assert!(attach(&other, &mut tasks.clone(), &mut ctx).is_empty());
+    }
+    let mut earlier_page = q.clone();
+    earlier_page["image_catalog"][1]["text"] = "We met Socrates. Socrates kept a chart.".into();
+    let mut planned = tasks.clone();
+    planned[2]["images"] = json!([3]);
+    assert_eq!(attach(&earlier_page, &mut planned, &mut ctx).len(), 1);
+    assert_eq!(planned, expected);
+}
+
 #[test]
 fn fs_ticket_064_same_read_duplicate_messages_are_recalled() {
     use answer_autopilot::{

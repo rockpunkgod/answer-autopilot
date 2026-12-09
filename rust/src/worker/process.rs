@@ -270,6 +270,7 @@ fn classified(
     else {
         return Ok(false);
     };
+    let passage_notes = crate::planning::classifier::passage_pages::attach(q, &mut ts, &mut ctx);
     if let Some(delivered) = store
         .get(&format!("delivered_before:{id}"))?
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -302,6 +303,9 @@ fn classified(
     q["context_plan"] = ctx;
     for warning in omissions {
         event(db, &iso(), "WARN", &warning, row)?;
+    }
+    for note in passage_notes {
+        event(db, &iso(), "INFO", &note, row)?;
     }
     let parts = if ts.len() > 1 {
         format!(
