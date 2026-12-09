@@ -484,3 +484,181 @@ fn fs_ticket_046_ungraded_routing() {
         }
     }
 }
+
+#[test]
+fn fs_ticket_061_named_questions_skip_marking() {
+    use answer_autopilot::intake_text::question_numbers;
+    for (words, expected) in [
+        ("麻烦讲一下二四二五二六", &[24, 25, 26][..]),
+        ("请讲讲三一三二", &[31, 32]),
+        ("解释二十四到二十六", &[24, 25, 26]),
+        ("二十四、二五和二十六", &[24, 25, 26]),
+        ("帮我看一下零八，还有七九至八十", &[8, 79, 80]),
+        ("想听二四，还有二五", &[24, 25]),
+        ("讲三一", &[31]),
+        ("讲八零八一", &[80]),
+        ("讲一下这三篇，看一下，讲一遍，一一对照", &[]),
+        ("讲一一对照，看一下二十四页，解释三一次", &[]),
+        ("二四二五，日期写在右边", &[]),
+    ] {
+        assert_eq!(
+            question_numbers(words)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            expected,
+            "{words}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = Settings::load(dir.path());
+    settings.values["ungraded_reply"] = true.into();
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    for (words, explain) in [
+        ("讲一下二四二五二六", json!([])),
+        ("能看看这张吗", json!([24])),
+    ] {
+        let q = json!({"intent":{"category":1},"reading":{"explain":explain},"parts":[
+            {"role":"student","kind":"image","text":"阅读理解","image_path":"synthetic.jpg"},
+            {"role":"student","kind":"text","text":words}]});
+        assert!(
+            !worker::marking::marking_check(
+                &store,
+                &settings,
+                &json!({"id":1}),
+                &q,
+                &mut |_| Some(false)
+            )
+            .unwrap()
+        );
+    }
+}
+
+#[test]
+fn fs_ticket_062_reply_to_marking_prompt() {
+    use answer_autopilot::{
+        brain::turns,
+        intake::{StudentMessage, record_student},
+    };
+    let reply = "红色笔留在家里了，参考答案我已经核过。";
+    for (kind, minutes, words, local, newer, expected) in [
+        ("请先批改", 40, reply, true, false, true),
+        ("确认批改", 60, "对，是改好了的", true, false, true),
+        ("确认批改", 40, "对，是改好了的", false, false, true),
+        ("请先批改", 61, reply, true, false, false),
+        ("阅读理解", 40, reply, true, false, false),
+        ("请先批改", 40, reply, true, true, false),
+        ("请先批改", 40, "我会了，不用讲了。", true, false, false),
+        ("确认批改", 40, "算了。", true, false, false),
+    ] {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::load(dir.path());
+        settings.values["local_intent_enabled"] = local.into();
+        settings.values["ungraded_reply"] = true.into();
+        let now = chrono::DateTime::parse_from_rfc3339(NOW).unwrap();
+        let sent = (now - chrono::Duration::minutes(minutes)).to_rfc3339();
+        let created = if kind == "确认批改" {
+            sent.as_str()
+        } else {
+            "2026-01-09T09:00:00+09:00"
+        };
+        let db = store.connection();
+        db.execute(
+            "INSERT INTO questions(id,group_name,student,status,kind,created_at,sent_at)
+                    VALUES(1,?,?,'SENT',?,?,?)",
+            params![GROUP, STUDENT, kind, created, sent],
+        )
+        .unwrap();
+        for (kind, text, path) in [
+            ("text", "请说明小溪那篇的末题", None),
+            ("image", "A synthetic brook passage", Some("brook.png")),
+        ] {
+            db.execute("INSERT INTO messages(group_name,sender,role,kind,text,image_path,question_id) VALUES(?,?,'student',?,?,?,1)",params![GROUP,STUDENT,kind,text,path]).unwrap();
+        }
+        for (group, student) in [(GROUP, "另一个人"), ("另一个群", STUDENT)]
+            .into_iter()
+            .chain(newer.then_some((GROUP, STUDENT)))
+        {
+            db.execute(
+                "INSERT INTO questions(group_name,student,status,kind,created_at,sent_at)
+                        VALUES(?,?,'SENT','阅读理解',?,?)",
+                params![group, student, RECENT, RECENT],
+            )
+            .unwrap();
+        }
+        let (id, _) = record_student(
+            store.connection_mut(),
+            &StudentMessage {
+                group: GROUP,
+                sender: STUDENT,
+                kind: "text",
+                text: words,
+                image_path: None,
+                fingerprint: "synthetic",
+                quoted_json: None,
+            },
+            local,
+            now.timestamp() as f64,
+            NOW,
+        )
+        .unwrap();
+        assert_ne!(id, 1);
+        let db = store.connection();
+        db.execute("UPDATE questions SET status='READY' WHERE id=?", [id])
+            .unwrap();
+        let mut row = rows(db, "SELECT * FROM questions WHERE id=?", [id])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let evidence =
+            question_context::before_photo_reviews(&store, &row, "模拟助教", 1500).unwrap();
+        let mut q = json!({"id":id,"student":STUDENT,"parts":evidence.parts,"history":evidence.history,"image_catalog":evidence.catalog,"context_plan":evidence.plan});
+        let stub = Stub {
+            reading: json!({"ack_only":kind=="确认批改","confirms":if words.starts_with("对，") {"yes"} else {"unsure"}}),
+            category: 9,
+            calls: Cell::new(0),
+        };
+        let result = worker::begin(
+            &mut store,
+            &settings,
+            &mut row,
+            &mut q,
+            &stub,
+            now.timestamp() as f64,
+        )
+        .unwrap();
+        assert_eq!(
+            matches!(result, IntakeOutcome::Plan),
+            expected,
+            "{kind} {minutes} {words}"
+        );
+        assert_eq!(
+            store.get(&format!("marks_confirmed:{id}")).unwrap(),
+            expected.then_some(json!(true))
+        );
+        let status: String = store
+            .connection()
+            .query_row("SELECT status FROM questions WHERE id=?", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, if expected { "CLASSIFYING" } else { "IGNORED" });
+        if expected {
+            assert_eq!(q["intent"]["category"], 1);
+            assert_eq!(q["intent"]["material_source_question_id"], 1);
+            let material = answer_autopilot::materials::material(&q, None, &Value::Null).unwrap();
+            assert!(
+                material.contains("A synthetic brook passage")
+                    && material.contains("请说明小溪那篇的末题")
+            );
+            let mut prompt = String::new();
+            turns::instructions(&mut prompt, &q, &json!({}), "阅读理解", "全部", 1, 1, true);
+            assert!(prompt.contains("上次请学生先核对答案。这次直接接着讲"));
+            assert!(
+                !worker::marking::marking_check(&store, &settings, &row, &q, &mut |_| Some(false))
+                    .unwrap()
+            );
+        }
+    }
+}

@@ -477,11 +477,12 @@ pub fn instructions(
         current.push_str("\n给出完整范文时，每一篇都用独立的【范文开始】和【范文结束】两行包住全文，保留称呼、段落换行和落款。评语、原文引用和单句示例放在标记外，【汇总】仍在最后。没有范文就不用标记。");
     }
     if index == 1
-        && items(&q["history"])
-            .iter()
-            .rev()
-            .find(|h| matches!(s(&h["status"]), "SENT" | "HUMAN"))
-            .is_some_and(|h| h["kind"] == "请先批改")
+        && (q["intent"]["marking_reply_to"].is_i64()
+            || items(&q["history"])
+                .iter()
+                .rev()
+                .find(|h| matches!(s(&h["status"]), "SENT" | "HUMAN"))
+                .is_some_and(|h| h["kind"] == "请先批改"))
     {
         current.push_str("\n\n【上一次的回复】上次请学生先核对答案。这次直接接着讲。学生明确指出上张照片已经批改时，承认之前漏看；本次新发的答案或照片按本次材料使用。");
     }

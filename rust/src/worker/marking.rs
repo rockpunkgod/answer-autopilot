@@ -172,6 +172,9 @@ pub fn marking_check(
     let messages = words(q, true)?;
     let own = messages.join("\n");
     let r = &q["reading"];
+    if !items(&r["explain"]).is_empty() || !question_numbers(&own)?.is_empty() {
+        return Ok(false);
+    }
     let knows = own
         .split(['，', ',', '。', '？', '?', '！', '!', '\n'])
         .any(|clause| KNOWS.is_match(clause) && !UNKNOWN_RESULT.is_match(clause));
@@ -421,7 +424,7 @@ mod tests {
         let gate = |words: &str| {
             let q = json!({"id":2,"intent":{"category":1},"parts":[photo.clone(),
                 {"id":4,"question_id":2,"kind":"text","role":"student","text":words}],
-                "reading":{"explain":[4],"knows_result":false,"writing":false,
+                "reading":{"explain":[],"knows_result":false,"writing":false,
                     "asks_meaning":false,"find_wrong":false}});
             marking_check(&store, &st, &row, &q, &mut |_| Some(false)).unwrap()
         };
@@ -432,18 +435,18 @@ mod tests {
             "第58题为什么填was noted",
             "老师，为什么我第四题要选C？",
             "老师第4题为什么不选A",
+            "老师，第4题讲一下",
+            "老师看看第四题",
+            "第4题我选了C",
+            "为什么第4题我选C但不知道对不对？",
         ] {
             assert!(!gate(words), "{words}");
         }
         for words in [
-            "老师，第4题讲一下",
-            "老师看看第四题",
-            "第4题我选了C",
             "老师为什么要选择这个选项？",
             "为什么这道题要填空？",
             "为什么选不出来？",
             "我选C不是很确定，老师帮我看看。",
-            "为什么第4题我选C但不知道对不对？",
         ] {
             assert!(gate(words), "{words}");
         }

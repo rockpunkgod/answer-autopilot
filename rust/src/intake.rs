@@ -114,12 +114,13 @@ pub fn attach(
     {
         let previous = rows(
             tx,
-            "SELECT id,kind,status FROM questions WHERE group_name=? AND student=? ORDER BY id DESC LIMIT 1",
-            params![group, student],
+            "SELECT id,kind,status,COALESCE(unixepoch(?3)-unixepoch(sent_at) BETWEEN 0 AND 3600,0) AS recent
+             FROM questions WHERE group_name=?1 AND student=?2 ORDER BY id DESC LIMIT 1",
+            params![group, student, at],
         )?;
         if let Some(old) = previous
             .first()
-            .filter(|r| r["kind"] == "确认批改" && r["status"] == "SENT")
+            .filter(|r| r["kind"] == "确认批改" && r["status"] == "SENT" && r["recent"] == 0)
         {
             let id = old["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
             put(tx, &format!("marks_confirmed:{id}"), &Value::Bool(true))?;

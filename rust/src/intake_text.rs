@@ -99,6 +99,14 @@ pub fn thanks_after_understanding(reading: &serde_json::Value, words: &str) -> b
         && CLOSING.is_match(words)
 }
 
+pub(crate) fn declines_explanation(words: &str) -> bool {
+    static DECLINE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:不用(?:再)?讲|不必讲|不需要讲|算了|(?:^|[\s，,。！!]|我|已经|学|都)会了)")
+            .unwrap()
+    });
+    DECLINE.is_match(words)
+}
+
 pub(crate) fn explicit_request(words: &str, previous: Option<&serde_json::Value>) -> bool {
     static POINT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:老师[，,\s]*)?(?:还有|也看看|再看看)?这(?:一)?(?:道|个)?题[。！!呀呢\s]*$")
@@ -200,7 +208,61 @@ pub fn question_numbers(text: &str) -> Result<BTreeSet<u32>, fancy_regex::Error>
             numbers.insert(n);
         }
     }
+    bare_chinese_numbers(text, &mut numbers);
     Ok(numbers)
+}
+
+fn bare_chinese_numbers(text: &str, numbers: &mut BTreeSet<u32>) {
+    static TOKEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("[零一二三四五六七八九十]+").unwrap());
+    static LIST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"{0}(?:\s*(?:(?:[、，,]\s*)?(?:还有|和|及)|[、，,到至-])\s*{0})*",
+            TOKEN.as_str()
+        ))
+        .unwrap()
+    });
+    static REQUEST: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:讲(?:讲|一下|解)?|看看|看一下|解释|说说)\s*$").unwrap());
+    static TENS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("^[一二三四五六七八九]?十[一二三四五六七八九]?$").unwrap());
+    for span in LIST.find_iter(text) {
+        let list = span.as_str();
+        let suffix = text[span.end()..].trim_start();
+        if suffix.starts_with(|c| "篇张道个页分段遍次点句行年月日天人".contains(c))
+            || !(REQUEST.is_match(&text[..span.start()]) || TOKEN.find_iter(list).nth(1).is_some())
+        {
+            continue;
+        }
+        let mut previous = None;
+        let mut end = 0;
+        for token in TOKEN.find_iter(list) {
+            let word = token.as_str();
+            let mut values = Vec::new();
+            if TENS.is_match(word) {
+                values.extend(chinese(word));
+            } else if !word.contains('十')
+                && word != "一一"
+                && word.chars().count().is_multiple_of(2)
+            {
+                let mut digits = word
+                    .chars()
+                    .map(|c| "零一二三四五六七八九".chars().position(|d| d == c).unwrap() as u32);
+                while let (Some(tens), Some(ones)) = (digits.next(), digits.next()) {
+                    values.push(tens * 10 + ones);
+                }
+            }
+            values.retain(|n| (1..=80).contains(n));
+            if matches!(list[end..token.start()].trim(), "到" | "至" | "-")
+                && let (Some(start), [last]) = (previous, values.as_slice())
+            {
+                numbers.extend(start..=*last);
+            }
+            previous = values.last().copied();
+            numbers.extend(values);
+            end = token.end();
+        }
+    }
 }
 
 pub fn quoted_text(text: &str) -> Result<bool, fancy_regex::Error> {

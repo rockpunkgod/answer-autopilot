@@ -5,7 +5,7 @@ use crate::{
     store::{Store, rows},
 };
 use chrono::{Local, SecondsFormat, TimeDelta, TimeZone};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -52,6 +52,42 @@ pub struct Evidence {
     pub own_ids: BTreeSet<i64>,
 }
 
+fn marking_reply_source(
+    db: &Connection,
+    row: &Value,
+    parts: &[Value],
+    names: &[String],
+) -> rusqlite::Result<Option<i64>> {
+    let mut has_words = false;
+    for p in parts.iter().filter(|p| p["role"] != "context") {
+        let words = p["student_text"].as_str().unwrap_or_else(|| s(&p["text"]));
+        if p["role"] != "student"
+            || p["kind"] != "text"
+            || crate::intake_text::declines_explanation(words)
+        {
+            return Ok(None);
+        }
+        has_words |= !words.trim().is_empty();
+    }
+    if !has_words {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT id FROM (SELECT id,kind FROM questions WHERE group_name=?1
+         AND student IN (SELECT value FROM json_each(?2)) AND status='SENT' AND id<?3
+         AND unixepoch(?4)-unixepoch(sent_at) BETWEEN 0 AND 3600
+         ORDER BY julianday(sent_at) DESC,id DESC LIMIT 1) WHERE kind IN ('请先批改','确认批改')",
+        params![
+            s(&row["group_name"]),
+            json!(names).to_string(),
+            row["id"].as_i64(),
+            s(&row["created_at"])
+        ],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 pub fn before_photo_reviews(
     store: &Store,
     row: &Value,
@@ -81,6 +117,7 @@ pub fn before_photo_reviews(
         .unwrap_or_else(Local::now);
     let since = (start - TimeDelta::hours(24)).to_rfc3339_opts(SecondsFormat::Secs, false);
     let names = crate::cursor::reader_roles::history_names(db, group, s(&row["student"]))?;
+    let marking_reply = marking_reply_source(db, row, &parts, &names)?;
     let mut history = rows(
         db,
         &format!(
@@ -92,7 +129,7 @@ pub fn before_photo_reviews(
     let mut own_ids = have.clone();
     own_ids.insert(id);
     let background = (makeup["background"] == true).then(|| makeup["source"].as_i64()).flatten();
-    for extra in linked.iter().copied().chain(background) {
+    for extra in linked.iter().copied().chain(background).chain(marking_reply) {
         if extra != id
             && !have.contains(&extra)
             && let Some(record) = rows(
@@ -189,6 +226,10 @@ pub fn before_photo_reviews(
     if let Some(source) = background {
         result.plan["cache_photo_makeup"] = true.into();
         result.plan["source_question_ids"] = json!([source]);
+    }
+    if let Some(source) = marking_reply {
+        result.plan["marking_reply_to"] = source.into();
+        result.own_ids.insert(source);
     }
     result.update_numbered_sources();
     Ok(result)

@@ -2032,6 +2032,24 @@
       "historical_ref": "AA-082 合成已发送、正在发送与部分发送的工单"
     },
     {
+      "case_id": "FS-TICKET-061",
+      "domain": "ticket",
+      "title": "请求中的中文逐位题号和范围可识别，点名题号直接讲解",
+      "reproducible_offline": true,
+      "suite": "regression_routing",
+      "test_name": "fs_ticket_061_named_questions_skip_marking",
+      "historical_ref": "AA-090 第636单，合成文字与未批改题图"
+    },
+    {
+      "case_id": "FS-TICKET-062",
+      "domain": "ticket",
+      "title": "批改提醒发出一小时内的文字答复沿用原题，明确取消按原意图处理",
+      "reproducible_offline": true,
+      "suite": "regression_routing",
+      "test_name": "fs_ticket_062_reply_to_marking_prompt",
+      "historical_ref": "AA-090 第637单，合成对话与工单时间窗"
+    },
+    {
       "case_id": "FS-INFRA-018",
       "domain": "infrastructure",
       "title": "补收候选、缩略图与提交限本机，拒绝客户端路径、缓存外文件和目录链接",

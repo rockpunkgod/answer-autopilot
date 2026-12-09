@@ -116,10 +116,12 @@ pub(super) fn read_words(
     }
     if truthy(&reading) {
         q["reading"] = reading.clone();
-        if confirms && reading["confirms"] == "yes" {
-            if merge(store, row, qid(src)?, time)? {
-                return Ok(true);
-            }
+        if confirms
+            && reading["confirms"] == "yes"
+            && q["context_plan"]["marking_reply_to"].is_null()
+            && merge(store, row, qid(src)?, time)?
+        {
+            return Ok(true);
         }
     }
     if !pending.is_empty() && photos && !confirms {

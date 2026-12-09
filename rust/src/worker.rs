@@ -336,6 +336,25 @@ pub fn begin(
     if reading::read_words(store, st, row, q, model, time)? {
         return Ok(IntakeOutcome::Stop);
     }
+    if let Some(source) = q["context_plan"]["marking_reply_to"].as_i64() {
+        let mut intent = json!({"category":1,"label":"新题","action":"PLAN","model":"rule",
+            "material_source_question_id":source,"marking_reply_to":source});
+        if q["reading"].is_object() {
+            q["reading"]["ack_only"] = false.into();
+            intent["reading"] = q["reading"].clone();
+        }
+        let tx = store
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("UPDATE questions SET intent_result=? WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",
+            params![intent.to_string(), id, revision])? == 0 {
+            return Ok(IntakeOutcome::Stop);
+        }
+        put(&tx, &format!("marks_confirmed:{id}"), &true.into())?;
+        tx.commit()?;
+        q["intent"] = intent;
+        return Ok(IntakeOutcome::Plan);
+    }
     let pointer_read_as_ack = pointer_source.is_some() && truthy(&q["reading"]["ack_only"]);
     if protected_request && q["reading"].is_object() {
         q["reading"]["ack_only"] = false.into();
