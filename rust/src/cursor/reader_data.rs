@@ -7,12 +7,15 @@ use super::{
 };
 use crate::{
     config::{Settings, truthy},
-    intake::{StudentMessage, record_student},
+    intake::{StudentMessage, record_student_in_batch, report_duplicates},
     store::rows,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 pub fn first_boundary(
     view: &[Value],
     history: &[Value],
@@ -103,6 +106,7 @@ pub fn ingest(
         }
     }
     let local = truthy(&st.values["local_intent_enabled"]);
+    let mut duplicates = BTreeMap::new();
     for (i, m) in view.iter().enumerate().skip(skip) {
         let side = s(m, "side");
         let kind = s(m, "kind");
@@ -155,7 +159,7 @@ pub fn ingest(
             json!({"sender":s(&reply_quote,"sender"),"text":s(&reply_quote,"text")}).to_string()
         });
         let mid = if role == "student" {
-            record_student(
+            record_student_in_batch(
                 db,
                 &StudentMessage {
                     group: g,
@@ -169,6 +173,7 @@ pub fn ingest(
                 local,
                 epoch,
                 at,
+                &mut duplicates,
             )?
             .1
         } else {
@@ -204,6 +209,7 @@ pub fn ingest(
             )?
         }
     }
+    report_duplicates(db, g, at, &duplicates)?;
     if first {
         db.execute("UPDATE groups SET initialized=1 WHERE name=?", [g])?;
         let act = if has_history {

@@ -126,6 +126,7 @@ fn fs_ticket_011_reminder_respects_visible_name_and_conflicting_quote() {
 #[test]
 fn fs_ticket_023_reminder_does_not_skip_quoted_latest_source() {
     let at = "2026-01-01T12:00:00+09:00";
+    let prior = "2026-01-01T11:59:00+09:00";
     let group = "合成班级";
     let student = "学生甲";
     let home = tempfile::tempdir().unwrap();
@@ -133,10 +134,10 @@ fn fs_ticket_023_reminder_does_not_skip_quoted_latest_source() {
     for quoted in [false, true] {
         let mut store = Store::open(Path::new(":memory:")).unwrap();
         store.connection().execute("INSERT INTO questions(id,group_name,student,status,reason,updated_at) VALUES(1,?,?,'IGNORED','致谢或结束',100)", params![group,student]).unwrap();
-        store.connection().execute("INSERT INTO messages(group_name,sender,side,role,kind,text,seen_at,question_id) VALUES(?,?,'left','student','text','请讲解第18题',?,1)",params![group,student,at]).unwrap();
+        store.connection().execute("INSERT INTO messages(group_name,sender,side,role,kind,text,seen_at,question_id) VALUES(?,?,'left','student','text','请讲解第18题',?,1)",params![group,student,prior]).unwrap();
         let source_quote =
             quoted.then(|| json!({"sender":"老师","text":"第21题的另一处讲解"}).to_string());
-        store.connection().execute("INSERT INTO messages(group_name,sender,side,role,kind,text,seen_at,question_id,quote) VALUES(?,?,'left','student','text','＠甲老师',?,1,?)",params![group,student,at,source_quote]).unwrap();
+        store.connection().execute("INSERT INTO messages(group_name,sender,side,role,kind,text,seen_at,question_id,quote) VALUES(?,?,'left','student','text','＠甲老师',?,1,?)",params![group,student,prior,source_quote]).unwrap();
         let reminder = json!({"side":"left","kind":"text","text":"＠甲老师","sender":student,"fingerprint":"甲老师"});
         reader_data::ingest(
             store.connection_mut(),

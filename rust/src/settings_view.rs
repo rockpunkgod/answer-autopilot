@@ -184,6 +184,7 @@ fn kv(db: &Connection, k: &str) -> Result<Option<Value>, String> {
 pub fn settings_view(settings: &Settings, db: &Connection, bundle: &Path) -> Result<Value, String> {
     let mut value = settings.public();
     value["duty_hours_hint"] = json!("全天收题，仅在作答时段内开始处理新题并调用 DeepSeek。时段外收到的题，到点后先回“收到”再讲解。留空表示全天作答，跨午夜可填 20:00-08:00。");
+    value["chat_size_hint"] = json!("按聊天区物理像素判断，宽或高低于下限都会提醒将企业微信窗口最大化，同一状态每小时最多提醒一次。");
     let home = &settings.home;
     let deepseek = key(home, "deepseek.key", "DEEPSEEK_API_KEY");
     let u2 = key(home, "u2.key", "UNISOUND_API_KEY");

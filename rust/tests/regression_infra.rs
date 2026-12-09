@@ -589,6 +589,133 @@ fn fs_infra_002_mail_alerts_redact_student_pii_and_suppress_hourly_duplicates() 
 }
 
 #[test]
+fn fs_infra_020_small_chat_window_alerts_and_recovers() {
+    use answer_autopilot::{cursor::window_size::observe, store::rows};
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = Settings::load(home.path());
+    let mut store = Store::open(&home.path().join("test.db")).unwrap();
+    assert_eq!(cfg.min_chat_size(), (1000, 700));
+    cfg.values["mail_notice_enabled"] = true.into();
+    cfg.values["mail_address"] = "ops@example.com".into();
+    cfg.values["mail_smtp_host"] = "smtp.example.com".into();
+    cfg.values["mail_smtp_port"] = 465.into();
+    fs::write(home.path().join("mail.key"), "synthetic-password").unwrap();
+    let base = 1_796_000_000.;
+    let mut sent = Vec::new();
+    let mut deliver = |_: &Settings, subject: &str, body: &str| {
+        sent.push((subject.to_owned(), body.to_owned()));
+        Ok(())
+    };
+    assert_eq!(
+        mail::tick(&cfg, store.connection_mut(), base, &mut deliver, "test").unwrap(),
+        0
+    );
+    let at = "2026-12-01T12:00:00+09:00";
+    for offset in [10., 20., 3609.] {
+        observe(
+            store.connection(),
+            (650, 832),
+            cfg.min_chat_size(),
+            at,
+            base + offset,
+        )
+        .unwrap();
+    }
+    let events = |db: &Connection| {
+        rows(
+            db,
+            "SELECT level,text FROM events WHERE text LIKE '企业微信窗口%' ORDER BY id",
+            [],
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        events(store.connection()),
+        vec![
+            json!({"level":"WARN","text":"企业微信窗口太小（聊天区 650×832），长消息会读不全，请把窗口最大化"})
+        ]
+    );
+    assert_eq!(
+        mail::tick(
+            &cfg,
+            store.connection_mut(),
+            base + 20.,
+            &mut deliver,
+            "test"
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        mail::tick(
+            &cfg,
+            store.connection_mut(),
+            base + 60.,
+            &mut deliver,
+            "test"
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].0.contains("企业微信窗口太小"));
+    assert!(sent[0].1.contains("最大化"));
+    observe(
+        store.connection(),
+        (650, 832),
+        cfg.min_chat_size(),
+        at,
+        base + 3610.,
+    )
+    .unwrap();
+    observe(
+        store.connection(),
+        (1550, 1024),
+        cfg.min_chat_size(),
+        at,
+        base + 3611.,
+    )
+    .unwrap();
+    observe(
+        store.connection(),
+        (1550, 1024),
+        cfg.min_chat_size(),
+        at,
+        base + 3612.,
+    )
+    .unwrap();
+    assert_eq!(
+        events(store.connection())
+            .iter()
+            .map(|e| e["level"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["WARN", "WARN", "INFO"]
+    );
+    let changes = json!({"min_chat_width":600,"min_chat_height":800});
+    cfg.save(changes.as_object().unwrap()).unwrap();
+    let cfg = Settings::load(home.path());
+    assert_eq!(cfg.min_chat_size(), (600, 800));
+    observe(
+        store.connection(),
+        (650, 832),
+        cfg.min_chat_size(),
+        at,
+        base + 3613.,
+    )
+    .unwrap();
+    assert_eq!(events(store.connection()).len(), 3);
+    observe(
+        store.connection(),
+        (650, 799),
+        cfg.min_chat_size(),
+        at,
+        base + 3614.,
+    )
+    .unwrap();
+    assert_eq!(events(store.connection()).last().unwrap()["level"], "WARN");
+}
+
+#[test]
 fn fs_infra_003_legacy_sqlite_migration_and_corrupt_config_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("autopilot.db");

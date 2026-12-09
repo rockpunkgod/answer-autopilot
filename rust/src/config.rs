@@ -292,6 +292,13 @@ pub(crate) fn coerce(name: &str, value: &Value) -> Result<Value, String> {
             }
             json!(n)
         }
+        "min_chat_width" | "min_chat_height" => {
+            let n = integer(value)?;
+            if !(1..=i64::from(u32::MAX)).contains(&n) {
+                return Err("聊天区尺寸下限必须为正整数".into());
+            }
+            json!(n)
+        }
         "max_attempts" | "web_port" => json!(integer(value)?),
         _ if DEFAULTS.get(name).is_some_and(Value::is_boolean) => {
             if !value.is_boolean() {
@@ -321,10 +328,12 @@ impl Settings {
                 }
                 let normalized = match name.as_str() {
                     "self_display_name" | "resync_after_hours" | "max_message_chars"
-                    | "paper_bank_mode" | "print_reader" => match coerce(&name, &v) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    },
+                    | "paper_bank_mode" | "print_reader" | "min_chat_width" | "min_chat_height" => {
+                        match coerce(&name, &v) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        }
+                    }
                     _ => v,
                 };
                 values.insert(name, normalized);
@@ -361,6 +370,13 @@ impl Settings {
         let mut public = self.values.clone();
         public.insert("data_dir".into(), json!(self.home));
         Value::Object(public)
+    }
+
+    pub fn min_chat_size(&self) -> (u32, u32) {
+        (
+            self.values["min_chat_width"].as_u64().unwrap_or(1000) as u32,
+            self.values["min_chat_height"].as_u64().unwrap_or(700) as u32,
+        )
     }
 
     pub fn save(&mut self, changes: &Map<String, Value>) -> Result<(), String> {

@@ -8,6 +8,7 @@ use crate::{
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Result, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 mod reminder;
@@ -182,11 +183,76 @@ pub fn record_student(
     now: f64,
     at: &str,
 ) -> Result<(i64, i64)> {
+    let mut duplicates = BTreeMap::new();
+    let result = record_student_in_batch(db, msg, local_intent, now, at, &mut duplicates)?;
+    report_duplicates(db, msg.group, at, &duplicates)?;
+    Ok(result)
+}
+
+pub(crate) fn record_student_in_batch(
+    db: &mut Connection,
+    msg: &StudentMessage<'_>,
+    local_intent: bool,
+    now: f64,
+    at: &str,
+    duplicates: &mut BTreeMap<i64, usize>,
+) -> Result<(i64, i64)> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A repeated row must not restart collection or enqueue another review.
+    tx.execute_batch("SAVEPOINT attach_student")?;
     let qid = attach(&tx, msg, local_intent, now, at)?;
+    let previous = rows(
+        &tx,
+        "SELECT text,image_path FROM messages WHERE question_id=? AND group_name=? AND sender=? AND role='student' AND kind=? AND seen_at=?",
+        params![qid, msg.group, msg.sender, msg.kind, at],
+    )?;
+    let duplicate = previous.iter().any(|p| match msg.kind {
+        "text" => p["text"]
+            .as_str()
+            .is_some_and(|s| s.trim() == msg.text.trim()),
+        "image" => msg
+            .image_path
+            .is_some_and(|path| !path.is_empty() && p["image_path"] == path),
+        _ => false,
+    });
+    if duplicate {
+        tx.execute_batch("ROLLBACK TO attach_student")?;
+    }
+    tx.execute_batch("RELEASE attach_student")?;
     let mid = record_part(&tx, msg, qid, at)?;
+    if duplicate {
+        tx.execute(
+            "UPDATE messages SET role='recalled',question_id=NULL WHERE id=?",
+            [mid],
+        )?;
+    }
     tx.commit()?;
+    if duplicate {
+        *duplicates.entry(qid).or_default() += 1;
+    }
     Ok((qid, mid))
+}
+
+pub(crate) fn report_duplicates(
+    db: &mut Connection,
+    group: &str,
+    at: &str,
+    duplicates: &BTreeMap<i64, usize>,
+) -> Result<()> {
+    if !duplicates.is_empty() {
+        let tx = db.transaction()?;
+        for (id, count) in duplicates {
+            event(
+                &tx,
+                at,
+                group,
+                *id,
+                &format!("同一次读入的重复消息已合并：{count} 条"),
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn record_part(tx: &Transaction<'_>, msg: &StudentMessage<'_>, qid: i64, at: &str) -> Result<i64> {

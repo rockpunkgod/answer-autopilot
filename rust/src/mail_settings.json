@@ -97,6 +97,11 @@
     },
     {
       "level": "警告",
+      "label": "企业微信窗口太小",
+      "side": "outside"
+    },
+    {
+      "level": "警告",
       "label": "逐题核对有待查项",
       "side": "ours"
     },

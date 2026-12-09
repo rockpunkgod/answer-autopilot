@@ -9,6 +9,176 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 #[test]
+fn fs_ticket_064_same_read_duplicate_messages_are_recalled() {
+    use answer_autopilot::{
+        config::Settings,
+        cursor::{
+            delivery::Result, read_anchor::Changes, reader_data, reader_roles::TeacherMemory,
+        },
+    };
+    struct Material;
+    impl reader_data::Material for Material {
+        fn photo(
+            &mut self,
+            _: &rusqlite::Connection,
+            _: usize,
+        ) -> Result<(String, Option<String>)> {
+            Ok((
+                "synthetic OCR".into(),
+                Some("synthetic-original.png".into()),
+            ))
+        }
+        fn save_thumb(&mut self, _: usize, _: i64) {}
+        fn teacher_ack(&mut self, _: &str) -> Option<bool> {
+            None
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = Settings::load(home.path());
+    settings.values["local_intent_enabled"] = false.into();
+    let mut store = Store::open(home.path().join("test.db").as_path()).unwrap();
+    let db = store.connection_mut();
+    let group = "合成组";
+    let text = |words: &str| json!({"side":"left","kind":"text","sender":"甲同学","text":words,"fingerprint":words});
+    let image = |fp: &str| json!({"side":"left","kind":"image","sender":"甲同学","fingerprint":fp});
+    let mut memory = TeacherMemory::default();
+    let mut changes = Changes::default();
+    let at = "2026-01-06T12:00:00+09:00";
+    let view = [
+        text("33,34"),
+        text(" 33,34 "),
+        text("33,34"),
+        image("one"),
+        image("two"),
+    ];
+    reader_data::ingest(
+        db,
+        &mut memory,
+        &settings,
+        group,
+        &view,
+        false,
+        at,
+        100.,
+        &mut Material,
+        &mut changes,
+    )
+    .unwrap();
+    let messages = rows(
+        db,
+        "SELECT id,kind,role,question_id FROM messages ORDER BY id",
+        [],
+    )
+    .unwrap();
+    let id = messages[0]["question_id"].as_i64().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|p| p["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["student", "recalled", "recalled", "student", "recalled"]
+    );
+    for p in messages.iter().filter(|p| p["role"] == "recalled") {
+        assert!(p["question_id"].is_null());
+    }
+    assert_eq!(messages[3]["question_id"], id);
+    let events = rows(
+        db,
+        "SELECT text,level FROM events WHERE text LIKE '同一次读入的重复消息已合并：%'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        events,
+        vec![json!({"text":"同一次读入的重复消息已合并：3 条","level":"INFO"})]
+    );
+    // Genuine repetition in a later read remains part of the same question.
+    reader_data::ingest(
+        db,
+        &mut memory,
+        &settings,
+        group,
+        &[text("33,34"), image("three")],
+        false,
+        "2026-01-06T12:01:00+09:00",
+        160.,
+        &mut Material,
+        &mut changes,
+    )
+    .unwrap();
+    assert_eq!(
+        rows(db, "SELECT id FROM messages WHERE question_id=?", [id])
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(rows(db, "SELECT id FROM questions", []).unwrap().len(), 1);
+
+    // A duplicate cannot invalidate an already claimed revision or queue an intent review.
+    db.execute(
+        "UPDATE questions SET status='CLASSIFYING',updated_at=160 WHERE id=?",
+        [id],
+    )
+    .unwrap();
+    let (duplicate_ticket, duplicate_message) = record_student(
+        db,
+        &msg(group, "甲同学", "text", "33,34"),
+        true,
+        161.,
+        "2026-01-06T12:01:00+09:00",
+    )
+    .unwrap();
+    assert_eq!(duplicate_ticket, id);
+    assert_eq!(
+        rows(
+            db,
+            "SELECT status,updated_at FROM questions WHERE id=?",
+            [id]
+        )
+        .unwrap(),
+        vec![json!({"status":"CLASSIFYING","updated_at":160.0})]
+    );
+    assert_eq!(
+        rows(
+            db,
+            "SELECT role,question_id FROM messages WHERE id=?",
+            [duplicate_message]
+        )
+        .unwrap(),
+        vec![json!({"role":"recalled","question_id":null})]
+    );
+    assert!(
+        rows(
+            db,
+            "SELECT key FROM kv WHERE key=?",
+            [format!("review:{id}")]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    for (g, sender) in [(group, "乙同学"), ("另一合成组", "甲同学")] {
+        let (other, part) = record_student(
+            db,
+            &msg(g, sender, "text", "33,34"),
+            false,
+            161.,
+            "2026-01-06T12:01:00+09:00",
+        )
+        .unwrap();
+        assert_ne!(other, id);
+        assert_eq!(
+            rows(
+                db,
+                "SELECT role,question_id FROM messages WHERE id=?",
+                [part]
+            )
+            .unwrap(),
+            vec![json!({"role":"student","question_id":other})]
+        );
+    }
+}
+
+#[test]
 fn fs_ticket_006_verified_reply_preserves_choice_disputes_and_questions() {
     struct RecordedIntent(usize);
     impl LocalModel for RecordedIntent {

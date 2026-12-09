@@ -36,3 +36,4 @@ pub mod sidebar;
 pub mod state;
 #[cfg(windows)]
 pub mod wecom;
+pub mod window_size;

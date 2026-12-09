@@ -68,6 +68,8 @@
   "image_lookback_hours": 72.0,
   "history_recovery_pages": 120,
   "resync_after_hours": 3.0,
+  "min_chat_width": 1000,
+  "min_chat_height": 700,
   "read_cursor_mode": "shadow",
   "max_message_chars": 1500,
   "segment_interval_seconds": 2.0,

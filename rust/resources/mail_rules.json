@@ -221,6 +221,17 @@
       "fix": "把这张图存成识别回放样本，改 images.py 的转正 / 分栏 / 识别"
     },
     {
+      "code": "chat_window_small",
+      "level": "WARN",
+      "label": "企业微信窗口太小",
+      "pattern": "企业微信窗口太小",
+      "side": "outside",
+      "where": "读群截图的聊天区尺寸",
+      "causes": "企业微信窗口缩小，长消息可能超出聊天区",
+      "check": "查看企业微信当前窗口大小",
+      "fix": "最大化企业微信窗口"
+    },
+    {
       "code": "summary_check",
       "level": "WARN",
       "label": "逐题核对有待查项",

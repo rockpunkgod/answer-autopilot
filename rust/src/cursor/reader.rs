@@ -169,6 +169,7 @@ impl Reader {
         stop: &AtomicBool,
     ) -> Result<()> {
         cancelled(stop)?;
+        nav.chat_minimum = Some(st.min_chat_size());
         let key = format!("unread:{g}");
         let mut unread = ledger::kv(db, &key)?.unwrap_or_else(|| json!({}));
         if truthy(&unread) && !truthy(&unread["opened"]) {
@@ -391,6 +392,7 @@ impl Reader {
         q: &Value,
         stop: &AtomicBool,
     ) -> Result<()> {
+        nav.chat_minimum = Some(st.min_chat_size());
         let g = s(q, "group_name");
         let student = s(q, "student");
         let id = q["id"].as_i64();

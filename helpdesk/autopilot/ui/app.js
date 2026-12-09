@@ -526,6 +526,8 @@ const FIELDS = [
     ['image_lookback_hours', '原图查找范围（小时）', 'number', ''],
     ['read_cursor_mode', '已读位置', 'cursor', '默认并跑，仍按原算法读取。完成真实案例回放和测试群验收后再切换。'],
     ['history_recovery_pages', '原算法最多回查（屏）', 'number', '先查 15、30 屏，仍未找到时按此上限回查。多证据模式最多回查 15 屏。'],
+    ['min_chat_width', '聊天区最小宽度（像素）', 'number', '低于此宽度时提醒将企业微信窗口最大化，默认 1000。'],
+    ['min_chat_height', '聊天区最小高度（像素）', 'number', '低于此高度时提醒将企业微信窗口最大化，默认 700。'],
     ['resync_after_hours', '超过多久不再往回翻（小时）', 'number', '上次读到的消息早于这么久（比如群关过一阵），就不往回翻，按当前画面重新同步：只处理最后一次老师回复之后的学生消息。默认 3；填 0 则总是往回翻。'],
     ['skill_root', '课程 Skill 目录', 'text', 'ANSWER 仓库目录；找不到时用程序内置的副本'],
   ]],
@@ -538,6 +540,7 @@ pages.settings = {
     const onComputer = ['127.0.0.1', 'localhost'].includes(location.hostname);
     const hasArchiveDirectory = Boolean(s.archive_repo_dir?.trim());
     const field = ([key, label, type, hint]) => {
+      if (key === 'min_chat_width' || key === 'min_chat_height') hint += s.chat_size_hint || '';
       let control;
       if (type === 'cursor') control = `<select class="select" data-key="${key}">${[['legacy','原算法'],['shadow','原算法＋并跑报告'],['active','多证据定位']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'printreader') control = `<select class="select" data-key="${key}">${[['youdao','有道去手写'],['joint','U2 + 本机核对阅读原卷（试用）'],['assisted','有道 + 本机补查'],['local','本机视觉模型']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;

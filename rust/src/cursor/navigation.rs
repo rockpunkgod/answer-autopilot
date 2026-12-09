@@ -132,6 +132,7 @@ pub struct NativeNavigation {
     pub db_path: Option<PathBuf>,
     pub heartbeat: Option<Box<dyn FnMut() + Send>>,
     pub ack_text: String,
+    pub chat_minimum: Option<(u32, u32)>,
     last_verified: Option<(String, Layout, Arc<RgbImage>)>,
     notch: HashMap<String, (f64, bool)>,
     tall_failures: HashMap<(String, String), u8>,
@@ -149,6 +150,7 @@ impl NativeNavigation {
             db_path: db,
             heartbeat: None,
             ack_text: "收到".into(),
+            chat_minimum: None,
             last_verified: None,
             notch: HashMap::new(),
             tall_failures: HashMap::new(),
@@ -199,6 +201,24 @@ impl NativeNavigation {
             return Err(viewport(&format!("GROUP_CHANGED_WHILE_READING:{shown}")));
         }
         let bitmap = Arc::new(chat::frame_crop(&frame.pixels, v.layout.chat)?);
+        if let (Some(minimum), Some(path)) = (self.chat_minimum, &self.db_path) {
+            let result = (|| -> Result<()> {
+                let db =
+                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                db.busy_timeout(Duration::from_millis(100))?;
+                let at = Local::now();
+                super::window_size::observe(
+                    &db,
+                    bitmap.dimensions(),
+                    minimum,
+                    &at.to_rfc3339(),
+                    at.timestamp_millis() as f64 / 1000.,
+                )
+            })();
+            if let Err(e) = result {
+                eprintln!("记录聊天区尺寸提醒失败：{e}");
+            }
+        }
         self.last_verified = Some((group.to_owned(), v.layout, bitmap.clone()));
         Ok(Screen {
             frame,

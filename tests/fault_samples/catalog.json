@@ -2050,6 +2050,24 @@
       "historical_ref": "AA-090 第637单，合成对话与工单时间窗"
     },
     {
+      "case_id": "FS-TICKET-064",
+      "domain": "ticket",
+      "title": "同次读入的重复文字和同原图只保留首条，跨次重发保留",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_064_same_read_duplicate_messages_are_recalled",
+      "historical_ref": "AA-092 第643单，合成消息与原图路径"
+    },
+    {
+      "case_id": "FS-INFRA-020",
+      "domain": "infrastructure",
+      "title": "聊天区不足设置下限时告警并限频，恢复记录信息",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_020_small_chat_window_alerts_and_recovers",
+      "historical_ref": "AA-093 合成聊天区尺寸与邮件替身"
+    },
+    {
       "case_id": "FS-INFRA-018",
       "domain": "infrastructure",
       "title": "补收候选、缩略图与提交限本机，拒绝客户端路径、缓存外文件和目录链接",

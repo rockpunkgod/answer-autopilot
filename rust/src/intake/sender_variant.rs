@@ -26,11 +26,13 @@ pub(super) fn collecting_ticket(
 ) -> Result<Option<i64>> {
     // All bubbles from one reader pass share seen_at. Inspect the last group row
     // before filtering by sender or ticket, so an intervening bubble breaks the match.
+    // Same-pass recalled duplicates are removed from intake and must not break adjacency.
     let previous: Option<(i64, String)> = tx
         .query_row(
             "SELECT q.id,q.student FROM (
              SELECT sender,side,role,seen_at,question_id FROM messages
-             WHERE group_name=?1 ORDER BY id DESC LIMIT 1
+             WHERE group_name=?1 AND (role IS NOT 'recalled' OR seen_at IS NOT ?3)
+             ORDER BY id DESC LIMIT 1
          ) m JOIN questions q ON q.id=m.question_id
          WHERE m.side='left' AND m.role='student' AND m.seen_at=?3 AND ?3<>''
            AND q.group_name=?1 AND q.status='COLLECTING' AND q.student<>?2
