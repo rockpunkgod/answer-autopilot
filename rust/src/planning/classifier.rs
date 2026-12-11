@@ -42,6 +42,30 @@ fn named_targets(tasks: &[Value]) -> Result<String, String> {
 fn batch(scope: &str) -> bool {
     matches!(scope, "all_batch" | "remaining_batch")
 }
+
+fn unscoped_photo_request(q: &Value) -> bool {
+    static SUBSET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[一二两俩三四五六七八九十几\d]\s*[个道题空处]|[这那]\s*[道题空几两俩]|[圈划勾标]|红笔|打叉")
+            .unwrap()
+    });
+    let mut current = items(&q["parts"]).iter().filter(|p| {
+        (p["role"].is_null() || p["role"] == "student")
+            && (p["question_id"].is_null() || p["question_id"] == q["id"])
+    });
+    current.clone().any(|p| p["kind"] == "image")
+        && !current.any(|p| {
+            if p["kind"] != "text" {
+                return false;
+            }
+            // Resolved quote replies carry the student's own words separately.
+            if let Some(words) = p["student_text"].as_str() {
+                return SUBSET.is_match(words);
+            }
+            let words = s(&p["text"]);
+            !truthy(&p["quoted"]) && !quoted_text(words).unwrap_or(true) && SUBSET.is_match(words)
+        })
+}
+
 fn parse_raw(raw: &str) -> (Value, String) {
     if let Ok(v) = serde_json::from_str::<Value>(raw) {
         return (v, raw.to_string());
@@ -220,13 +244,32 @@ impl Planner<'_> {
     pub fn classify(
         &mut self,
         q: &Value,
+        chat: impl FnMut(&[Value], u64, Option<&str>) -> Result<String, String>,
+    ) -> Result<Value, String> {
+        Self::classify_catalog(
+            q,
+            self.order,
+            self.verified,
+            self.cloze,
+            Some(self.ocr),
+            chat,
+        )
+    }
+
+    /// Plan from catalogue text and grading, supplementing the text when OCR is available.
+    pub fn classify_catalog(
+        q: &Value,
+        order: &PlanningOrder,
+        verified: &Value,
+        cloze: &Value,
+        mut ocr: Option<&mut PageOcr>,
         mut chat: impl FnMut(&[Value], u64, Option<&str>) -> Result<String, String>,
     ) -> Result<Value, String> {
         let bound = crate::worker::requested_material::scope(q);
         let q = bound.as_ref().unwrap_or(q);
         if let Some(plan) = local_intent::corrected_choice_plan(q)
             .or_else(|| checked_papers::wrong_batches::plan(q))
-            .or_else(|| checked_papers::photo_only_plan(self.verified, q))
+            .or_else(|| checked_papers::photo_only_plan(verified, q))
         {
             return Ok(plan);
         }
@@ -247,21 +290,21 @@ impl Planner<'_> {
                 "{context}\n本次学生消息（含 ID）：{}",
                 q["intent"]["requested_material"]["materials"]
             ),
-            None => materials::material(q, Some(self.order), self.verified)
-                .map_err(|e| e.to_string())?,
+            None => materials::material(q, Some(order), verified).map_err(|e| e.to_string())?,
         };
         let scan = if !truthy(&read["writing"])
             && !truthy(&q["resend"])
             && photo_pointer::has_pointer(q)
+            && let Some(engine) = ocr.as_deref_mut()
         {
-            let scan = photo_pointer::read(q, self.ocr);
+            let scan = photo_pointer::read(q, engine);
             photo_pointer::add_notes(q, &scan, &mut material);
             scan
         } else {
             photo_pointer::Scan::default()
         };
         let points = &scan.points;
-        let ink = ink_notes(&current_photos, self.cloze, &BTreeSet::new());
+        let ink = ink_notes(&current_photos, cloze, &BTreeSet::new());
         if !ink.is_empty() {
             material.push('\n');
             material.push_str(&ink)
@@ -288,7 +331,10 @@ impl Planner<'_> {
                     .join("\n"),
             );
         }
-        if !current_photos.is_empty() && !truthy(&read["writing"]) {
+        if !current_photos.is_empty()
+            && !truthy(&read["writing"])
+            && let Some(engine) = ocr
+        {
             let w = parts
                 .iter()
                 .filter(|p| p["kind"] == "text" && p["role"] != "context")
@@ -300,7 +346,7 @@ impl Planner<'_> {
                 .map(|v| *v as i32)
                 .collect::<HashSet<_>>();
             let extra = reading_print::supplement(
-                self.ocr,
+                engine,
                 &current_photos,
                 &wanted,
                 items(&q["cleaned_images"]),
@@ -386,12 +432,31 @@ impl Planner<'_> {
         let individually_located = can_scope && photo_pointer::individual_requests(q, points);
         let clarifying = can_scope && scan.needs_number(q);
         let pointer_source = q["intent"]["material_source_question_id"].as_i64();
+        let review_ungraded_batch = read["find_wrong"] == true
+            && items(&read["explain"]).is_empty()
+            && read["writing"] != true
+            && is_objective(kind)
+            && !truthy(resend)
+            && pointer_source.is_none()
+            && !clarifying
+            && !individually_located
+            && unscoped_photo_request(q)
+            && crate::brain::marking::wrong_numbers(q, &Value::Null, "", None).is_empty();
         if pointer_source.is_some() || clarifying || individually_located && batch(scope) {
             scope = "specific";
+        } else if review_ungraded_batch {
+            scope = "all_batch";
         }
         if batch(scope) {
             messages.push(json!({"role":"assistant","content":initial}));
-            messages.push(json!({"role":"user","content":REVIEW}));
+            let review = if review_ungraded_batch {
+                format!(
+                    "{REVIEW}\n没判出错题，按整批讲。请在各篇任务的 focus 中要求逐题核对学生所写答案和正确答案，扣除学生明确已懂的题。"
+                )
+            } else {
+                REVIEW.to_owned()
+            };
+            messages.push(json!({"role":"user","content":review}));
             let revised: Value =
                 serde_json::from_str(&chat(&messages, 180, Some("batch_plan_review"))?)
                     .map_err(|e| e.to_string())?;
@@ -601,7 +666,7 @@ impl Planner<'_> {
             .map(|t| printed_choices::bind_gap_options(q, t))
             .collect();
         if !batch(scope) && !truthy(resend) {
-            let revised = photo::respect_numbered_questions(q, &tasks, self.verified);
+            let revised = photo::respect_numbered_questions(q, &tasks, verified);
             if revised != tasks {
                 tasks = revised;
                 target = named_targets(&tasks)?;
@@ -637,6 +702,8 @@ impl Planner<'_> {
             || v.get("needs_answer").is_none_or(truthy);
         let reason = if clarifying {
             "照片上有多道题，请学生补充所指题号".to_owned()
+        } else if review_ungraded_batch {
+            "学生未点题号，没判出错题，按整批讲".to_owned()
         } else {
             field(&v["reason"], "")
         };

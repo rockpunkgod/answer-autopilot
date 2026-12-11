@@ -2087,6 +2087,16 @@
       "historical_ref": "AA-096 第687单，合成消息、缩略图 OCR 与原图路径"
     },
     {
+      "case_id": "FS-TICKET-066",
+      "domain": "ticket",
+      "title": "本次发客观题照片笼统找错且无已确认错题时整批复核，点选部分题、问方法或仅引历史材料时保留原范围",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_066_review_whole_batch_without_confirmed_wrong_numbers",
+      "historical_ref": "AA-098，合成卷页、批改记录和两轮规划回复"
+    },
+    {
       "case_id": "FS-INFRA-020",
       "domain": "infrastructure",
       "title": "聊天区不足设置下限时告警并限频，恢复记录信息",

@@ -10,6 +10,149 @@ use std::time::Duration;
 
 #[cfg(feature = "native-ocr")]
 #[test]
+fn fs_ticket_066_review_whole_batch_without_confirmed_wrong_numbers() {
+    use answer_autopilot::{model_prompts::PlanningOrder, planning::classifier::Planner};
+
+    let pages = [
+        json!({"kind":"image","role":"student","question_id":7,"id":10,"image_number":1,"text":"C. A garden. 28. Why? 29. How?"}),
+        json!({"kind":"image","role":"student","question_id":7,"id":11,"image_number":2,"text":"D. A bridge. 32. Where? 33. When?"}),
+    ];
+    let base = json!({"id":7,"reading":{"find_wrong":true,"explain":[],"writing":false},
+        "image_catalog":pages,"parts":[pages[0],pages[1],{"id":12,"kind":"text","role":"student","text":"请帮我看看卷子"}],
+        "grading":{"images":[{"status":"GRADED","image":1,"materials":[{"items":[{"number":28,"mark":"对"}]}]}]}});
+    let review_tasks = json!([
+        {"type":"阅读理解","material":"C","targets":"28,29","images":[1]},
+        {"type":"阅读理解","material":"D","targets":"32,33","images":[2]}
+    ]);
+    let check = |q: &Value, kind: &str, expect_review: bool| {
+        let initial = json!({"scope":"specific","type":kind,"source_question_ids":[7],
+            "tasks":[{"type":kind,"material":"C","targets":"28,29","images":[1]}]});
+        let mut calls = Vec::new();
+        let plan = Planner::classify_catalog(
+            q,
+            &PlanningOrder::default(),
+            &Value::Null,
+            &Value::Null,
+            None,
+            |messages, _, purpose| {
+                calls.push(purpose.map(str::to_owned));
+                match purpose {
+                    None => Ok(initial.to_string()),
+                    Some("batch_plan_review") => {
+                        let first_response = messages[2]["content"].as_str().unwrap();
+                        assert_eq!(serde_json::from_str::<Value>(first_response).unwrap(), initial);
+                        assert!(messages[3]["content"].as_str().unwrap().contains("逐题核对"));
+                        Ok(json!({"tasks":review_tasks,"source_question_ids":[7],"coverage":[{"image":1},{"image":2}]}).to_string())
+                    }
+                    _ => panic!("unexpected purpose {purpose:?}"),
+                }
+            },
+        )
+        .unwrap();
+        if expect_review {
+            assert_eq!(calls, [None, Some("batch_plan_review".to_owned())]);
+            assert_eq!(plan["context_plan"]["scope"], "all_batch");
+            assert_eq!(plan["tasks"][0]["images"], json!([1]));
+            assert_eq!(plan["tasks"][1]["images"], json!([2]));
+            assert_eq!(plan["tasks"][1]["targets"], "32,33");
+            assert!(plan["reason"].as_str().unwrap().contains("没判出错题"));
+        } else {
+            assert_eq!(calls, [None]);
+            assert_eq!(plan["context_plan"]["scope"], "specific");
+        }
+        plan
+    };
+    check(&base, "阅读理解", true);
+    for (words, kind, expected) in [
+        ("帮我看看呗", "阅读理解", true),
+        ("刚考完试帮我看看", "七选五", true),
+        ("看看哪里错了", "完形填空", true),
+        ("看看哪里错了", "语法填空", true),
+        ("老师看一眼错的两个题", "阅读理解", false),
+        ("老师能看一下这两道错题吗", "阅读理解", false),
+        ("老师红笔圈出来的题怎么快速定位?", "阅读理解", false),
+        ("这题怎么定位", "阅读理解", false),
+        (
+            "我选错的原因都是没读懂对应句子，应该怎么避免",
+            "客观题方法",
+            false,
+        ),
+    ] {
+        let mut q = base.clone();
+        q["parts"][2]["text"] = words.into();
+        check(&q, kind, expected);
+    }
+    let mut history_only = base.clone();
+    history_only["parts"] = json!([{"kind":"text","role":"student","text":"这个B篇全错"}]);
+    for page in history_only["image_catalog"].as_array_mut().unwrap() {
+        page["question_id"] = 6.into();
+    }
+    check(&history_only, "阅读理解", false);
+    for role in ["context", "record"] {
+        let mut q = history_only.clone();
+        let mut old_page = pages[0].clone();
+        old_page["role"] = role.into();
+        q["parts"].as_array_mut().unwrap().push(old_page);
+        check(&q, "阅读理解", false);
+    }
+    let mut quoted = base.clone();
+    quoted["parts"][2]["text"] = "帮我看看呗\n引用原文：请讲圈出的两道题".into();
+    quoted["parts"][2]["student_text"] = "帮我看看呗".into();
+    quoted["parts"][2]["quoted"] = json!({"text":"请讲圈出的两道题"});
+    for role in ["context", "record"] {
+        quoted["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind":"text","role":role,"text":"看一下这两道错题"}));
+    }
+    check(&quoted, "阅读理解", true);
+    quoted["parts"][2]["student_text"] = "请讲圈出的题".into();
+    check(&quoted, "阅读理解", false);
+    let mut marked = base.clone();
+    marked["grading"]["images"][0]["materials"][0]["items"][0]["mark"] = "错".into();
+    check(&marked, "阅读理解", false);
+    // An explicit verification overrides raw marks, including when it clears all of them.
+    marked["grading"]["images"][0]["materials"][0]["verified_wrong"] = json!([]);
+    check(&marked, "阅读理解", true);
+    let mut verified = base.clone();
+    verified["grading"]["images"][0]["materials"][0]["verified_wrong"] = json!([29]);
+    verified["grading"]["status"] = "PARTIAL".into();
+    check(&verified, "阅读理解", false);
+    for grading in [
+        Value::Null,
+        json!({"status":"FAILED"}),
+        json!({"status":"PARTIAL","images":[{"status":"GRADED","mark_warnings":["未归入篇目的批改：29"]}]}),
+    ] {
+        let mut q = base.clone();
+        q["grading"] = grading;
+        check(&q, "阅读理解", true);
+    }
+    let mut skipped = base.clone();
+    skipped["reading"]["skip"] = json!([29]);
+    let plan = check(&skipped, "阅读理解", true);
+    assert_eq!(plan["tasks"][0]["targets"], "28");
+    for (key, value) in [
+        ("find_wrong", json!(false)),
+        ("explain", json!([28])),
+        ("writing", json!(true)),
+    ] {
+        let mut q = base.clone();
+        q["reading"][key] = value;
+        check(&q, "阅读理解", false);
+    }
+    check(&base, "读后续写", false);
+    for (key, value) in [
+        ("resend", json!({"numbers":[28]})),
+        ("intent", json!({"material_source_question_id":7})),
+    ] {
+        let mut q = base.clone();
+        q[key] = value;
+        check(&q, "阅读理解", false);
+    }
+}
+
+#[cfg(feature = "native-ocr")]
+#[test]
 fn fs_ticket_063_replay_passage_cases() {
     use answer_autopilot::planning::classifier::passage_pages::attach;
 
