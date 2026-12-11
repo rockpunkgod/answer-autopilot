@@ -8,6 +8,154 @@ use answer_autopilot::{
 };
 use serde_json::json;
 
+#[cfg(feature = "native-ocr")]
+#[test]
+fn fs_vision_039_reading_question_continues_on_next_photo() {
+    use answer_autopilot::{model_prompts::PlanningOrder, planning::classifier::Planner};
+    use serde_json::Value;
+
+    const STEM: &str = "Why does the guide recommend a short walk?";
+    const AB: &str = "A. It helps visitors relax.\nB. It saves time.";
+    const CD: &str = "C. It avoids steep steps.\nD. It offers a better view.";
+    const NEXT: &str = "C 31. Which title best fits this text? A. A Quiet WalkB. A Busy Day";
+    let fixture = |stem: &str, top: &str, graded: bool| {
+        let first =
+            format!("C. The entrance was closed.\nD The old path was narrow.\n{stem}\n{AB}\n4");
+        let second = format!("合成市高三英语试卷\nC\n{top}");
+        let pages = [
+            json!({"kind":"image","role":"student","question_id":7,"id":11,"image_number":1,"text":first}),
+            json!({"kind":"image","role":"student","question_id":7,"id":12,"image_number":2,"text":second}),
+        ];
+        let mut q = json!({"id":7,"image_catalog":pages,"parts":[pages[0],pages[1],
+            {"kind":"text","role":"student","text":"老师，请讲讲这篇。","id":13}]});
+        if graded {
+            q["grading"] = json!({"images":[{"image":1,"message_id":11,"materials":[{
+                "type":"阅读理解","items":[{"number":"30","before":"Why does the guide",
+                "after":"recommend a short walk?"}]}]}]});
+        }
+        q
+    };
+    let classify = |q: &Value, kind: &str, focus: &str| {
+        let proposed = json!({"type":kind,"targets":"28-31","context_missing":true,"scope":"specific",
+            "tasks":[{"type":kind,"material":"C篇","targets":"28-31","images":[1,2],"focus":focus}]});
+        Planner::classify_catalog(
+            q,
+            &PlanningOrder::default(),
+            &Value::Null,
+            &Value::Null,
+            None,
+            |_, _, _| Ok(proposed.to_string()),
+        )
+        .unwrap()
+    };
+    let check = |kind: &str, focus: &str, stem: &str, top: &str, graded: bool| {
+        classify(&fixture(stem, top, graded), kind, focus)
+    };
+    let focus = "【缺题目页：30】讲错因";
+    let top = format!("{CD}\n{NEXT}");
+    let expected = format!("{STEM}\n{AB}\n{CD}");
+    for (stem, graded) in [
+        ("".into(), true),
+        (format!("30. {STEM}"), false),
+        (
+            "28. What did the guide see?\nC. A bird.\nD. A deer.".into(),
+            true,
+        ),
+    ] {
+        let plan = check("阅读理解", focus, &stem, &top, graded);
+        let task = &plan["tasks"][0];
+        assert_eq!(task["focus"], "【无需补题目页】讲错因", "{plan}");
+        assert_eq!(plan["context_missing"], false);
+        assert_eq!(task["recovered"]["30"]["sentence"], expected);
+    }
+    let partial = check("阅读理解", "【缺题目页：29、30】讲错因", "", &top, true);
+    assert_eq!(partial["tasks"][0]["focus"], "【缺题目页：29】讲错因");
+    assert_eq!(partial["context_missing"], true);
+    let last = check("阅读理解", focus, "", CD, true);
+    assert_eq!(last["tasks"][0]["recovered"]["30"]["sentence"], expected);
+    let other_stem = check(
+        "阅读理解",
+        focus,
+        "29. What caused the path to close?",
+        &top,
+        true,
+    );
+    assert_eq!(other_stem["tasks"][0]["focus"], focus);
+    let base = fixture("", &top, true);
+    let split = |q: &Value| {
+        answer_vision::reading_print::split_question(
+            &q["image_catalog"][0],
+            &q["image_catalog"][1],
+            &q["grading"],
+            30,
+        )
+    };
+    assert_eq!(split(&base).as_deref(), Some(expected.as_str()));
+
+    // Keep the complete option bank and vary only the evidence for its ownership.
+    let mut other_batch = base.clone();
+    other_batch["image_catalog"][1]["question_id"] = json!(8);
+    other_batch["parts"][1]["question_id"] = json!(8);
+    let mut two_words = base.clone();
+    two_words["grading"]["images"][0]["materials"][0]["items"][0]["before"] = json!("Why");
+    two_words["grading"]["images"][0]["materials"][0]["items"][0]["after"] = json!("walk");
+    let mut one_word = two_words.clone();
+    one_word["grading"]["images"][0]["materials"][0]["items"][0]["after"] = json!("");
+    for (name, q) in [
+        ("different batch", other_batch),
+        (
+            "skipped next number",
+            fixture("", &format!("{CD}\n32. What is the main idea?"), true),
+        ),
+        (
+            "restarted numbering",
+            fixture("", &format!("{CD}\n1. What is the main idea?"), true),
+        ),
+        (
+            "previous number exceeds target",
+            fixture(
+                "32. What did the guide see?\nC. A bird.\nD. A deer.",
+                &top,
+                true,
+            ),
+        ),
+        ("two-word U2 stem", two_words),
+        ("one-word U2 stem", one_word),
+    ] {
+        assert!(split(&q).is_none(), "{name}");
+        let plan = classify(&q, "阅读理解", focus);
+        assert_eq!(plan["tasks"][0]["focus"], focus, "{name}: {plan}");
+        assert_eq!(plan["context_missing"], true, "{name}: {plan}");
+        assert!(plan["tasks"][0].get("recovered").is_none(), "{name}");
+    }
+    for (kind, lines, graded) in [
+        (
+            "阅读理解",
+            format!("C. It avoids steep steps.\n{NEXT}"),
+            true,
+        ),
+        (
+            "阅读理解",
+            format!("1. What did the artist see?\n{CD}\n{NEXT}"),
+            true,
+        ),
+        (
+            "阅读理解",
+            "C. It avoids steep steps. 31. What is next?\nD. Another question's choice.".to_owned(),
+            true,
+        ),
+        ("阅读理解", top.clone(), false),
+        ("七选五", top.clone(), true),
+        ("完形填空", top, true),
+    ] {
+        let plan = check(kind, focus, "", &lines, graded);
+        assert_eq!(plan["tasks"][0]["type"], kind);
+        assert_eq!(plan["tasks"][0]["focus"], focus);
+        assert_eq!(plan["context_missing"], true);
+        assert!(plan["tasks"][0].get("recovered").is_none());
+    }
+}
+
 #[test]
 fn fs_vision_001_embedded_verified_papers_and_reading_transcripts_integrity() {
     assert!(

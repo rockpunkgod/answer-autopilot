@@ -453,12 +453,12 @@ impl State {
         in_answer_window: bool,
         stop: &AtomicBool,
     ) -> Result<f64> {
+        self.reader.scan(db, &mut ui.desktop, st)?;
         let time = epoch();
         if time - self.last_deadline >= 30. {
             self.last_deadline = time;
             watch_deadlines(db, st, time)?;
         }
-        self.reader.scan(db, &mut ui.desktop, st)?;
         let ready = self.reader.ready(db, st, time)?;
         let sends = queue::schedule(
             db,

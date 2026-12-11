@@ -12,6 +12,9 @@ enum Notice {
 #[derive(Default)]
 struct Task {
     release: f64,
+    wake: f64,
+    observed_view: Option<String>,
+    candidate_view: Option<(f64, String)>,
     last_run: f64,
     ready_since: f64,
     runs: u64,
@@ -25,6 +28,8 @@ pub(super) struct Schedule {
     tasks: BTreeMap<String, Task>,
     sent_at: HashMap<String, f64>,
     last_scan: f64,
+    badges: BTreeMap<String, Option<u32>>,
+    missing_badges: BTreeSet<String>,
 }
 #[derive(Clone, Debug)]
 pub struct ReadJob {
@@ -58,6 +63,81 @@ impl ReadJob {
         }
     }
 }
+const MIN_READ_INTERVAL: f64 = 10.;
+
+fn viewport_delay(count: u64) -> f64 {
+    (10u64 << count.saturating_sub(1).min(5)).min(300) as f64
+}
+
+impl Task {
+    fn start(&mut self, when: f64) -> String {
+        self.candidate_view = None;
+        self.last_run = when;
+        self.runs += 1;
+        self.ready_since = 0.;
+        self.notice = Notice::Ordinary;
+        std::mem::take(&mut self.note)
+    }
+
+    fn wake_at(
+        &self,
+        db: &Connection,
+        st: &Settings,
+        group: &Value,
+        when: f64,
+        calibrate: bool,
+    ) -> Result<f64> {
+        let retry = group["retry_at"].as_f64().unwrap_or(0.);
+        let floor = if self.runs > 0 {
+            self.last_run + MIN_READ_INTERVAL
+        } else {
+            0.
+        };
+        if calibrate {
+            return Ok(floor);
+        }
+        let signaled = !self.note.is_empty();
+        if retry <= 0. {
+            return Ok(if signaled {
+                floor
+            } else {
+                floor.max(self.release)
+            });
+        }
+        let name = s(group, "name");
+        let mut due = retry;
+        if let Some(count) = ledger::kv(db, &format!("viewport_retries:{name}"))?
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
+            // After a restart, recover the time of the failure from its persisted backoff.
+            let earliest = if self.runs == 0 {
+                retry - viewport_delay(count) + MIN_READ_INTERVAL
+            } else {
+                floor
+            };
+            if signaled {
+                due = earliest;
+            }
+            if group["last_error"] == history::UNCONFIRMED
+                && let Some(wait) = ledger::kv(db, &history::unconfirmed_key(name))?
+                && let Some(since) = wait["since"].as_f64()
+            {
+                let deadline = since + history::unconfirmed_budget(st);
+                let reads = wait["reads"].as_u64().unwrap_or(0);
+                // Leave a slot for each remaining quick read and the short search.
+                let slots = 4u64.saturating_sub(reads);
+                due = due.min(deadline - slots as f64 * MIN_READ_INTERVAL);
+                if reads >= 3 && when.max(due) > deadline - MIN_READ_INTERVAL {
+                    due = deadline;
+                }
+            }
+            due = due.max(earliest);
+        }
+        Ok(due.max(floor))
+    }
+}
+
 /// What one read of a group leaves for the next one: a viewport error keeps the read position
 /// and counts a retry (10 seconds doubling to 300), any other error counts against the group,
 /// and a completed read clears both, along with the count of unconfirmed reads.
@@ -83,11 +163,11 @@ pub fn record_read(
     let msg = e.to_string();
     if matches!(e, Error::Viewport(_)) {
         let n = ledger::kv(db, &key)?.and_then(|r| r.as_u64()).unwrap_or(0) + 1;
-        let delay = (10u64 << (n - 1).min(5)).min(300);
+        let delay = viewport_delay(n);
         put(db, &key, &json!(n))?;
         db.execute(
             "UPDATE groups SET last_error=?,retry_at=? WHERE name=?",
-            params![msg, when + delay as f64, g],
+            params![msg, when + delay, g],
         )?;
         if n == 3 {
             notice(
@@ -183,6 +263,114 @@ impl Reader {
         tx.commit()?;
         Ok(())
     }
+    fn observe_badges(
+        &mut self,
+        db: &mut Connection,
+        mut counts: BTreeMap<String, Option<u32>>,
+        backing_off: &BTreeSet<&str>,
+        when: f64,
+    ) -> Result<()> {
+        for (g, count) in &mut counts {
+            if let Some(n) = count.filter(|&n| n > 0) {
+                Self::note_unread(db, g, n, when)?;
+            }
+            let previous = self.scheduling.badges.get(g);
+            let known = previous.copied().flatten();
+            let increased = known.zip(*count).is_some_and(|(old, new)| new > old);
+            if !backing_off.contains(g.as_str()) || previous.is_none() || increased {
+                let message = match count {
+                    Some(n) => format!("侧栏出现未读角标（{n} 条）"),
+                    None => "侧栏出现未读角标".into(),
+                };
+                self.notify(g, &message, true, when);
+            }
+            // A visible badge with unreadable digits retains its last legible count.
+            *count = count.or(known);
+        }
+        // One missed sidebar row is insufficient evidence that a badge disappeared.
+        let mut missing = BTreeSet::new();
+        for (g, count) in &self.scheduling.badges {
+            if backing_off.contains(g.as_str())
+                && !counts.contains_key(g)
+                && !self.scheduling.missing_badges.contains(g)
+            {
+                counts.insert(g.clone(), *count);
+                missing.insert(g.clone());
+            }
+        }
+        self.scheduling.badges = counts;
+        self.scheduling.missing_badges = missing;
+        Ok(())
+    }
+
+    pub(super) fn set_read_view(&mut self, g: &str, signature: Option<String>) {
+        if let Some(sig) = signature {
+            self.last_view.insert(g.to_owned(), sig);
+        } else {
+            self.last_view.remove(g);
+        }
+        if let Some(task) = self.scheduling.tasks.get_mut(&format!("read:{g}")) {
+            task.observed_view = None;
+            task.candidate_view = None;
+        }
+    }
+
+    pub(super) fn remember_observed_view(&mut self, g: &str, sig: String) {
+        let task = self
+            .scheduling
+            .tasks
+            .entry(format!("read:{g}"))
+            .or_default();
+        task.observed_view = Some(sig);
+        task.candidate_view = None;
+    }
+
+    fn observe_view(
+        &mut self,
+        g: &str,
+        sig: String,
+        backing_off: bool,
+        previous_scan: f64,
+        when: f64,
+    ) {
+        let task = self
+            .scheduling
+            .tasks
+            .entry(format!("read:{g}"))
+            .or_default();
+        let read = self.last_view.get(g);
+        let observed = task.observed_view.as_ref();
+        let baseline = if backing_off {
+            observed.or(read)
+        } else {
+            read.or(observed)
+        };
+        let changed = baseline.is_some_and(|last| last != &sig);
+        // Only an observation of this group on the immediately preceding scan can confirm it.
+        let previous = task.candidate_view.take();
+        if backing_off
+            && changed
+            && !previous.is_some_and(|(at, last)| at == previous_scan && last == sig)
+        {
+            task.candidate_view = Some((when, sig));
+            return;
+        }
+        task.observed_view = Some(sig);
+        if changed {
+            let own = when - self.scheduling.sent_at.get(g).copied().unwrap_or(0.) < 10.;
+            self.notify(
+                g,
+                if own {
+                    "刚发出的消息落到了群里，读回记录"
+                } else {
+                    "当前打开的群画面有变化"
+                },
+                !own,
+                when,
+            );
+        }
+    }
+
     pub fn scan(
         &mut self,
         db: &mut Connection,
@@ -193,7 +381,7 @@ impl Reader {
         if when - self.scheduling.last_scan < 4. {
             return Ok(());
         }
-        self.scheduling.last_scan = when;
+        let previous_scan = std::mem::replace(&mut self.scheduling.last_scan, when);
         let Ok(f) = d.window.capture() else {
             return Ok(());
         };
@@ -206,43 +394,38 @@ impl Reader {
             .flatten()
             .filter_map(Value::as_str)
             .collect::<BTreeSet<_>>();
-        let groups = rows(db, "SELECT name,enabled FROM groups ORDER BY name", [])?
-            .into_iter()
+        let enabled = rows(
+            db,
+            "SELECT name,enabled,retry_at FROM groups ORDER BY name",
+            [],
+        )?;
+        let backing_off = enabled
+            .iter()
+            .filter(|g| g["retry_at"].as_f64().unwrap_or(0.) > when)
+            .map(|g| s(g, "name"))
+            .collect::<BTreeSet<_>>();
+        let groups = enabled
+            .iter()
             .filter(|g| crate::duty::group_on(st, g) && configured.contains(s(g, "name")))
-            .map(|g| s(&g, "name").to_owned())
+            .map(|g| s(g, "name").to_owned())
             .collect::<Vec<_>>();
         if let Ok(mut ocr) = d.ocr.lock()
             && let Ok(counts) = sidebar::badge_counts(&f.pixels, l.sidebar, &groups, &mut ocr)
         {
-            for (g, count) in counts {
-                let message = if let Some(n) = count.filter(|&n| n > 0) {
-                    Self::note_unread(db, &g, n, when)?;
-                    format!("侧栏出现未读角标（{n} 条）")
-                } else {
-                    "侧栏出现未读角标".into()
-                };
-                self.notify(&g, &message, true, when)
-            }
+            self.observe_badges(db, counts, &backing_off, when)?;
         }
         let g = self.scheduling.current.clone();
         if groups.contains(&g)
-            && let Some(last) = self.last_view.get(&g)
             && let Ok(im) = chat::frame_crop(&f.pixels, l.chat)
         {
             let sig = format!("{:x}", Blake2b::<U16>::digest(im.as_raw()));
-            if *last != sig {
-                let own = when - self.scheduling.sent_at.get(&g).copied().unwrap_or(0.) < 10.;
-                self.notify(
-                    &g,
-                    if own {
-                        "刚发出的消息落到了群里，读回记录"
-                    } else {
-                        "当前打开的群画面有变化"
-                    },
-                    !own,
-                    when,
-                )
-            }
+            self.observe_view(
+                &g,
+                sig,
+                backing_off.contains(g.as_str()),
+                previous_scan,
+                when,
+            );
         }
         Ok(())
     }
@@ -256,7 +439,7 @@ impl Reader {
             .collect::<BTreeSet<_>>();
         let groups = rows(
             db,
-            "SELECT name,enabled,retry_at FROM groups ORDER BY name",
+            "SELECT name,enabled,retry_at,last_error FROM groups ORDER BY name",
             [],
         )?
         .into_iter()
@@ -291,22 +474,23 @@ impl Reader {
             } else {
                 task.release = task.release.min(when + poll)
             }
-            if !calibrate
-                && (g["retry_at"].as_f64().unwrap_or(0.) > when
-                    || task.note.is_empty() && task.release > when)
-            {
+            task.wake = task.wake_at(db, st, g, when, calibrate)?;
+            if task.wake > when {
                 task.ready_since = 0.;
                 continue;
             }
             if task.ready_since <= 0. {
                 task.ready_since = when
             }
-            let priority =
-                if calibrate || task.notice == Notice::Urgent || when - task.ready_since > 30. {
-                    3
-                } else {
-                    1
-                };
+            let priority = if calibrate
+                || task.notice == Notice::Urgent
+                || when - task.ready_since > 30.
+                || !task.note.is_empty() && g["retry_at"].as_f64().unwrap_or(0.) > when
+            {
+                3
+            } else {
+                1
+            };
             let offset = enabled.iter().position(|&n| n == group).unwrap_or(0) as f64 * poll
                 / enabled.len() as f64;
             jobs.push(ReadJob {
@@ -370,11 +554,7 @@ impl Reader {
         let g = &job.group;
         let time = epoch();
         let task = self.scheduling.tasks.entry(job.name.clone()).or_default();
-        task.last_run = time;
-        task.runs += 1;
-        task.ready_since = 0.;
-        let note = std::mem::take(&mut task.note);
-        task.notice = Notice::Ordinary;
+        let note = task.start(time);
         if job.kind == "context" {
             let id = job.question["id"].as_i64();
             if let Err(e) = self.fill_context(db, d, nav, st, &job.question, stop) {
@@ -443,6 +623,285 @@ impl Reader {
             Ok(Some(job.group.clone()))
         } else {
             Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cursor::kernel::select_job, store::Store};
+
+    const GROUP: &str = "fixture";
+    const START: f64 = 1000.;
+
+    fn fixture() -> (tempfile::TempDir, Store, Settings, Reader) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("fixture.db")).unwrap();
+        let mut st = Settings::load(dir.path());
+        st.values["groups"] = json!([GROUP]);
+        st.values["test_mode"] = json!(false);
+        let db = store.connection();
+        db.execute("INSERT INTO groups(name,enabled) VALUES(?,1)", [GROUP])
+            .unwrap();
+        put(db, &format!("viewport_retries:{GROUP}"), &json!(5)).unwrap();
+        record_read(
+            db,
+            GROUP,
+            Some(&Error::Viewport("合成视口错误".into())),
+            START,
+            "fixture",
+        )
+        .unwrap();
+        (dir, store, st, Reader::default())
+    }
+
+    fn start_read(reader: &mut Reader, when: f64) {
+        reader
+            .scheduling
+            .tasks
+            .entry(format!("read:{GROUP}"))
+            .or_default()
+            .start(when);
+    }
+
+    fn dispatched(reader: &mut Reader, db: &Connection, st: &Settings, when: f64) -> bool {
+        let jobs = reader.ready(db, st, when).unwrap();
+        select_job(&jobs, &Default::default(), &Default::default())
+            == Some(("read:fixture".into(), false))
+    }
+
+    #[test]
+    fn fs_read_053_only_new_signals_interrupt_viewport_backoff() {
+        let (_dir, store, st, mut reader) = fixture();
+        let db = store.connection();
+        reader.set_read_view(GROUP, Some("successful read".into()));
+        // Each scan sees a different frame, or goes back to the original one.
+        let mut previous_scan = START;
+        for sig in ["a", "b", "successful read", "c", "d", "e"] {
+            let when = previous_scan + 4.;
+            reader.observe_view(GROUP, sig.into(), true, previous_scan, when);
+            assert!(!dispatched(&mut reader, db, &st, when));
+            previous_scan = when;
+        }
+        // One scan missed the chat crop. Two consecutive usable scans confirm the change.
+        let when = previous_scan + 8.;
+        reader.observe_view(GROUP, "e".into(), true, when - 4., when);
+        assert!(!dispatched(&mut reader, db, &st, when));
+        reader.observe_view(GROUP, "e".into(), true, when, when + 4.);
+        assert!(dispatched(&mut reader, db, &st, when + 4.));
+        start_read(&mut reader, when + 4.);
+        reader.observe_view(GROUP, "e".into(), true, when + 4., when + 8.);
+        assert!(!dispatched(&mut reader, db, &st, when + 20.));
+        assert!(!dispatched(&mut reader, db, &st, START + 299.));
+        assert!(dispatched(&mut reader, db, &st, START + 300.));
+    }
+
+    #[test]
+    fn fs_read_053_navigation_discards_the_read_view_and_pending_change() {
+        for backing_off in [true, false] {
+            let (_dir, store, st, mut reader) = fixture();
+            let db = store.connection();
+            if !backing_off {
+                record_read(db, GROUP, None, START, "fixture").unwrap();
+            }
+            reader.set_read_view(GROUP, Some("before navigation".into()));
+            reader.remember_observed_view(GROUP, "previous observation".into());
+            reader.observe_view(GROUP, "restored".into(), true, START, START + 4.);
+            // Both history scrolling/restoration and fill_context invalidate the view.
+            reader.set_read_view(GROUP, None);
+            reader.observe_view(
+                GROUP,
+                "restored".into(),
+                backing_off,
+                START + 4.,
+                START + 8.,
+            );
+            assert!(reader.scheduling.tasks["read:fixture"].note.is_empty());
+            assert_eq!(
+                reader.scheduling.tasks["read:fixture"]
+                    .observed_view
+                    .as_deref(),
+                Some("restored")
+            );
+            reader.observe_view(
+                GROUP,
+                "restored".into(),
+                backing_off,
+                START + 8.,
+                START + 12.,
+            );
+            assert!(!reader.last_view.contains_key(GROUP));
+            assert!(reader.scheduling.tasks["read:fixture"].note.is_empty());
+            reader.scheduling.sent_at.insert(GROUP.into(), START + 12.);
+            reader.observe_view(
+                GROUP,
+                "own reply".into(),
+                backing_off,
+                START + 12.,
+                START + 16.,
+            );
+            if backing_off {
+                assert!(!dispatched(&mut reader, db, &st, START + 16.));
+                reader.observe_view(GROUP, "own reply".into(), true, START + 16., START + 20.);
+            }
+            assert!(
+                reader.scheduling.tasks["read:fixture"]
+                    .note
+                    .contains("读回记录")
+            );
+            assert!(dispatched(&mut reader, db, &st, START + 20.));
+        }
+    }
+
+    #[test]
+    fn fs_read_053_only_badge_appearance_or_growth_interrupts_backoff() {
+        let (_dir, mut store, st, mut reader) = fixture();
+        let db = store.connection_mut();
+        let backoff = BTreeSet::from([GROUP]);
+        let badge = |count| BTreeMap::from([(GROUP.to_owned(), count)]);
+        reader
+            .observe_badges(db, badge(Some(3)), &backoff, START + 1.)
+            .unwrap();
+        assert!(!dispatched(&mut reader, db, &st, START + 9.));
+        assert!(dispatched(&mut reader, db, &st, START + 10.));
+        start_read(&mut reader, START + 10.);
+        for (i, count) in [None, Some(3), None, Some(3)].into_iter().enumerate() {
+            let when = START + 20. + i as f64 * 4.;
+            reader
+                .observe_badges(db, badge(count), &backoff, when)
+                .unwrap();
+            assert!(!dispatched(&mut reader, db, &st, when));
+        }
+        reader
+            .observe_badges(db, badge(Some(5)), &backoff, START + 40.)
+            .unwrap();
+        assert!(dispatched(&mut reader, db, &st, START + 40.));
+        start_read(&mut reader, START + 40.);
+        reader
+            .observe_badges(db, badge(Some(2)), &backoff, START + 50.)
+            .unwrap();
+        assert!(!dispatched(&mut reader, db, &st, START + 50.));
+        // A missed OCR row followed by the same badge is not a new unread signal.
+        reader
+            .observe_badges(db, BTreeMap::new(), &backoff, START + 54.)
+            .unwrap();
+        reader
+            .observe_badges(db, badge(Some(2)), &backoff, START + 58.)
+            .unwrap();
+        assert!(!dispatched(&mut reader, db, &st, START + 58.));
+        for when in [START + 62., START + 66.] {
+            reader
+                .observe_badges(db, BTreeMap::new(), &backoff, when)
+                .unwrap();
+            assert!(!dispatched(&mut reader, db, &st, when));
+        }
+        reader
+            .observe_badges(db, badge(None), &backoff, START + 70.)
+            .unwrap();
+        assert!(dispatched(&mut reader, db, &st, START + 70.));
+        start_read(&mut reader, START + 70.);
+        reader
+            .observe_badges(db, badge(Some(5)), &backoff, START + 80.)
+            .unwrap();
+        assert!(!dispatched(&mut reader, db, &st, START + 80.));
+        // In normal polling, a single missing scan removes the badge and a visible badge
+        // notifies every scan, even at the same count.
+        record_read(db, GROUP, None, START + 80., "fixture").unwrap();
+        reader
+            .observe_badges(db, BTreeMap::new(), &BTreeSet::new(), START + 84.)
+            .unwrap();
+        assert!(!reader.scheduling.badges.contains_key(GROUP));
+        reader
+            .observe_badges(db, badge(Some(5)), &BTreeSet::new(), START + 88.)
+            .unwrap();
+        assert!(!reader.scheduling.tasks["read:fixture"].note.is_empty());
+        start_read(&mut reader, START + 88.);
+        reader
+            .observe_badges(db, badge(Some(5)), &BTreeSet::new(), START + 92.)
+            .unwrap();
+        assert!(!reader.scheduling.tasks["read:fixture"].note.is_empty());
+    }
+
+    #[test]
+    fn fs_read_053_failed_read_refreshes_only_the_observed_signature() {
+        let (_dir, store, st, mut reader) = fixture();
+        let db = store.connection();
+        reader.set_read_view(GROUP, Some("last successful read".into()));
+        reader.observe_view(GROUP, "first changed frame".into(), true, START, START + 4.);
+        start_read(&mut reader, START + 10.);
+        reader.remember_observed_view(GROUP, "frame at failed read".into());
+        record_read(
+            db,
+            GROUP,
+            Some(&Error::Viewport("合成视口错误".into())),
+            START + 12.,
+            "fixture",
+        )
+        .unwrap();
+
+        // Returning to the same group after another window job should not re-notify this frame.
+        for when in [START + 40., START + 44.] {
+            reader.observe_view(GROUP, "frame at failed read".into(), true, when - 4., when);
+            assert!(!dispatched(&mut reader, db, &st, when));
+        }
+        assert_eq!(
+            reader.last_view.get(GROUP).map(String::as_str),
+            Some("last successful read")
+        );
+        reader.observe_view(GROUP, "new message".into(), true, START + 44., START + 48.);
+        assert!(!dispatched(&mut reader, db, &st, START + 48.));
+        reader.observe_view(GROUP, "new message".into(), true, START + 48., START + 52.);
+        assert!(dispatched(&mut reader, db, &st, START + 52.));
+    }
+
+    #[test]
+    fn fs_read_053_new_signal_respects_minimum_interval_after_running() {
+        for failure in [None, Some(Error::Viewport("合成视口错误".into()))] {
+            let (_dir, store, st, mut reader) = fixture();
+            let db = store.connection();
+            start_read(&mut reader, START);
+            record_read(db, GROUP, failure.as_ref(), START + 1., "fixture").unwrap();
+            reader.notify(GROUP, "新角标", true, START + 2.);
+            assert!(!dispatched(&mut reader, db, &st, START + 2.));
+            assert!(!dispatched(&mut reader, db, &st, START + 9.9));
+            assert!(dispatched(&mut reader, db, &st, START + 10.));
+        }
+    }
+
+    #[test]
+    fn fs_read_053_running_reader_dispatches_at_the_ack_budget() {
+        let (_dir, store, mut st, _) = fixture();
+        for (minutes, settle, expected) in [(15, 900, 60.), (18, 297, 663.), (15, 297, 483.)] {
+            st.values["ack_deadline_minutes"] = json!(minutes);
+            st.values["settle_seconds"] = json!(settle);
+            assert_eq!(history::unconfirmed_budget(&st), expected);
+        }
+        let db = store.connection();
+        put(
+            db,
+            &history::unconfirmed_key(GROUP),
+            &json!({
+                "since": START, "reads": 6, "last": START + 470., "searched": false
+            }),
+        )
+        .unwrap();
+        record_read(
+            db,
+            GROUP,
+            Some(&Error::Viewport(history::UNCONFIRMED.into())),
+            START + 480.,
+            "fixture",
+        )
+        .unwrap();
+        for signaled in [false, true] {
+            let mut reader = Reader::default();
+            start_read(&mut reader, START + 470.);
+            if signaled {
+                reader.notify(GROUP, "新角标", true, START + 482.9);
+            }
+            assert!(!dispatched(&mut reader, db, &st, START + 482.9));
+            assert!(dispatched(&mut reader, db, &st, START + 483.));
         }
     }
 }

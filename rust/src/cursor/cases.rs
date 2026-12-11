@@ -43,8 +43,16 @@ fn safe_group(g: &str) -> String {
 
 /// Claim at most three captures per rolling hour for each group, across service restarts.
 pub fn claim_shadow_report(db: &mut Connection, g: &str, now: f64) -> rusqlite::Result<bool> {
+    claim_report(db, format!("cursor_shadow_reports:{g}"), now)
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+pub(super) fn claim_unconfirmed_report(db: &mut Connection, g: &str, now: f64) -> bool {
+    claim_report(db, format!("cursor_unconfirmed_reports:{g}"), now).unwrap_or(false)
+}
+
+fn claim_report(db: &mut Connection, key: String, now: f64) -> rusqlite::Result<bool> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let key = format!("cursor_shadow_reports:{g}");
     let mut recent = ledger::kv(&tx, &key)?
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
@@ -272,14 +280,21 @@ impl CaseRecorder {
         if let Some(l) = info["ledger"].as_array_mut() {
             l.drain(..l.len().saturating_sub(60));
         }
-        for (i, r) in self.ranges.iter().enumerate() {
+        // An unconfirmed case describes the original screen, even after a history search.
+        let frames_to_save = if kind == "unconfirmed" {
+            &self.ranges[..self.ranges.len().min(1)]
+        } else {
+            &self.ranges
+        };
+        for (i, r) in frames_to_save.iter().enumerate() {
             if let Some((_, size)) = r {
                 info["frame_files"][format!("{i:02}.png")] = json!(size);
             }
         }
         let manifest = serde_json::to_vec_pretty(&info)?;
         let _guard = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.prune_locked(self.end.saturating_add(manifest.len() as u64))? {
+        let bytes: u64 = frames_to_save.iter().flatten().map(|(_, size)| size).sum();
+        if !self.prune_locked(bytes.saturating_add(manifest.len() as u64))? {
             return Ok(None);
         }
         fs::create_dir(&folder)?;
@@ -292,7 +307,7 @@ impl CaseRecorder {
             .open(&temp)?;
         file.write_all(&manifest)?;
         drop(file);
-        for (i, range) in self.ranges.iter().enumerate() {
+        for (i, range) in frames_to_save.iter().enumerate() {
             if let Some((start, size)) = range {
                 self.buffer.seek(SeekFrom::Start(*start))?;
                 let target = frames.join(format!("{i:02}.png"));

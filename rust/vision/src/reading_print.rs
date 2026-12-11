@@ -46,9 +46,9 @@ fn locate(lines: &[&str], cue: &str) -> Option<usize> {
     let first = hits.next()?.0;
     hits.next().is_none().then_some(first)
 }
-fn options(lines: &[&str], start: usize) -> serde_json::Map<String, Value> {
+fn options(lines: &[&str]) -> serde_json::Map<String, Value> {
     let mut result = serde_json::Map::new();
-    for &line in &lines[start + 1..] {
+    for &line in lines {
         let markers: Vec<_> = BANK_LABEL
             .find_iter(line)
             .filter(|m| {
@@ -72,6 +72,129 @@ fn options(lines: &[&str], start: usize) -> serde_json::Map<String, Value> {
         }
     }
     result
+}
+
+static QUESTION_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[A-D]\s*)?(\d{1,3})\s*[.．、)）]\s*").unwrap());
+static NEXT_QUESTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\s)(?:[A-D]\s*)?(\d{1,3})\s*[.．、)）](?:\s|[A-Za-z]|$)").unwrap()
+});
+static PAGE_FURNITURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[A-D]|[-— ]*\d+[-— ]*|.*第\s*\d+\s*页.*|[\p{Han}\d\s（）()A-Za-z—-]*(?:试卷|试题|考试|模拟题)[\p{Han}\d\s（）()A-Za-z—-]*)$").unwrap()
+});
+
+fn page_lines(page: &Value) -> Vec<&str> {
+    text(&page["text"])
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !PAGE_FURNITURE.is_match(s))
+        .collect()
+}
+
+fn graded_stem(photo: &Value, grading: &Value, n: u32, numbered_neighbor: bool) -> Option<String> {
+    use crate::checked_papers::{number, rows};
+    let records = rows(&grading["images"])
+        .iter()
+        .filter(|g| match g["message_id"].as_i64() {
+            Some(id) => photo["id"] == id,
+            None => !g["image"].is_null() && g["image"] == photo["image_number"],
+        })
+        .flat_map(|g| rows(&g["materials"]))
+        .filter(|m| m["type"] == "阅读理解")
+        .flat_map(|m| rows(&m["items"]));
+    // Without a printed number on either side, only an unambiguous U2 item can own the bank.
+    let mut candidates = records.filter(|i| !numbered_neighbor || number(i).parse() == Ok(n));
+    let item = candidates.next()?;
+    if candidates.next().is_some() || number(item).parse() != Ok(n) {
+        return None;
+    }
+    let stem = [text(&item["before"]).trim(), text(&item["after"]).trim()].join(" ");
+    (WORD.find_iter(&stem).count() >= 3).then(|| stem.trim().to_owned())
+}
+
+/// The last option bank on the first photo may continue only above the next numbered stem.
+pub fn split_question(first: &Value, next: &Value, grading: &Value, n: u32) -> Option<String> {
+    if first["question_id"] != next["question_id"] {
+        return None;
+    }
+    let left = page_lines(first);
+    let mut top = Vec::new();
+    let mut next_n = None;
+    for line in page_lines(next) {
+        if let Some(c) = NEXT_QUESTION.captures(line) {
+            let prefix = line[..c.get(0)?.start()].trim_end();
+            if !prefix.is_empty() {
+                top.push(prefix);
+            }
+            next_n = c[1].parse::<u32>().ok();
+            break;
+        }
+        top.push(line);
+    }
+    let start = left.iter().rposition(|line| {
+        BANK_LABEL.find(line).is_some_and(|m| {
+            m.as_str().starts_with('A') && (m.start() == 0 || QUESTION_LINE.is_match(line))
+        })
+    })?;
+    let a = BANK_LABEL.find(left[start])?.start();
+    let mut bottom = vec![&left[start][a..]];
+    bottom.extend_from_slice(&left[start + 1..]);
+    if !bottom
+        .iter()
+        .chain(&top)
+        .all(|s| BANK_LABEL.find(s).is_some_and(|m| m.start() == 0))
+    {
+        return None;
+    }
+    let head = options(&bottom);
+    let tail = options(&top);
+    let labels = |map: &serde_json::Map<String, Value>| map.keys().cloned().collect::<String>();
+    if head.is_empty() || tail.is_empty() || labels(&head) + &labels(&tail) != "ABCD" {
+        return None;
+    }
+    let mut prefix = left[..start].to_vec();
+    if a > 0 {
+        prefix.push(left[start][..a].trim());
+    }
+    let numbered = prefix.iter().rposition(|s| QUESTION_LINE.is_match(s));
+    let previous = numbered.and_then(|i| QUESTION_LINE.captures(prefix[i]));
+    let previous_n = previous.as_ref().and_then(|c| c[1].parse::<u32>().ok());
+    let mut printed_stem = None;
+    if let Some(i) = numbered {
+        let mut lines = vec![&prefix[i][previous?.get(0)?.end()..]];
+        lines.extend_from_slice(&prefix[i + 1..]);
+        let prior_bank = lines
+            .iter()
+            .any(|s| BANK_LABEL.is_match(s) || s.starts_with("D "));
+        if !prior_bank {
+            if previous_n != Some(n) {
+                return None;
+            }
+            let printed = lines.join(" ");
+            if WORD.find_iter(&printed).count() >= 3 {
+                printed_stem = Some(printed);
+            }
+        } else if previous_n == Some(n) {
+            return None;
+        }
+    }
+    if previous_n != Some(n) {
+        // The next printed number still identifies the bank when more than one earlier
+        // stem was lost to OCR. An earlier numbered bank must already have ended.
+        let fits = match next_n {
+            Some(next) => next == n + 1 && previous_n.is_none_or(|p| p < n),
+            None => previous_n.is_none_or(|p| p + 1 == n),
+        };
+        if !fits {
+            return None;
+        }
+    }
+    let mut sentence = printed_stem
+        .or_else(|| graded_stem(first, grading, n, next_n.is_some() || previous_n.is_some()))?;
+    for (label, choice) in head.iter().chain(&tail) {
+        sentence.push_str(&format!("\n{label}. {}", text(choice)));
+    }
+    Some(sentence)
 }
 
 pub fn anchored_options(
@@ -112,7 +235,7 @@ pub fn anchored_options(
         if tokens(stem).len() > wording.len() + 4 {
             continue;
         }
-        let mut opts = options(&lines, i);
+        let mut opts = options(&lines[i + 1..]);
         let mut source = Value::Null;
         if opts.len() == 3 {
             let mut alternatives = std::collections::HashMap::new();
@@ -124,7 +247,7 @@ pub fn anchored_options(
                 let Some(prior) = locate(&older, &needle) else {
                     continue;
                 };
-                let candidate = options(&older, prior);
+                let candidate = options(&older[prior + 1..]);
                 if candidate.len() != 4
                     || opts.iter().any(|(k, v)| {
                         candidate

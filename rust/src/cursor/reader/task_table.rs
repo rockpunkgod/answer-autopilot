@@ -52,11 +52,15 @@ impl Reader {
                 )
             } else {
                 let retry = g["retry_at"].as_f64().unwrap_or(0.);
-                if retry > when {
-                    ("BLOCKED", retry, "读取失败，退避中")
+                let wake = task.map_or(retry, |t| t.wake);
+                let why = if let Some(t) = task.filter(|t| !t.note.is_empty() && wake < retry) {
+                    t.note.as_str()
+                } else if retry > when {
+                    "读取失败，退避中"
                 } else {
-                    ("BLOCKED", task.map_or(0., |t| t.release), "定时读取")
-                }
+                    "定时读取"
+                };
+                ("BLOCKED", wake, why)
             };
             if wake > when {
                 deadline = deadline.min(wake)

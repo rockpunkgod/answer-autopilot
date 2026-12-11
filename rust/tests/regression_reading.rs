@@ -1395,10 +1395,12 @@ mod paging {
     struct Pages {
         older: Vec<Vec<Bubble>>,
         asked: usize,
+        archive: CaseRecorder,
     }
     impl History for Pages {
         fn next(&mut self) -> Result<Option<Older>> {
             self.asked += 1;
+            self.archive.remember_page(None).unwrap();
             Ok(self.older.pop().map(|rows| Older {
                 rows,
                 shift: None,
@@ -1412,7 +1414,7 @@ mod paging {
             Ok(None)
         }
         fn cases(&mut self) -> Option<&mut CaseRecorder> {
-            None
+            Some(&mut self.archive)
         }
     }
     /// Reads a synthetic group whose newest stored reply, after the 0:42 label, is `STORED`.
@@ -1553,6 +1555,8 @@ mod paging {
         use answer_autopilot::cursor::ledger::{Receipt, append_at};
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+        // Keep the historical FS-READ-039/041 600-second boundary explicit.
+        std::fs::write(dir.path().join("config.json"), r#"{"settle_seconds":180}"#).unwrap();
         let tx = store.connection_mut().transaction().unwrap();
         for (i, text) in sent.iter().enumerate() {
             let receipt = Receipt {
@@ -1601,7 +1605,17 @@ mod paging {
                 )
             })
             .collect();
-        let mut pages = Pages { older, asked: 0 };
+        let mut archive = CaseRecorder::open(dir.path()).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(2, 2, image::Rgb([later as u8, 1, 2]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        archive.remember_page(Some(png.get_ref())).unwrap();
+        let mut pages = Pages {
+            older,
+            asked: 0,
+            archive,
+        };
         let st = Settings::load(dir.path());
         let saved = json!({});
         let state = answer_autopilot::store::rows(
@@ -1643,6 +1657,130 @@ mod paging {
             Err(e) => Err((e, pages.asked)),
         }
     }
+    #[test]
+    fn fs_read_053_stale_shadow_search_budget_and_capture() {
+        use answer_autopilot::cursor::reader::{Reader, record_read};
+
+        let start = utc("2026-01-01T00:50:00+09:00").timestamp() as f64;
+        let latest = || vec![message("right", "", "合成群里另一条消息")];
+        for (settle, budget, attempts) in [
+            (297, 483, vec![0, 10, 30, 70, 150, 310, 483]),
+            (900, 60, vec![0, 10, 30, 50, 60]),
+        ] {
+            let (dir, mut store) = fixture(&[("right", STORED)], &[], "2025-12-31T15:22:00+09:00");
+            let config = json!({"read_cursor_mode":"shadow", "groups":[GROUP], "test_mode":false,
+                "ack_deadline_minutes":15, "settle_seconds":settle, "resync_after_hours":3});
+            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+            let st = Settings::load(dir.path());
+            let mut reader = Reader::default();
+            for (i, later) in attempts.into_iter().enumerate() {
+                let now = start + later as f64;
+                let db = store.connection();
+                if i > 0 {
+                    assert!(reader.ready(db, &st, now - 0.1).unwrap().is_empty());
+                }
+                assert_eq!(reader.ready(db, &st, now).unwrap().len(), 1);
+                let read = attempt_at(&dir, &mut store, latest(), false, later, 0);
+                let db = store.connection();
+                if later == budget {
+                    assert_eq!(read.unwrap().1, 0, "stale release uses the current screen");
+                    let alerts: u32 = db.query_row(
+                        "SELECT count(*) FROM events WHERE level='ERROR' AND text LIKE '%人工核对%'",
+                        [], |r| r.get(0),
+                    ).unwrap();
+                    assert_eq!(alerts, 1);
+                    let stale: u32 = db.query_row(
+                        "SELECT count(*) FROM events WHERE text LIKE '%已读位置超过重同步时限，按当前画面继续%'",
+                        [], |r| r.get(0),
+                    ).unwrap();
+                    assert_eq!(stale, 1);
+                    record_read(db, GROUP, None, now, "fixture").unwrap();
+                } else {
+                    let (err, pages) = read.unwrap_err();
+                    assert!(err.to_string().contains("最新位置未确认"));
+                    assert_eq!(pages, 0, "an expired read position must not start a search");
+                    let wait = store
+                        .get(&format!("unconfirmed_reads:{GROUP}"))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(wait["searched"], false);
+                    record_read(db, GROUP, Some(&err), now, "fixture").unwrap();
+                }
+            }
+            let captures = || {
+                std::fs::read_dir(dir.path().join("cursor-cases"))
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| CaseRecorder::load(p).unwrap()["kind"] == "unconfirmed")
+                    .map(|p| {
+                        let case = CaseRecorder::load(&p).unwrap();
+                        assert_eq!(case["decision"]["bottom"]["confirmed"], false);
+                        assert_eq!(case["frame_files"].as_object().unwrap().len(), 1);
+                        image::open(p.join("frames/00.png"))
+                            .unwrap()
+                            .to_rgb8()
+                            .get_pixel(0, 0)[0]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut frames = captures();
+            frames.sort_unstable();
+            assert_eq!(frames, [0, 10, 30]);
+            assert!(attempt_at(&dir, &mut store, latest(), false, 3599, 0).is_err());
+            assert_eq!(captures().len(), 3);
+            assert!(attempt_at(&dir, &mut store, latest(), false, 3600, 0).is_err());
+            assert_eq!(captures().len(), 4);
+
+            store
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER unavailable_capture_quota BEFORE INSERT ON kv
+                 WHEN NEW.key LIKE 'cursor_unconfirmed_reports:%'
+                 BEGIN SELECT RAISE(ABORT, 'synthetic capture failure'); END;",
+                )
+                .unwrap();
+            let (err, pages) = attempt_at(&dir, &mut store, latest(), false, 7200, 0).unwrap_err();
+            assert!(err.to_string().contains("最新位置未确认"));
+            assert_eq!(pages, 0);
+            assert_eq!(captures().len(), 4);
+        }
+    }
+
+    #[test]
+    fn fs_read_053_recent_shadow_position_searches_once_after_three_reads() {
+        use answer_autopilot::cursor::reader::record_read;
+
+        let (dir, mut store) = fixture(&[("right", STORED)], &[], "2026-01-01T00:42:00+09:00");
+        let start = utc("2026-01-01T00:50:00+09:00").timestamp() as f64;
+        for (later, pages, searched) in [
+            (0, 0, false),
+            (10, 0, false),
+            (30, 0, false),
+            (70, 15, true),
+            (150, 0, true),
+        ] {
+            let latest = vec![message("right", "", "合成群里另一条消息")];
+            let (err, actual) = attempt_at(&dir, &mut store, latest, false, later, 0).unwrap_err();
+            assert!(err.to_string().contains("最新位置未确认"));
+            assert_eq!(actual, pages);
+            assert_eq!(
+                store
+                    .get(&format!("unconfirmed_reads:{GROUP}"))
+                    .unwrap()
+                    .unwrap()["searched"],
+                searched
+            );
+            record_read(
+                store.connection(),
+                GROUP,
+                Some(&err),
+                start + later as f64,
+                "fixture",
+            )
+            .unwrap();
+        }
+    }
+
     /// The reader's bookkeeping after a run of reads: `Some(true)` failed on the viewport,
     /// `Some(false)` failed otherwise, `None` completed. Returns the seconds until the next
     /// read after each, the WARN notices left, and the final retry and error counts.

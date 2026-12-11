@@ -44,6 +44,64 @@ fn batch(scope: &str) -> bool {
     matches!(scope, "all_batch" | "remaining_batch")
 }
 
+fn recover_split_questions(q: &Value, task: &mut Value) -> bool {
+    const MARKER: &str = "【缺题目页：";
+    let focus = s(&task["focus"]);
+    let Some((before, scope)) = focus.split_once(MARKER) else {
+        return false;
+    };
+    let Some((scope, after)) = scope.split_once('】') else {
+        return false;
+    };
+    static NUMBER_LIST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:第\s*)?\d{1,3}(?:\s*题)?(?:\s*[,，、和及–—~至到-]\s*(?:第\s*)?\d{1,3}(?:\s*题)?)*\s*$").unwrap()
+    });
+    if task["type"] != "阅读理解" || !NUMBER_LIST.is_match(scope) {
+        return false;
+    }
+    let pages = crate::brain::turns::selected(q, task);
+    let mut remaining = named(scope).unwrap_or_default();
+    if scope
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .any(|s| !s.parse::<u32>().is_ok_and(|n| remaining.contains(&n)))
+    {
+        return false;
+    }
+    let mut recovered = Vec::new();
+    remaining.retain(|&n| {
+        let mut hits = pages
+            .windows(2)
+            .filter_map(|pair| reading_print::split_question(pair[0], pair[1], &q["grading"], n));
+        if let Some(sentence) = hits.next()
+            && hits.all(|other| other == sentence)
+        {
+            recovered.push((n, sentence));
+            return false;
+        }
+        true
+    });
+    if recovered.is_empty() {
+        return false;
+    }
+    let marker = if remaining.is_empty() {
+        "【无需补题目页】".to_owned()
+    } else {
+        format!("{MARKER}{}】", targets(&remaining))
+    };
+    task["focus"] = format!("{before}{marker}{after}").into();
+    for (n, sentence) in recovered {
+        task["recovered"][n.to_string()] = json!({"sentence":sentence});
+        if let Some(unlocated) = task
+            .get_mut("unlocated_requests")
+            .and_then(Value::as_array_mut)
+        {
+            unlocated.retain(|v| *v != n);
+        }
+    }
+    true
+}
+
 fn unscoped_photo_request(q: &Value) -> bool {
     static SUBSET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"[一二两俩三四五六七八九十几\d]\s*[个道题空处]|[这那]\s*[道题空几两俩]|[圈划勾标]|红笔|打叉")
@@ -710,10 +768,19 @@ impl Planner<'_> {
         if makeup {
             tasks = remaining::subtract(tasks, prev, catalog)?;
         }
+        let mut recovered = false;
+        for task in &mut tasks {
+            recovered |= recover_split_questions(q, task);
+        }
+        let pages_complete = recovered
+            && tasks
+                .iter()
+                .all(|t| s(&t["focus"]).contains("【无需补题目页】"));
         let kind = tasks.first().map_or(kind, |t| s(&t["type"]));
         let missing = !is_writing(kind)
             && kind != "客观题方法"
             && !(clarifying && tasks.iter().all(|t| truthy(&t["clarify_photo_number"])))
+            && !pages_complete
             && context_missing(q, truthy(&v["context_missing"]));
         let needs = makeup
             || pointed

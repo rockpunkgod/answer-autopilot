@@ -4,9 +4,12 @@ use crate::cursor::{cases::CaseRecorder, locator, record_cards, state};
 use image::RgbImage;
 use rusqlite::OptionalExtension;
 pub(super) const GAP: &str = "补读未读数时两屏之间未能连上，保留读位并缩小步幅重试";
-const UNCONFIRMED: &str = "最新位置未确认，保留已读位置";
-/// Seconds after the first unconfirmed read at which the read goes on from the screen as it is.
-const OVERDUE: f64 = 600.;
+pub(super) const UNCONFIRMED: &str = "最新位置未确认，保留已读位置";
+pub(super) fn unconfirmed_budget(st: &Settings) -> f64 {
+    let ack = st.values["ack_deadline_minutes"].as_f64().unwrap_or(15.);
+    let settle = st.values["settle_seconds"].as_f64().unwrap_or(120.);
+    (ack * 60. - settle - 120.).max(60.)
+}
 /// Retries come at most 300 seconds apart. A count whose last unconfirmed read is older than
 /// this starts again: reading had stopped (off duty, paused, group off, service stopped) or
 /// kept failing in other ways.
@@ -205,7 +208,22 @@ pub fn view(
     h: &mut impl History,
     changes: &mut read_anchor::Changes,
 ) -> Result<(Vec<Bubble>, bool)> {
-    let (new, first) = select_view(db, r, h, changes)?;
+    let result = select_view(db, r, h, changes);
+    if matches!(&result, Err(Error::Viewport(msg)) if msg == UNCONFIRMED)
+        && cases::claim_unconfirmed_report(db, r.group, r.epoch)
+        && let Some(rec) = h.cases()
+    {
+        let view = state::observations(&sequence::records(r.latest), r.at, 0);
+        let detail = json!({
+            "view": view, "pages": [{"rows": view, "overlap": 0}], "saved": r.saved,
+            "decision": {"outcome": "retry", "observed_at": r.at, "bottom": {
+                "confirmed": r.bottom.confirmed, "stable": r.bottom.stable,
+                "jump_button": r.bottom.jump, "gap_px": r.bottom.gap, "rounds": r.bottom.rounds
+            }}
+        });
+        let _ = rec.record(r.group, "unconfirmed", &detail);
+    }
+    let (new, first) = result?;
     if new.iter().any(|m| {
         m.page == 0 && m.name_cut() && m.extra["sender_clipped_by_notice"] == true
     }) {
@@ -278,15 +296,13 @@ fn select_view(
     // or it shows a time label later than the newest stored one. Without that it may be old
     // history, so the search stays short and the read position is never rebuilt from it.
     let evidence = active || r.bottom.confirmed || sequence::newer_label(r.latest, &tail, r.at);
-    // Ten minutes after the first such read (its retries wait 10+20+40+80+160+300 s), and never
-    // before the three quick re-reads, the read goes on from the screen as it is, with an alert,
-    // so a group whose bottom is never confirmed is not left unread. Other viewport errors
-    // neither start nor shorten that wait.
+    // Reserve time for settling the question and sending the acknowledgement.
+    let budget = unconfirmed_budget(r.st);
     let overdue = !evidence
         && unconfirmed_reads >= 3
         && waiting["since"]
             .as_f64()
-            .is_some_and(|first| r.epoch - first >= OVERDUE);
+            .is_some_and(|first| r.epoch >= first + budget);
     let alert = |db: &Connection| {
         notice(
             db,
@@ -295,7 +311,7 @@ fn select_view(
             r.at,
             "ERROR",
             &format!(
-                "{g}：约 10 分钟仍无法确认已在最新消息处，按当前画面重建已读位置，请人工核对有没有漏收或重复收题"
+                "{g}：等待 {budget:.0} 秒后仍无法确认已在最新消息处，按当前画面重建已读位置，请人工核对有没有漏收或重复收题"
             ),
         )
     };

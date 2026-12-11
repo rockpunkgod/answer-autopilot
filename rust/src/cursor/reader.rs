@@ -187,6 +187,8 @@ impl Reader {
         let expected = unread["count"].as_u64().unwrap_or(0) as usize;
         let (mut frame, bottom) = nav.latest(d, g, false)?;
         let sig = frame.signature();
+        self.remember_observed_view(g, sig.clone());
+        let mut scrolled = false;
         let group = rows(
             db,
             "SELECT initialized,error_count,last_error FROM groups WHERE name=?",
@@ -276,8 +278,9 @@ impl Reader {
                     group_state: &group,
                 };
                 let got = history::view(db, &input, &mut history, &mut changes);
-                if history.scrolled {
-                    self.last_view.remove(g);
+                scrolled = history.scrolled;
+                if scrolled {
+                    self.set_read_view(g, None);
                 }
                 let (mut new, first) = got?;
                 let archive = history.archive.take();
@@ -379,7 +382,6 @@ impl Reader {
             if !truthy(&group["initialized"]) && !first {
                 db.execute("UPDATE groups SET initialized=1 WHERE name=?", [g])?;
             }
-            self.last_view.insert(g.into(), sig);
         }
         if truthy(&unread) {
             db.execute("DELETE FROM kv WHERE key=?", [key])?;
@@ -389,7 +391,11 @@ impl Reader {
         std::fs::create_dir_all(&thumbs).map_err(|e| Error::Input(e.to_string()))?;
         photo_intake::fetch_originals(db, d, nav, g, &st.home, &thumbs)?;
         cancelled(stop)?;
-        records::intake::open_records(db, d, nav, g, &st.home, &thumbs, stop)
+        records::intake::open_records(db, d, nav, g, &st.home, &thumbs, stop)?;
+        if !scrolled {
+            self.set_read_view(g, Some(sig));
+        }
+        Ok(())
     }
     pub fn fill_context(
         &mut self,
@@ -410,9 +416,9 @@ impl Reader {
             id,
             &format!("{g}：往前翻聊天记录，为 {student} 找题面"),
         )?;
+        self.set_read_view(g, None);
         nav.select_group(d, g)?;
         self.scheduling.current = g.into();
-        self.last_view.remove(g);
         let (mut page, _) = nav.latest(d, g, false)?;
         let since =
             (Local::now() - TimeDelta::hours(24)).to_rfc3339_opts(SecondsFormat::Secs, false);
