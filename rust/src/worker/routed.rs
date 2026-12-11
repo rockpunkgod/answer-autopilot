@@ -161,13 +161,21 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
                 .any(|p| !truthy(&p["matched_blank_hints"]))
         {
             let mut plan = teacher.classify(q)?;
+            if makeup::skip_if_complete(db, row, "ANSWERING", &plan)? {
+                return Ok(None);
+            }
             let omissions = crate::planning::requests::bind(q, &mut plan);
             if !items(&plan["tasks"]).is_empty() {
                 let catalog_ids = q["context_plan"]["catalog_ids"].clone();
                 let mut updated = plan["context_plan"].clone();
                 updated["catalog_ids"] = catalog_ids;
-                if db.execute("UPDATE questions SET plan=?,context_plan=? WHERE id=? AND updated_at IS ? AND status='ANSWERING'",
-                    params![plan["tasks"].to_string(),updated.to_string(),id,revision])?==0{return Ok(None);}
+                let (kind, targets) = if updated["remaining_makeup"] == true {
+                    (&plan["type"], &plan["targets"])
+                } else {
+                    (&row["kind"], &row["targets"])
+                };
+                if db.execute("UPDATE questions SET plan=?,context_plan=?,kind=?,targets=? WHERE id=? AND updated_at IS ? AND status='ANSWERING'",
+                    params![plan["tasks"].to_string(),updated.to_string(),kind.as_str(),targets.as_str(),id,revision])?==0{return Ok(None);}
                 tasks = items(&plan["tasks"]).to_vec();
                 for warning in omissions {
                     context.event("WARN", &warning)?;

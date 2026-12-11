@@ -98,6 +98,8 @@ impl Pool {
                 tx.execute("DELETE FROM kv WHERE key=?", [key])
                     .map_err(|e| e.to_string())?;
             }
+            #[cfg(feature = "native-ocr")]
+            super::makeup::scan(&tx, cfg, Utc::now()).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
         }
         let jobs = super::scheduled(store, cfg, Utc::now(), busy).map_err(|e| e.to_string())?;

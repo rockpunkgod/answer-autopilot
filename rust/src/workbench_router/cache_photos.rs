@@ -190,24 +190,8 @@ pub(super) fn get(app: &Workbench, query: &str, thumb: bool) -> Result<Reply> {
 
 fn makeup(tx: &Transaction<'_>, row: &Value, rt: &Runtime) -> Result<i64> {
     let id = row["id"].as_i64().ok_or_else(not_found)?;
-    let words = rows(
-        tx,
-        "SELECT id FROM messages WHERE question_id=? AND role='student' AND kind='text' ORDER BY id",
-        [id],
-    )?;
-    let words: Vec<_> = words.iter().map(|p| &p["id"]).collect();
     let context = json!({"scope":"specific","photo_makeup_of":id,"source_question_ids":[id]});
-    tx.execute("INSERT INTO questions(group_name,student,status,created_at,updated_at,ack_state,ack_at,context_plan)
-        VALUES(?,?,'READY',?,?,'SENT',?,?)",params![string(row,"group_name"),string(row,"student"),
-        stamp(rt),time(rt),row["ack_at"].as_f64().unwrap_or(time(rt)),context.to_string()])?;
-    let child = tx.last_insert_rowid();
-    put(
-        tx,
-        &format!("photo_sources:{child}"),
-        &json!({"source":id,"words":words,"images":[],"background":true}),
-    )?;
-    put(tx, &format!("deadline_from:{child}"), &json!(time(rt)))?;
-    Ok(child)
+    Ok(crate::worker::makeup::create(tx, row, &context, rt.moment)?)
 }
 
 struct Prepared {

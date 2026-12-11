@@ -367,7 +367,7 @@ pub fn respect_numbered_questions(q: &Value, tasks: &[Value], verified: &Value) 
     }
     out
 }
-fn same_label(a: &str, b: &str) -> bool {
+pub(crate) fn same_label(a: &str, b: &str) -> bool {
     let clean = |s: &str| {
         rx(r"[^a-z0-9\u3400-\u9fff]")
             .replace_all(&s.to_lowercase(), "")

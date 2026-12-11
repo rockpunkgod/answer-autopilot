@@ -137,7 +137,29 @@ pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prom
     if let Some(last)=messages.last_mut() {
         add_page_request(last, plan, t);
         add_asked_answer(last, t);
-        let makeup = crate::materials::cache_makeup_note(q);
+        let makeup = if plan["remaining_makeup"] == true {
+            let delivered = items(&plan["delivered_tasks"])
+                .iter()
+                .map(|old| {
+                    let title = old["material"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(s(&old["type"]));
+                    format!("{title} {}", s(&old["targets"]))
+                })
+                .collect::<Vec<_>>()
+                .join("，");
+            let opening = if index == 1 {
+                "第一段开头用一句话告诉学生，这次接着上次把其余题讲完，可以简短提及上次的范围。"
+            } else {
+                "直接接着讲本篇。"
+            };
+            Some(format!(
+                "{opening}只讲本任务的剩余题号。上次已经交付的范围（不同篇可同号）：{delivered}。"
+            ))
+        } else {
+            crate::materials::cache_makeup_note(q)
+        };
         for context in crate::worker::requested_material::guidance(q).as_deref().into_iter().chain(missing).chain(makeup.as_deref()) {
             if let Some(content)=last["content"].as_array_mut() { content.push(json!({"type":"text","text":context})); }
             else {last["content"]=format!("{}\n\n{context}",s(&last["content"])).into();}
@@ -181,7 +203,11 @@ fn build(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prompts::Answer
         for m in PHRASE.captures_iter(&words){let p=&m[1];if p.chars().any(|c|('\u{3400}'..='\u{9fff}').contains(&c)){current.push_str(&format!("\n学生另问中文“{p}”用英语怎么说。先直接写出对应英文，再和原选项的表达区分。"));}}
     }
     if !selected.is_empty()&&subject=="阅读理解"&&!use_print{let extra=reading_print::supplement(ocr,&selected.iter().map(|p|(*p).clone()).collect::<Vec<_>>(),&numeric(&targets).into_iter().map(|n|n as i32).collect(),items(&q["cleaned_images"]),false);add(&mut current,"\n\n",&extra,"");}
-    if truthy(&q["context_plan"]["photo_makeup_of"]){current.push_str("\n这是接着上次补讲当时漏掉的题。仅按这组原图和学生原话讲指定小题。");}
+    if truthy(&q["context_plan"]["photo_makeup_of"])
+        && q["context_plan"]["remaining_makeup"] != true
+    {
+        current.push_str("\n这是接着上次补讲当时漏掉的题。仅按这组原图和学生原话讲指定小题。");
+    }
     add(&mut current,"\n本任务的篇目定位线索：",s(&t["material"]),"。线索可能摘自开头、题干或选项，只用于区分同图材料。同图其他篇由其他任务负责，题号重复时按文章区分。");
     if subject=="阅读理解"&&["怎么定位","如何定位","题文同序","定位不到"].iter().any(|w|s(&t["focus"]).contains(w)){current.push_str("\n学生问怎样定位。先找原文最早足以区分选项的一句，给出从题干走到那里的线索。后文重述可作印证。题文同序只能缩小查找范围，主旨题的题号不能充当段落边界。");}
     if subject == "阅读理解" {

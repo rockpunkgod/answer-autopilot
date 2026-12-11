@@ -224,6 +224,9 @@ fn classified(
     )?;
     let start = now();
     let mut plan = stages.classify(ocr, q)?;
+    if makeup::skip_if_complete(db, row, "CLASSIFYING", &plan)? {
+        return Ok(false);
+    }
     let omissions = crate::planning::requests::bind(q, &mut plan);
     let supplement = store
         .get(&format!("supplement_of:{id}"))?
@@ -371,18 +374,31 @@ pub fn model_job(
         let mut q = question_payload(store, &row, st, res.thumbs, ocr, res.verified, res.cloze)?;
         photo_conflicts::exclude_missing(store, &mut q)?;
         let lost = truthy(&q["missing_originals"]);
-        if lost && !items(&q["parts"]).iter().any(|m| m["question_id"] == id && m["role"] == "student"
-            && (m["kind"] == "image" || m["kind"] == "text" && !s(&m["text"]).trim().is_empty())) {
+        let remaining = q["context_plan"]["remaining_makeup"] == true;
+        if lost
+            && !items(&q["parts"]).iter().any(|m| {
+                (m["question_id"] == id
+                    || remaining && m["question_id"] == q["context_plan"]["photo_makeup_of"])
+                    && m["role"] == "student"
+                    && (m["kind"] == "image"
+                        || m["kind"] == "text" && !s(&m["text"]).trim().is_empty())
+            })
+        {
             photo_conflicts::request_only(store, &row, &phase, truthy(&st.values["ack_text"]))?;
             return Ok(());
         }
-        let decision = if (lost || q["context_plan"]["cache_photo_makeup"] == true) && phase == "READY" {
+        let decision = if (lost || remaining || q["context_plan"]["cache_photo_makeup"] == true)
+            && phase == "READY"
+        {
             // Plan with the remaining pages even if the incomplete batch looks
             // like a reminder or an acknowledgement to the local text router.
+            if remaining {
+                q["reading"] = parsed(&row["intent_result"])["reading"].clone();
+            }
             let claimed = store.connection().execute("UPDATE questions SET status='CLASSIFYING'
                 WHERE id=? AND status='READY' AND updated_at IS ?",params![id,row["updated_at"].as_f64()])?;
             Ok(if claimed != 0 { IntakeOutcome::Plan } else { IntakeOutcome::Stop })
-        } else if lost {
+        } else if lost || remaining {
             Ok(IntakeOutcome::Classified)
         } else {
             begin(store, st, &mut row, &mut q, local, now())

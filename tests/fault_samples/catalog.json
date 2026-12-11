@@ -2097,6 +2097,16 @@
       "historical_ref": "AA-098，合成卷页、批改记录和两轮规划回复"
     },
     {
+      "case_id": "FS-TICKET-067",
+      "domain": "ticket",
+      "title": "已交付的零星讲解自动补讲整卷余题，逐篇扣除已讲题号，扣空后跳过",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_067_auto_remaining_batch",
+      "historical_ref": "AA-099，合成工单、卷页和整批规划回复"
+    },
+    {
       "case_id": "FS-INFRA-020",
       "domain": "infrastructure",
       "title": "聊天区不足设置下限时告警并限频，恢复记录信息",

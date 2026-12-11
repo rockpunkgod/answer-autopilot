@@ -1,6 +1,8 @@
 //! Worksheet coverage and answer review shared by the worker and workbench.
 mod photos;
 mod planning;
+#[cfg(feature = "native-ocr")]
+pub(crate) use planning::same_label;
 pub(crate) mod summary;
 mod supplements;
 

@@ -20,6 +20,11 @@ pub fn assemble(
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
+    if let Some(original) = makeup["remaining_plan"].as_object()
+        && context["remaining_makeup"] != true
+    {
+        context.as_object_mut().unwrap().extend(original.clone());
+    }
     let saved = context["catalog_ids"]
         .as_array()
         .cloned()

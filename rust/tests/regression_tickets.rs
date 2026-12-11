@@ -10,6 +10,359 @@ use std::time::Duration;
 
 #[cfg(feature = "native-ocr")]
 #[test]
+fn fs_ticket_067_auto_remaining_batch() {
+    use answer_autopilot::{
+        config::Settings, model_prompts::PlanningOrder, planning::classifier::Planner,
+        question_context::before_photo_reviews, worker::makeup,
+    };
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
+    let mut st = Settings::load(dir.path());
+    st.values["test_mode"] = false.into();
+    st.values["duty_timezone"] = "UTC".into();
+    st.values["duty_hours"] = "09:00-17:00".into();
+    let at: DateTime<Utc> = "2026-01-08T09:00:00Z".parse().unwrap();
+    let db = store.connection();
+    db.execute(
+        "INSERT INTO groups(name,enabled) VALUES('合成甲群',1),('合成乙群',0)",
+        [],
+    )
+    .unwrap();
+    let reading = json!({"find_wrong":true,"explain":[],"writing":false});
+    let delivered = json!([
+        {"type":"阅读理解","material":"阅读C篇","targets":"28,30,31","images":[1]},
+        {"type":"完形填空","material":"合成完形","targets":"41,44","images":[3]}
+    ]);
+    for (i, case) in [
+        "符合",
+        "已整批",
+        "已补余题",
+        "点题号",
+        "原话点题",
+        "已判错",
+        "过期",
+        "关群",
+        "自身是子单",
+        "已有子单",
+        "尚未发送",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = i as i64 + 1;
+        let group = if *case == "关群" {
+            "合成乙群"
+        } else {
+            "合成甲群"
+        };
+        let sent = at
+            - if *case == "过期" {
+                TimeDelta::hours(25)
+            } else {
+                TimeDelta::minutes(5)
+            };
+        let mut intent = json!({"reading":reading});
+        let mut context = json!({"scope":"specific","catalog_ids":[10*id,10*id+1,10*id+2]});
+        let mut grading = Value::Null;
+        let mut words = "帮我看看";
+        let mut status = "SENT";
+        match *case {
+            "已整批" => context["scope"] = "all_batch".into(),
+            "已补余题" => context["scope"] = "remaining_batch".into(),
+            "点题号" => intent["reading"]["explain"] = json!([28]),
+            "原话点题" => words = "帮我看看28、30",
+            "已判错" => {
+                grading =
+                    json!({"images":[{"status":"GRADED","materials":[{"verified_wrong":[28]}]}]})
+            }
+            "自身是子单" => context["photo_makeup_of"] = 99.into(),
+            "尚未发送" => status = "ANSWERED",
+            _ => {}
+        }
+        db.execute("INSERT INTO questions(id,group_name,student,status,created_at,sent_at,updated_at,ack_at,kind,plan,context_plan,intent_result,grading)
+            VALUES(?,?,'合成学生',?,?,?,?,?,'阅读理解',?,?,?,?)",
+            params![id,group,status,sent.to_rfc3339(),sent.to_rfc3339(),1.,42.,delivered.to_string(),context.to_string(),intent.to_string(),grading.to_string()]).unwrap();
+        for (offset, kind, text) in [
+            (0, "image", "合成卷页甲"),
+            (1, "image", "合成卷页乙"),
+            (2, "image", "合成完形页"),
+            (3, "text", words),
+        ] {
+            db.execute(
+                "INSERT INTO messages(id,question_id,group_name,sender,side,role,kind,text,seen_at)
+                VALUES(?,?,?,'合成学生','left','student',?,?,?)",
+                params![10 * id + offset, id, group, kind, text, sent.to_rfc3339()],
+            )
+            .unwrap();
+        }
+    }
+    db.execute("INSERT INTO questions(group_name,student,status,context_plan) VALUES('合成甲群','合成学生','SKIPPED',?)",
+        [json!({"photo_makeup_of":10}).to_string()]).unwrap();
+    let scan = |store: &mut Store, when| {
+        let tx = store.connection_mut().transaction().unwrap();
+        makeup::scan(&tx, &st, when).unwrap();
+        tx.commit().unwrap();
+    };
+    let children = |store: &Store| {
+        rows(
+            store.connection(),
+            "SELECT * FROM questions WHERE json_extract(context_plan,'$.remaining_makeup')=1",
+            [],
+        )
+        .unwrap()
+    };
+    scan(&mut store, at - TimeDelta::minutes(1));
+    assert!(children(&store).is_empty());
+    scan(&mut store, at);
+    let rows_found = children(&store);
+    let [child] = rows_found.as_slice() else {
+        panic!("unexpected children: {rows_found:?}")
+    };
+    assert_eq!(child["group_name"], "合成甲群");
+    assert_eq!(child["student"], "合成学生");
+    assert_eq!(child["status"], "READY");
+    assert_eq!(child["ack_state"], "SENT");
+    assert_eq!(child["ack_at"], 42.);
+    let id = child["id"].as_i64().unwrap();
+    let get = |key: &str| store.get(&format!("{key}:{id}")).unwrap().unwrap();
+    assert_eq!(
+        get("deadline_from").as_f64().unwrap(),
+        at.timestamp() as f64
+    );
+    let sources = get("photo_sources");
+    assert_eq!(sources["source"], 1);
+    assert_eq!(sources["words"], json!([13]));
+    assert_eq!(sources["images"], json!([10, 11, 12]));
+    assert_eq!(sources["background"], false);
+    let evidence = before_photo_reviews(&store, child, "合成老师", 1500).unwrap();
+    let ctx = evidence.plan;
+    let mut reset = child.clone();
+    reset["context_plan"] = Value::Null;
+    assert_eq!(
+        before_photo_reviews(&store, &reset, "合成老师", 1500)
+            .unwrap()
+            .plan,
+        ctx
+    );
+    assert_eq!(ctx["scope"], "remaining_batch");
+    assert_eq!(ctx["photo_makeup_of"], 1);
+    assert_eq!(ctx["source_question_ids"], json!([1]));
+    assert_eq!(
+        ctx["delivered_tasks"],
+        json!([
+            {"type":"阅读理解","material":"阅读C篇","targets":"28,30,31","page_ids":[10]},
+            {"type":"完形填空","material":"合成完形","targets":"41,44","page_ids":[12]}
+        ])
+    );
+    assert_eq!(
+        evidence
+            .catalog
+            .iter()
+            .map(|p| &p["id"])
+            .collect::<Vec<_>>(),
+        [&json!(10), &json!(11), &json!(12)]
+    );
+    assert!(evidence.parts.iter().all(|p| p["role"] == "student"));
+    assert!(evidence.parts.iter().any(|p| p["text"] == "帮我看看"));
+    let note = format!("自动补讲第 1 单当时没讲到的题：新建第 {id} 单");
+    assert_eq!(
+        rows(
+            store.connection(),
+            "SELECT question_id FROM events WHERE text=? ORDER BY question_id",
+            [note]
+        )
+        .unwrap(),
+        [json!({"question_id":1}), json!({"question_id":id})]
+    );
+    scan(&mut store, at + TimeDelta::minutes(1));
+    assert_eq!(children(&store).len(), 1);
+
+    let mut q = json!({"id":id,"parts":evidence.parts,"image_catalog":evidence.catalog,"context_plan":ctx,"reading":reading});
+    let tasks = json!([
+        {"type":"阅读理解","material":"C 篇","targets":"28-31","images":[1]},
+        {"type":"阅读理解","material":"D 篇","targets":"32-35","images":[2]},
+        {"type":"完形填空","material":"合成完形","targets":"41-45","images":[3]}
+    ]);
+    let classify = |q: &Value, tasks: &Value| {
+        let mut calls = vec![];
+        let plan = Planner::classify_catalog(q, &PlanningOrder::default(), &Value::Null, &Value::Null,
+            None, |_,_,purpose| {
+                calls.push(purpose.is_some());
+                Ok(if purpose.is_none() {
+                    json!({"type":"阅读理解","scope":"specific","needs_answer":false,"tasks":[tasks[0]]})
+                } else {
+                    json!({"tasks":tasks,"source_question_ids":[1]})
+                }.to_string())
+            }).unwrap();
+        assert_eq!(calls, [false, true]);
+        assert_eq!(plan["context_plan"]["scope"], "remaining_batch");
+        assert_eq!(
+            plan["context_plan"]["delivered_tasks"],
+            q["context_plan"]["delivered_tasks"]
+        );
+        plan
+    };
+    let plan = classify(&q, &tasks);
+    let numbers = |t: &Value| {
+        answer_autopilot::intake_text::question_numbers(t["targets"].as_str().unwrap())
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        plan["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(numbers)
+            .collect::<Vec<_>>(),
+        [vec![29], vec![32, 33, 34, 35], vec![42, 43, 45]]
+    );
+    assert_eq!(plan["needs_answer"], true);
+    // Even with current student photos (AA-098 eligible), re-planning stays in remaining_batch.
+    q["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"question_id":id,"id":999,"kind":"image","role":"student"}));
+    let mut collision = tasks.clone();
+    collision[1]["targets"] = "28,32-35".into();
+    collision[1]["images"] = json!([1, 2]);
+    assert_eq!(
+        numbers(&classify(&q, &collision)["tasks"][1]),
+        vec![28, 32, 33, 34, 35]
+    );
+    // One stable source page can identify a reworded title. A shared page cannot
+    // identify two articles that use the same question numbers.
+    let mut renamed = tasks.clone();
+    q["context_plan"]["delivered_tasks"][0]["material"] = "A synthetic garden".into();
+    renamed[0]["material"] = "Volunteers plant herbs".into();
+    assert_eq!(numbers(&classify(&q, &renamed)["tasks"][0]), vec![29]);
+    renamed[0]["material"] = "A synthetic garden".into();
+    renamed[1]["material"] = "A synthetic bridge".into();
+    renamed[1]["targets"] = "28-31".into();
+    renamed[1]["images"] = json!([1, 2]);
+    assert_eq!(
+        numbers(&classify(&q, &renamed)["tasks"][1]),
+        vec![28, 29, 30, 31]
+    );
+    // C and D can have identical question numbers on the very same source page.
+    let shared_page = json!({"id":10,"question_id":1,"kind":"image","role":"student",
+        "image_number":1,"text":"C\nA garden.\n1. Why?\n2. How?\nD\nA bridge.\n1. Where?\n2. When?"});
+    let mut shared = q.clone();
+    shared["image_catalog"] = json!([shared_page]);
+    shared["parts"] = json!([shared_page,{"id":13,"question_id":1,"kind":"text","role":"student","text":"帮我看看"}]);
+    shared["context_plan"]["delivered_tasks"] = json!([
+        {"type":"阅读理解","material":"C 篇","targets":"1","page_ids":[10]}
+    ]);
+    let same_page_tasks = json!([
+        {"type":"阅读理解","material":"C 篇","targets":"1,2","images":[1]},
+        {"type":"阅读理解","material":"D 篇","targets":"1,2","images":[1]}
+    ]);
+    let same_page = classify(&shared, &same_page_tasks);
+    let remaining = same_page["tasks"].as_array().unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0]["material"], "C 篇");
+    assert_eq!(numbers(&remaining[0]), vec![2]);
+    assert_eq!(remaining[1]["material"], "D 篇");
+    assert_eq!(numbers(&remaining[1]), vec![1, 2]);
+
+    q["context_plan"]["delivered_tasks"] = tasks.clone();
+    let empty = classify(&q, &tasks);
+    assert_eq!(empty["tasks"], json!([]));
+    let db = store.connection();
+    // A cleaned-image re-plan may empty the remaining tasks in ANSWERING.
+    db.execute("UPDATE questions SET status='ANSWERING' WHERE id=?", [id])
+        .unwrap();
+    let mut stale = child.clone();
+    stale["updated_at"] = 1.into();
+    assert!(makeup::skip_if_complete(db, &stale, "ANSWERING", &empty).unwrap());
+    assert_eq!(
+        rows(db, "SELECT status FROM questions WHERE id=?", [id]).unwrap()[0]["status"],
+        "ANSWERING"
+    );
+    assert!(makeup::skip_if_complete(db, child, "ANSWERING", &empty).unwrap());
+    assert_eq!(
+        rows(db, "SELECT status FROM questions WHERE id=?", [id]).unwrap()[0]["status"],
+        "SKIPPED"
+    );
+    db.execute("UPDATE questions SET status='CLASSIFYING' WHERE id=?", [id])
+        .unwrap();
+    assert!(makeup::skip_if_complete(db, child, "CLASSIFYING", &empty).unwrap());
+    assert_eq!(
+        rows(db, "SELECT status,answer FROM questions WHERE id=?", [id]).unwrap()[0],
+        json!({"status":"SKIPPED","answer":null})
+    );
+    assert_eq!(
+        rows(
+            db,
+            "SELECT text FROM events WHERE question_id=? AND text LIKE '%已讲完全部题%'",
+            [id]
+        )
+        .unwrap()
+        .len(),
+        2
+    );
+    scan(&mut store, at + TimeDelta::minutes(2));
+    assert_eq!(children(&store).len(), 1);
+}
+
+#[cfg(feature = "native-ocr")]
+#[test]
+fn fs_ticket_067_auto_remaining_batch_test_mode() {
+    use answer_autopilot::{config::Settings, worker::makeup};
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("fixture.db")).unwrap();
+    let mut st = Settings::load(dir.path());
+    st.values["test_mode"] = true.into();
+    st.values["test_group"] = "合成测试群".into();
+    st.values["groups"] = json!(["合成正式群", "合成测试群"]);
+    let at: DateTime<Utc> = "2026-01-08T09:00:00Z".parse().unwrap();
+    let sent = (at - TimeDelta::minutes(5)).to_rfc3339();
+    let db = store.connection();
+    for (id, group) in [(1, "合成正式群"), (2, "合成测试群")] {
+        // Both groups are enabled in SQLite, so only the test-mode group rule
+        // can distinguish these otherwise identical eligible tickets.
+        db.execute("INSERT INTO groups(name,enabled) VALUES(?,1)", [group])
+            .unwrap();
+        let context = json!({"scope":"specific","catalog_ids":[10*id]});
+        let plan = json!([{"type":"阅读理解","material":"C 篇","targets":"1","images":[1]}]);
+        let intent = json!({"reading":{"find_wrong":true,"explain":[],"writing":false}});
+        db.execute(
+            "INSERT INTO questions(id,group_name,student,status,created_at,sent_at,kind,plan,context_plan,intent_result)
+             VALUES(?,?,'合成学生','SENT',?,?,'阅读理解',?,?,?)",
+            params![id, group, sent, sent, plan.to_string(), context.to_string(), intent.to_string()],
+        )
+        .unwrap();
+        for (offset, kind, text) in [(0, "image", "合成卷页"), (1, "text", "帮我看看")] {
+            db.execute(
+                "INSERT INTO messages(id,question_id,group_name,sender,side,role,kind,text,seen_at)
+                 VALUES(?,?,?,'合成学生','left','student',?,?,?)",
+                params![10 * id + offset, id, group, kind, text, sent],
+            )
+            .unwrap();
+        }
+    }
+    let tx = store.connection_mut().transaction().unwrap();
+    makeup::scan(&tx, &st, at).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        rows(
+            store.connection(),
+            "SELECT group_name,status,json_extract(context_plan,'$.photo_makeup_of') AS source
+             FROM questions WHERE json_extract(context_plan,'$.remaining_makeup')=1",
+            [],
+        )
+        .unwrap(),
+        [json!({"group_name":"合成测试群","status":"READY","source":2})]
+    );
+}
+
+#[cfg(feature = "native-ocr")]
+#[test]
 fn fs_ticket_066_review_whole_batch_without_confirmed_wrong_numbers() {
     use answer_autopilot::{model_prompts::PlanningOrder, planning::classifier::Planner};
 

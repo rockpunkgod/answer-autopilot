@@ -16,6 +16,7 @@ use answer_vision::{
 
 const REVIEW: &str = include_str!("../../resources/batch_plan_review.txt");
 pub mod passage_pages;
+mod remaining;
 fn own(p: &Value) -> &str {
     s(p.get("student_text").unwrap_or(&p["text"]))
 }
@@ -58,12 +59,24 @@ fn unscoped_photo_request(q: &Value) -> bool {
                 return false;
             }
             // Resolved quote replies carry the student's own words separately.
-            if let Some(words) = p["student_text"].as_str() {
-                return SUBSET.is_match(words);
-            }
-            let words = s(&p["text"]);
-            !truthy(&p["quoted"]) && !quoted_text(words).unwrap_or(true) && SUBSET.is_match(words)
+            let words = own(p);
+            (p["student_text"].is_string()
+                || !truthy(&p["quoted"]) && !quoted_text(words).unwrap_or(true))
+                && (SUBSET.is_match(words) || named(words).is_ok_and(|ns| !ns.is_empty()))
         })
+}
+
+pub(crate) fn review_ungraded_batch(q: &Value, kind: &str, pointed: bool) -> bool {
+    let read = &q["reading"];
+    read["find_wrong"] == true
+        && items(&read["explain"]).is_empty()
+        && read["writing"] != true
+        && is_objective(kind)
+        && !truthy(&q["resend"])
+        && !q["intent"]["material_source_question_id"].is_i64()
+        && !pointed
+        && unscoped_photo_request(q)
+        && crate::brain::marking::wrong_numbers(q, &Value::Null, "", None).is_empty()
 }
 
 fn parse_raw(raw: &str) -> (Value, String) {
@@ -267,9 +280,11 @@ impl Planner<'_> {
     ) -> Result<Value, String> {
         let bound = crate::worker::requested_material::scope(q);
         let q = bound.as_ref().unwrap_or(q);
-        if let Some(plan) = local_intent::corrected_choice_plan(q)
-            .or_else(|| checked_papers::wrong_batches::plan(q))
-            .or_else(|| checked_papers::photo_only_plan(verified, q))
+        let makeup = q["context_plan"]["remaining_makeup"] == true;
+        if !makeup
+            && let Some(plan) = local_intent::corrected_choice_plan(q)
+                .or_else(|| checked_papers::wrong_batches::plan(q))
+                .or_else(|| checked_papers::photo_only_plan(verified, q))
         {
             return Ok(plan);
         }
@@ -363,7 +378,7 @@ impl Planner<'_> {
             json!({"role":"user","content":material}),
         ];
         let (mut v, initial) = parse_raw(&chat(&messages, 120, None)?);
-        if let Some(binding) = q["intent"].get("requested_material") {
+        if !makeup && let Some(binding) = q["intent"].get("requested_material") {
             // The student's delivery of the requested material fixes the scope even if the
             // model returns an empty plan, a batch request or a generic request for photos.
             return Ok(requested_plan(binding, &v));
@@ -432,24 +447,23 @@ impl Planner<'_> {
         let individually_located = can_scope && photo_pointer::individual_requests(q, points);
         let clarifying = can_scope && scan.needs_number(q);
         let pointer_source = q["intent"]["material_source_question_id"].as_i64();
-        let review_ungraded_batch = read["find_wrong"] == true
-            && items(&read["explain"]).is_empty()
-            && read["writing"] != true
-            && is_objective(kind)
-            && !truthy(resend)
-            && pointer_source.is_none()
-            && !clarifying
-            && !individually_located
-            && unscoped_photo_request(q)
-            && crate::brain::marking::wrong_numbers(q, &Value::Null, "", None).is_empty();
-        if pointer_source.is_some() || clarifying || individually_located && batch(scope) {
+        let review_ungraded_batch =
+            review_ungraded_batch(q, kind, clarifying || individually_located);
+        if makeup {
+            scope = "remaining_batch";
+        } else if pointer_source.is_some() || clarifying || individually_located && batch(scope) {
             scope = "specific";
         } else if review_ungraded_batch {
             scope = "all_batch";
         }
         if batch(scope) {
             messages.push(json!({"role":"assistant","content":initial}));
-            let review = if review_ungraded_batch {
+            let review = if makeup {
+                format!(
+                    "{REVIEW}\n本次补讲由程序比对上次范围。先列原单所有篇目和每篇全部可辨题号，包括已经讲过的；同篇尽量沿用此前材料名称。每个任务核对学生答案。原单任务：{}",
+                    prev["delivered_tasks"]
+                )
+            } else if review_ungraded_batch {
                 format!(
                     "{REVIEW}\n没判出错题，按整批讲。请在各篇任务的 focus 中要求逐题核对学生所写答案和正确答案，扣除学生明确已懂的题。"
                 )
@@ -467,6 +481,8 @@ impl Planner<'_> {
                     .get("coverage")
                     .cloned()
                     .unwrap_or_else(|| json!([]));
+            } else if makeup {
+                return Err("补讲整批复核未返回任务，请重新规划".into());
             }
         }
         let mut tasks = clean_tasks(&v["tasks"], kind, &target, read["writing"].as_bool());
@@ -506,7 +522,7 @@ impl Planner<'_> {
         };
         let mut selected_ids = selected(&tasks);
         sources.extend(associate(&selected_ids));
-        if batch(scope) && truthy(&q["cleaned_images"]) {
+        if makeup || batch(scope) && truthy(&q["cleaned_images"]) {
             sources.extend(valid(&prev["source_question_ids"]));
         }
         sources.extend(pointer_source);
@@ -691,25 +707,37 @@ impl Planner<'_> {
         }
         gap::complete_option_banks(&mut tasks, catalog, &q["id"]);
         sources.extend(pointer_source);
+        if makeup {
+            tasks = remaining::subtract(tasks, prev, catalog)?;
+        }
         let kind = tasks.first().map_or(kind, |t| s(&t["type"]));
         let missing = !is_writing(kind)
             && kind != "客观题方法"
             && !(clarifying && tasks.iter().all(|t| truthy(&t["clarify_photo_number"])))
             && context_missing(q, truthy(&v["context_missing"]));
-        let needs = pointed
+        let needs = makeup
+            || pointed
             || clarifying
             || matches!(q["intent"]["category"].as_u64(), Some(1..=6))
             || v.get("needs_answer").is_none_or(truthy);
-        let reason = if clarifying {
+        let reason = if makeup {
+            "接着补讲原单尚未交付的题".to_owned()
+        } else if clarifying {
             "照片上有多道题，请学生补充所指题号".to_owned()
         } else if review_ungraded_batch {
             "学生未点题号，没判出错题，按整批讲".to_owned()
         } else {
             field(&v["reason"], "")
         };
+        let mut context = if makeup { prev.clone() } else { json!({}) };
+        context["scope"] = scope.into();
+        if !makeup {
+            context["source_question_ids"] = json!(sources);
+        }
+        context["coverage"] = v.get("coverage").cloned().unwrap_or_else(|| json!([]));
         Ok(
-            json!({"needs_answer":needs,"type":kind,"targets":target,"reason":reason,"context_missing":missing,"tasks":tasks,
-            "context_plan":{"scope":scope,"source_question_ids":sources,"coverage":v.get("coverage").cloned().unwrap_or_else(||json!([]))}}),
+            json!({"needs_answer":needs,"type":kind,"targets":target,"reason":reason,
+            "context_missing":missing,"tasks":tasks,"context_plan":context}),
         )
     }
 }

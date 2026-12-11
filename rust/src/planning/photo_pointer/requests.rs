@@ -99,7 +99,9 @@ fn writing_task(task: &Value) -> bool {
 /// Finalize both initial planning and re-planning from cleaned images.
 /// Return newly recovered photo groups so the worker can record the omissions.
 pub(crate) fn bind(q: &Value, plan: &mut Value) -> Vec<String> {
-    if q["intent"]["requested_material"]["source_question_id"].is_i64() {
+    if q["context_plan"]["remaining_makeup"] == true
+        || q["intent"]["requested_material"]["source_question_id"].is_i64()
+    {
         return vec![];
     }
     let mut groups = photo_groups(q);
