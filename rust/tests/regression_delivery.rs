@@ -178,6 +178,8 @@ fn fs_delivery_020_alias_salutation() {
         ("甲💭", Some("＠甲💭 "), "＠甲 "),
         ("💭", None, "＠💭 "),
         ("乙C", None, "＠乙C "),
+        ("wx-blank-0123456789abcdef0123456789abcdef", None, "＠ "),
+        ("wx-visual-0123456789abcdef0123456789abcdef", None, ""),
     ] {
         let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let group = "合成群";
@@ -632,6 +634,35 @@ const ACK_STUDENT: &str = "FixtureOne";
 const ACK_START: &str = "2026-01-10T10:10:13+09:00";
 const ACK_SEEN: &str = "2026-01-10T10:10:30+09:00";
 
+#[test]
+fn fs_read_052_only_named_ack_ledger_entries_cover_readback() {
+    use answer_autopilot::cursor::fingerprint::ledger_covers;
+
+    for (sent, observed, covered) in [
+        ("＠ 收到", "＠ 收到", false),
+        ("＠学生甲 收到", "@ 学生甲收到", true),
+    ] {
+        let bubble = json!({"side":"right","kind":"text","text":observed});
+        let receipt = json!({"kind":"ack","text":sent});
+        assert_eq!(ledger_covers(&bubble, &receipt), covered, "{sent}");
+    }
+}
+
+#[test]
+fn fs_read_052_blank_ack_has_its_own_send_boundary() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let student = "wx-blank-0123456789abcdef0123456789abcdef";
+    seed_answered(&store, ACK_GROUP, student, "READY", "DUE", "");
+    let mut ui = MockWindow::new(2000.);
+    ui.before["tail"] = json!([{"side":"right","kind":"text","fingerprint":"收到"}]);
+    ui.recovered.push_back(Some(true));
+    let mut settings = cfg();
+    settings.ack_text = ACK_BODY;
+    delivery::send_due(store.connection_mut(), &mut ui, ACK_GROUP, &settings, None).unwrap();
+    assert_eq!(ui.typed, ["＠ 收到"]);
+    assert_eq!(ui.sent_clicks, 1);
+}
+
 fn ack_checkpoint(store: &mut Store) -> (i64, f64) {
     let tail = [
         json!({"side":"left","kind":"text","sender":ACK_STUDENT,"fingerprint":"fixturecontext"}),
@@ -641,7 +672,16 @@ fn ack_checkpoint(store: &mut Store) -> (i64, f64) {
 }
 
 fn ack_checkpoint_with(store: &mut Store, tail: &[Value], stored: usize) -> (i64, f64) {
-    let qid = seed_answered(store, ACK_GROUP, ACK_STUDENT, "READY", "DUE", "");
+    ack_checkpoint_for(store, tail, stored, ACK_STUDENT)
+}
+
+fn ack_checkpoint_for(
+    store: &mut Store,
+    tail: &[Value],
+    stored: usize,
+    student: &str,
+) -> (i64, f64) {
+    let qid = seed_answered(store, ACK_GROUP, student, "READY", "DUE", "");
     for row in &tail[..stored] {
         store.connection().execute(
             "INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,question_id,seen_at) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -683,6 +723,50 @@ fn ack_checkpoint_with(store: &mut Store, tail: &[Value], stored: usize) -> (i64
         .unwrap();
     assert_eq!(pending["phase"], "submitting");
     (qid, at)
+}
+
+#[test]
+fn fs_read_052_readback_does_not_credit_the_other_blank_recipient() {
+    let first = "wx-blank-00000000000000000000000000000001";
+    let second = "wx-blank-00000000000000000000000000000002";
+    for observed in ["＠ 收到", "收到"] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let tail = [
+            json!({"side":"left","kind":"text","sender":first,"fingerprint":"syntheticcontext"}),
+            json!({"side":"left","kind":"text","sender":first,"fingerprint":"syntheticquestion"}),
+        ];
+        let (qid, at) = ack_checkpoint_for(&mut store, &tail, 2, first);
+        let next = seed_answered(&store, ACK_GROUP, second, "READY", "DUE", "");
+        read_ack(
+            &mut store, ACK_GROUP, "10:10", observed, false, false, false,
+        );
+        let state = |store: &Store, id| {
+            store
+                .connection()
+                .query_row("SELECT ack_state FROM questions WHERE id=?", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(state(&store, next), "DUE");
+        let pending = store
+            .get(&format!("delivery_pending:{qid}"))
+            .unwrap()
+            .unwrap();
+        let proven = observed.starts_with('＠');
+        assert_eq!(pending["reader_ack_id"].is_i64(), proven);
+        let mut ui = MockWindow::new(at + 30.);
+        let result = delivery::send_due(store.connection_mut(), &mut ui, ACK_GROUP, &cfg(), None);
+        assert_eq!(result.is_ok(), proven);
+        assert_eq!(ui.sent_clicks, 0);
+        assert_eq!(state(&store, qid), if proven { "SENT" } else { "DUE" });
+        assert_eq!(state(&store, next), "DUE");
+        let entries = ledger::recent(store.connection(), ACK_GROUP, 10).unwrap();
+        assert_eq!(entries.len(), usize::from(proven));
+        if proven {
+            assert_eq!(entries[0]["question_id"], qid);
+        }
+    }
 }
 
 fn read_ack(

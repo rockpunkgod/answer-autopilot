@@ -1,6 +1,8 @@
 'use strict';
 const $ = (s, el = document) => el.querySelector(s);
+const displayText = s => String(s ?? '').replace(/\bwx-blank-[0-9a-fA-F]{32}\b/g, '（空白昵称）');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const shown = s => esc(displayText(s));
 const STATUS = {COLLECTING:'收集中',READY:'待分析',CLASSIFYING:'分析中',NEEDS_CONTEXT:'补语境中',CLASSIFIED:'待作答',ANSWERING:'作答中',
   ANSWERED:'待发送',SENDING:'发送中',SENT:'已发送',IGNORED:'非问题',SKIPPED:'已跳过',HUMAN:'人工已答',FAILED:'失败'};
 const OPEN = ['COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED','SENDING'];
@@ -63,7 +65,7 @@ async function refreshShell() {
   $('#pauseBtn').textContent = o.paused ? '恢复运行' : '暂停全部';
   $('#pauseBtn').className = 'btn' + (o.paused ? ' primary' : '');
   const banners = [];
-  if ((o.late || []).length) banners.push(['bad', `有 ${o.late.length} 道题超时：` + o.late.map(l => `#${l.id} ${l.student} ${l.kind === 'answer' ? `${l.minutes} 分钟未答完（时限 ${o.deadlines.answer} 分钟）` : `${l.minutes} 分钟未回“收到”（时限 ${o.deadlines.ack} 分钟）`}`).join('；'), '#/questions', '查看']);
+  if ((o.late || []).length) banners.push(['bad', `有 ${o.late.length} 道题超时：` + o.late.map(l => `#${l.id} ${displayText(l.student)} ${l.kind === 'answer' ? `${l.minutes} 分钟未答完（时限 ${o.deadlines.answer} 分钟）` : `${l.minutes} 分钟未回“收到”（时限 ${o.deadlines.ack} 分钟）`}`).join('；'), '#/questions', '查看']);
   if (o.test_mode) banners.push(['warn', `测试模式：全天收题、全天作答，只处理「${o.test_mode.group}」群；其他群暂停读取和发送。`, '#/settings', '关闭测试模式']);
   if (o.remote) banners.push(['warn', `“${o.remote}”正在操作企业微信窗口，程序暂停读取和发送；闲置 3 分钟或离开那一页会自动交还。`, '#/wecom', '查看']);
   if (!o.groups.length) banners.push(['info', '欢迎使用，请先添加需要答疑的企业微信群。', '#/groups', '添加群']);
@@ -101,7 +103,7 @@ pages.overview = {
       <div class="section-title"><h2>后台正在做</h2><span class="muted small">每 5 秒刷新</span></div>
       <div class="card timeline" style="margin-bottom:14px">${acts.length ? acts.map(a => `<div>
         <time>${a.slot === 'window' ? '窗口' : '模型'}</time>
-        <span style="flex:1">${esc(a.what)}${a.question_id ? ` <a href="javascript:void 0" data-open="${a.question_id}">#${a.question_id}</a>` : ''}</span>
+        <span style="flex:1">${shown(a.what)}${a.question_id ? ` <a href="javascript:void 0" data-open="${a.question_id}">#${a.question_id}</a>` : ''}</span>
         <span class="muted small" style="${a.seconds > 300 ? 'color:var(--warn)' : ''}">已 ${dur(a.seconds)}</span></div>`).join('')
         : '<div class="muted">空闲</div>'}</div>
       ${o.scheduler && o.scheduler.tasks ? `<details class="card" style="margin-bottom:14px"><summary><b>调度任务表</b>
@@ -127,7 +129,7 @@ pages.overview = {
       <div class="section-title"><h2>群</h2><a class="btn sm" href="#/groups">管理群</a></div>
       <div class="grid groups">${o.groups.map(groupCard).join('') || '<div class="empty">还没有群，到“群管理”添加</div>'}</div>
       <div class="section-title"><h2>最近动态</h2><a class="btn sm" href="#/logs">全部日志</a></div>
-      <div class="card timeline">${o.events.map(e => `<div><time>${clock(e.at)}</time><span class="lv-${e.level}">${esc(e.text)}</span></div>`).join('') || '<div class="muted">暂无</div>'}</div>`;
+      <div class="card timeline">${o.events.map(e => `<div><time>${clock(e.at)}</time><span class="lv-${e.level}">${shown(e.text)}</span></div>`).join('') || '<div class="muted">暂无</div>'}</div>`;
     bindSwitches(view);
     bindCalibrate(view);
     view.querySelectorAll('[data-open]').forEach(a => a.onclick = () => openQuestion(a.dataset.open));
@@ -168,7 +170,7 @@ function archPanel(a, dur) {
         ${n.count ? `<span class="arch-count" title="此刻在这一步的题">${n.count}</span>` : ''}</div>
       <div class="arch-sub">${esc(n.sub)}<span class="arch-slot">${ARCH_SLOT[n.id] || '模型线程'}</span></div>
       ${n.lines.map(l => `<div class="arch-line">${esc(l)}</div>`).join('')}
-      ${n.now.map(x => `<div class="arch-now">正在：${esc(x.what)}${x.question_id ? ` <a href="javascript:void 0" data-open="${x.question_id}">#${x.question_id}</a>` : ''}
+      ${n.now.map(x => `<div class="arch-now">正在：${shown(x.what)}${x.question_id ? ` <a href="javascript:void 0" data-open="${x.question_id}">#${x.question_id}</a>` : ''}
         <span class="muted">· 已 ${dur(x.seconds || 0)}</span></div>`).join('')}
     </div>`;
   const byId = Object.fromEntries(a.nodes.map(n => [n.id, n]));
@@ -179,7 +181,7 @@ function archPanel(a, dur) {
       <span class="muted small">实时状态 · 每 5 秒刷新 · 数字是此刻停在这一步的题数</span></div>
     <div class="card arch">
       <div class="arch-window"><b>企业微信窗口</b><span class="muted small">一次只做一件事（读群、发消息、翻记录轮流）</span>
-        <span>${esc(w.what || '空闲')}${w.seconds ? `<span class="muted"> · 已 ${dur(w.seconds)}</span>` : ''}</span></div>
+        <span>${shown(w.what || '空闲')}${w.seconds ? `<span class="muted"> · 已 ${dur(w.seconds)}</span>` : ''}</span></div>
       ${lane('① 收题', ['read', 'collect', 'intent'])}
       ${lane('② 看题、规划', ['u2', 'plan', 'search'])}
       ${lane('③ 作答、发送', ['answer', 'send', 'archive'])}
@@ -195,7 +197,7 @@ function groupCard(g) {
       <label class="switch"><input type="checkbox" data-group="${esc(g.name)}" ${g.enabled ? 'checked' : ''}><span></span></label></div>
     <div class="row">${state}<span class="muted small">处理中 ${g.open ?? 0}</span></div>
     <div class="muted small">最近读取 ${time(g.last_ok_at)}</div>
-    ${g.read_up_to ? `<div class="muted small" title="程序记下的最后一条消息，下次从这里往后读">已读到：${esc(g.read_up_to.who)}「${esc(g.read_up_to.what)}」</div>` : ''}
+    ${g.read_up_to ? `<div class="muted small" title="程序记下的最后一条消息，下次从这里往后读">已读到：${shown(g.read_up_to.who)}「${esc(g.read_up_to.what)}」</div>` : ''}
     <div class="row"><span class="muted small">${g.calibrating ? '校准已读位置中，下一次读取时生效' : ''}</span>
       <button class="btn sm" data-calibrate="${esc(g.name)}" title="把当前最新画面上的消息都算已读，之后的新消息才收题">校准已读位置</button></div>
     ${g.enabled && g.last_error ? `<div class="err">${esc(human(g.last_error))}${(g.viewport_retries || g.error_count) ? `（连续 ${g.viewport_retries || g.error_count} 次${g.retry_in ? `，${g.retry_in} 秒后重试` : ''}）` : ''}</div>` : ''}
@@ -262,7 +264,7 @@ pages.questions = {
     const data = await api('/api/questions?' + query);
     $('#qResults', view).innerHTML = data.items.length ? `<table class="table"><thead><tr><th>#</th><th>时间</th><th>群</th><th>学生</th><th>内容</th><th>题型</th><th>状态</th></tr></thead><tbody>
       ${data.items.map(q => `<tr class="click" data-id="${q.id}"><td>${q.id}</td><td>${time(q.created_at)}</td><td>${esc(q.group_name)}</td>
-        <td>${esc(q.student)}</td><td>${esc(q.preview)}${q.images ? ` <span class="muted small">图×${q.images}</span>` : ''}</td>
+        <td>${shown(q.student)}</td><td>${esc(q.preview)}${q.images ? ` <span class="muted small">图×${q.images}</span>` : ''}</td>
         <td>${esc(q.kind || '—')}<div class="muted small">${esc(q.targets || '')}</div></td>
         <td>${badge(q.status)}${q.last_error ? `<div class="err">${esc(human(q.last_error))}</div>` : ''}</td></tr>`).join('')}
       </tbody></table>` : '<div class="card empty">没有符合条件的题目</div>';
@@ -279,7 +281,7 @@ async function openQuestion(id) {
   const q = data.question;
   const editable = !['SENT', 'SENDING'].includes(q.status);
   $('#drawerBody').innerHTML = `
-    <h2 style="margin:0 0 4px">#${q.id} ${esc(q.student)} ${badge(q.status)}</h2>
+    <h2 style="margin:0 0 4px">#${q.id} ${shown(q.student)} ${badge(q.status)}</h2>
     <div class="meta"><span>群：${esc(q.group_name)}</span><span>题型：${esc(q.kind || '未识别')}</span><span>要讲：${esc(q.targets || '—')}</span>
       <span>收到：${time(q.created_at)}</span>${data.send_after ? `<span>计划发送：${time(data.send_after)}</span>` : ''}<span>发送：${time(q.sent_at)}</span><span>尝试：${q.attempts}</span></div>
     ${q.last_error ? `<div class="banner bad" style="margin:0 0 12px">${esc(human(q.last_error))}</div>` : ''}
@@ -303,13 +305,13 @@ async function openQuestion(id) {
       <span class="actions" style="margin:0"><button class="btn sm" data-act="confirm_segment">已发出</button><button class="btn sm primary" data-act="resend_segment">补发</button></span></div>`
       : data.delivery && data.delivery.retry ? `<div class="banner warn" style="margin:0 0 12px">发送出错，第 ${data.delivery.retry.attempts} 次重试将在稍后进行：${esc(human(data.delivery.retry.error))}</div>` : ''}
     ${data.timeline && data.timeline.length ? `<h3>处理过程</h3><div class="card timeline">${data.timeline.map(e =>
-      `<div><time>${clock(e.at)}</time><span class="lv-${e.level}">${esc(e.text)}</span></div>`).join('')}</div>` : ''}
+      `<div><time>${clock(e.at)}</time><span class="lv-${e.level}">${shown(e.text)}</span></div>`).join('')}</div>` : ''}
     <h3>学生发来的 ${['localhost','127.0.0.1'].includes(location.hostname) ? '<button class="btn sm" id="addPhotos">补收照片</button>' : ''}</h3>
     ${data.parts.map(p => p.kind === 'image' ? `<div class="bubble img">
         ${p.has_original || p.has_thumb ? `<img src="/api/image?id=${p.id}${p.has_original ? '' : '&variant=thumb'}" data-full="/api/image?id=${p.id}">` : ''}
         <div><div class="muted small">${p.has_original ? '已找到原图' : '只有缩略图'}</div>
         <details><summary>图片识别文字</summary>${esc(p.text || '（未识别出文字）')}</details></div></div>`
-      : `<div class="bubble">${p.quote ? (q => `<div class="muted small" style="border-left:3px solid var(--line);padding-left:8px;margin-bottom:6px">引用 ${esc(q.sender)}：${esc(q.text)}</div>`)(JSON.parse(p.quote)) : ''}${esc(p.text)}</div>`).join('')}
+      : `<div class="bubble">${p.quote ? (q => `<div class="muted small" style="border-left:3px solid var(--line);padding-left:8px;margin-bottom:6px">引用 ${shown(q.sender)}：${esc(q.text)}</div>`)(JSON.parse(p.quote)) : ''}${esc(p.text)}</div>`).join('')}
     ${q.grading ? (() => { let g; try { g = JSON.parse(q.grading); } catch { return ''; }
       if (!g.images || !g.images.length) return g.note ? `<h3>看图判对错</h3><div class="card muted small">${esc(g.note)}</div>` : '';
       const markClass = {对: 'ok', 错: 'bad', 未批改: '', 未作答: '', 看不清: 'warn'};
@@ -344,9 +346,9 @@ async function openQuestion(id) {
     </div>
     ${data.thread && data.thread.length ? `<h3>对话记录 <span class="muted small">同一学生最近 24 小时，作答时会自动接上</span></h3>
       <div class="dialog">${data.thread.map(t => `
-        <div class="say student"><div class="who">${esc(q.student)} · ${clock(t.at)} · <a href="javascript:void 0" data-open="${t.id}">#${t.id}</a> ${badge(t.status)}</div>${esc(t.asked || '（无文字）')}</div>
+        <div class="say student"><div class="who">${shown(q.student)} · ${clock(t.at)} · <a href="javascript:void 0" data-open="${t.id}">#${t.id}</a> ${badge(t.status)}</div>${esc(t.asked || '（无文字）')}</div>
         ${t.answer ? `<div class="say teacher"><div class="who">回答 · ${esc(t.kind || '')}</div>${esc(t.answer)}${t.answer.length >= 360 ? '…' : ''}</div>` : ''}`).join('')}
-        <div class="say student now"><div class="who">${esc(q.student)} · 本题 #${q.id}</div>${esc(data.parts.filter(p => p.kind !== 'image').map(p => p.text).join(' ') || '[图片]')}</div>
+        <div class="say student now"><div class="who">${shown(q.student)} · 本题 #${q.id}</div>${esc(data.parts.filter(p => p.kind !== 'image').map(p => p.text).join(' ') || '[图片]')}</div>
       </div>` : ''}
     ${data.history.length ? `<h3>该学生的其他题</h3><div class="card timeline">${data.history.map(h =>
       `<div><time>${clock(h.created_at)}</time><a href="javascript:void 0" data-open="${h.id}">#${h.id} ${esc(h.kind || '')}</a> ${badge(h.status)}</div>`).join('')}</div>` : ''}`;
@@ -702,7 +704,7 @@ pages.settings = {
     $('#testWecom').onclick = async e => { e.target.disabled = true;
       const r = await act('/api/test/wecom', {}).finally(() => { e.target.disabled = false; });
       $('#wecomResult').innerHTML = r.ok ? `当前会话：<b>${esc(r.title)}</b>，窗口 ${r.size.join('×')}<br>` +
-        r.messages.map(m => `${m.side === 'left' ? '←' : m.side === 'right' ? '→' : '·'} ${esc(m.sender)} ${m.kind === 'image' ? '[图片]' : esc(m.text)}`).join('<br>')
+        r.messages.map(m => `${m.side === 'left' ? '←' : m.side === 'right' ? '→' : '·'} ${shown(m.sender)} ${m.kind === 'image' ? '[图片]' : esc(m.text)}`).join('<br>')
         : `<span class="err">${esc(r.error)}</span>`; };
     $('#testLayout').onclick = async e => { e.target.disabled = true; e.target.textContent = '检查中…';
       const r = await act('/api/test/layout', {}).finally(() => { e.target.disabled = false; e.target.textContent = '检查窗口适配'; });
@@ -744,9 +746,9 @@ pages.logs = {
         <input class="input" id="logQuestion" placeholder="题号，如 25" style="width:120px" value="${esc(question)}">
         <button class="btn sm" id="openLog">打开日志文件</button></div>
       <div class="card timeline" style="max-height:40vh;overflow:auto">${events.items.map(e =>
-        `<div><time>${clock(e.at)}</time><span class="lv-${e.level}">${esc(e.text)}</span></div>`).join('') || '<div class="muted">暂无</div>'}</div>
+        `<div><time>${clock(e.at)}</time><span class="lv-${e.level}">${shown(e.text)}</span></div>`).join('') || '<div class="muted">暂无</div>'}</div>
       <div class="section-title"><h2>程序日志</h2></div>
-      <div class="logbox" id="logbox">${esc(log.text) || '（空）'}</div>`;
+      <div class="logbox" id="logbox">${shown(log.text) || '（空）'}</div>`;
     view.querySelectorAll('[data-level]').forEach(c => c.onclick = () => { view.dataset.level = c.dataset.level; render(); });
     $('#logGroup', view).onchange = e => { view.dataset.group = e.target.value; render(); };
     $('#logQuestion', view).onchange = e => { view.dataset.question = e.target.value.replace(/\D/g, ''); render(); };

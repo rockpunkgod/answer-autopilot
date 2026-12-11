@@ -404,7 +404,9 @@ fn sequence(
                 m["kind"] == "image"
                     && m["side"] == r["side"]
                     && (r["side"] == "right"
-                        || norm_name(s(m, "sender")) == norm_name(s(r, "sender")))
+                        || norm_name(s(m, "sender")) == norm_name(s(r, "sender"))
+                        || s(r, "sender").is_empty()
+                            && super::fingerprint::is_blank_sender(s(m, "sender")))
             })
         {
             return None;

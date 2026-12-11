@@ -808,6 +808,176 @@ fn fs_ticket_056_started_and_manually_reopened_tickets_finish_outside_window() {
     );
 }
 
+struct AckReading {
+    category: u8,
+}
+impl LocalModel for AckReading {
+    fn model(&self) -> &str {
+        "offline"
+    }
+    fn chat(
+        &self,
+        body: &Value,
+        _: Option<Duration>,
+        _: Option<Duration>,
+    ) -> Result<Value, String> {
+        let content = if body["format"]["properties"]["category"].is_object() {
+            json!({"category": self.category})
+        } else {
+            json!({"ack_only":true,"writing":false,"find_wrong":false,"knows_result":false,
+                "asks_meaning":false,"material_study_only":false,"draft_requested":false})
+        };
+        Ok(json!({"done":true,"message":{"content":content.to_string()}}))
+    }
+}
+
+#[test]
+fn fs_ticket_065_stickers_after_thanks() {
+    use answer_autopilot::{question_context, worker};
+
+    let sticker = ("Q", None);
+    let original = ("", Some("synthetic/page.png"));
+    let sentence = ("Which sentence describes the picture?", None);
+    for (words, photos, expected) in [
+        ("谢谢老师", vec![sticker, sticker], "IGNORED"),
+        ("", vec![("", None)], "IGNORED"),
+        ("谢谢老师", vec![sentence], "CLASSIFYING"),
+        ("谢谢老师", vec![original], "CLASSIFYING"),
+        ("老师这题为什么选B", vec![sticker], "ANSWERED"),
+        ("老师为什么要用过去时", vec![sticker], "CLASSIFYING"),
+        ("谢谢老师", vec![sticker, original], "CLASSIFYING"),
+        ("", vec![(" 字，2 Q！", None)], "IGNORED"),
+        ("", vec![(" 字，2 Q！A", None)], "CLASSIFYING"),
+    ] {
+        for enabled in [true, false] {
+            let (_dir, mut store, mut st, at) = answer_window();
+            st.values
+                .insert("local_intent_enabled".into(), enabled.into());
+            let db = store.connection();
+            db.execute(
+                "INSERT INTO questions(group_name,student,status,created_at,updated_at)
+                 VALUES('测试','学生甲','READY',?,1)",
+                [at.to_rfc3339()],
+            )
+            .unwrap();
+            let id = db.last_insert_rowid();
+            let add = |kind: &str, text: &str, path: Option<&str>| {
+                db.execute(
+                    "INSERT INTO messages(group_name,sender,role,question_id,kind,text,image_path)
+                     VALUES('测试','学生甲','student',?,?,?,?)",
+                    params![id, kind, text, path],
+                )
+                .unwrap();
+            };
+            if !words.is_empty() {
+                add("text", words, None);
+            }
+            for &(ocr, path) in &photos {
+                add("image", ocr, path);
+            }
+            let mut row = rows(db, "SELECT * FROM questions WHERE id=?", [id])
+                .unwrap()
+                .remove(0);
+            let evidence =
+                question_context::before_photo_reviews(&store, &row, "老师", 1500).unwrap();
+            let mut q = json!({"id":id,"parts":evidence.parts,"image_catalog":evidence.catalog});
+            worker::begin(
+                &mut store,
+                &st,
+                &mut row,
+                &mut q,
+                &AckReading { category: 1 },
+                2.,
+            )
+            .unwrap();
+            let db = store.connection();
+            let status: String = db
+                .query_row("SELECT status FROM questions WHERE id=?", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(status, expected, "{words} {photos:?}");
+            if words.is_empty() && expected == "IGNORED" {
+                assert!(
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE text LIKE '%只发了表情%')",
+                        [],
+                        |r| r.get::<_, bool>(0)
+                    )
+                    .unwrap()
+                );
+            }
+            if enabled && words == "谢谢老师" {
+                assert_eq!(q["reading"]["ack_only"], true);
+            }
+        }
+    }
+}
+
+#[test]
+fn fs_ticket_065_protected_sticker_reply_is_not_ignored() {
+    use answer_autopilot::{question_context, worker};
+    use chrono::TimeDelta;
+
+    let (_dir, mut store, mut st, at) = answer_window();
+    // Without a local reading, bare_ack remains true even for a protected request.
+    st.values
+        .insert("local_intent_enabled".into(), false.into());
+    let db = store.connection();
+    let prior = (at - TimeDelta::minutes(10)).to_rfc3339();
+    let sent = (at - TimeDelta::minutes(5)).to_rfc3339();
+    let received = at.to_rfc3339();
+    db.execute(
+        "INSERT INTO questions(group_name,student,status,created_at,sent_at,answer)
+         VALUES('测试','学生甲','SENT',?,?,'请把题目页补发给我。')",
+        params![prior, sent],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO questions(group_name,student,status,created_at,updated_at)
+         VALUES('测试','学生甲','READY',?,?)",
+        params![received, at.timestamp() as f64],
+    )
+    .unwrap();
+    let id = db.last_insert_rowid();
+    // The separate reminder triggers the existing protected_request path because
+    // requested_material::supplied only accepts text materials.
+    for (kind, text) in [("text", "谢谢老师"), ("image", "Q"), ("text", "@甲老师")] {
+        db.execute(
+            "INSERT INTO messages(group_name,sender,side,role,question_id,kind,text,seen_at)
+             VALUES('测试','学生甲','left','student',?,?,?,?)",
+            params![id, kind, text, received],
+        )
+        .unwrap();
+    }
+    let mut row = rows(db, "SELECT * FROM questions WHERE id=?", [id])
+        .unwrap()
+        .remove(0);
+    let evidence = question_context::before_photo_reviews(&store, &row, "老师", 1500).unwrap();
+    let mut q = json!({"id":id,"parts":evidence.parts,"history":evidence.history,
+        "image_catalog":evidence.catalog,"context_plan":evidence.plan});
+    assert_eq!(q["history"][0]["answer"], "请把题目页补发给我。");
+    let outcome = worker::begin(
+        &mut store,
+        &st,
+        &mut row,
+        &mut q,
+        &AckReading { category: 7 },
+        at.timestamp() as f64 + 120.,
+    )
+    .unwrap();
+    assert!(matches!(outcome, worker::IntakeOutcome::Plan));
+    assert_eq!(q["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(q["parts"][0]["text"], "谢谢老师");
+    let status: String = store
+        .connection()
+        .query_row("SELECT status FROM questions WHERE id=?", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(status, "CLASSIFYING");
+}
+
 #[test]
 fn fs_ticket_007_teacher_mentions_preserve_pending_work_and_isolate_unresolved_reminders() {
     use answer_autopilot::{
@@ -816,26 +986,7 @@ fn fs_ticket_007_teacher_mentions_preserve_pending_work_and_isolate_unresolved_r
     };
 
     // Replay both local replies which originally discarded the reminder (no network).
-    struct Thanks;
-    impl LocalModel for Thanks {
-        fn model(&self) -> &str {
-            "offline"
-        }
-        fn chat(
-            &self,
-            body: &Value,
-            _: Option<Duration>,
-            _: Option<Duration>,
-        ) -> Result<Value, String> {
-            let content = if body["format"]["properties"]["category"].is_object() {
-                json!({"category":7})
-            } else {
-                json!({"ack_only":true,"writing":false,"find_wrong":false,"knows_result":false,
-                    "asks_meaning":false,"material_study_only":false,"draft_requested":false})
-            };
-            Ok(json!({"done":true,"message":{"content":content.to_string()}}))
-        }
-    }
+    let thanks = AckReading { category: 7 };
     for text in [
         "@甲老师",
         "＠英语答疑助教乙老师",
@@ -901,7 +1052,7 @@ fn fs_ticket_007_teacher_mentions_preserve_pending_work_and_isolate_unresolved_r
             question_context::before_photo_reviews(&store, &current, "老师", 1500).unwrap();
         let mut q = json!({"id":id,"parts":evidence.parts,"history":evidence.history,"image_catalog":evidence.catalog});
         assert!(matches!(
-            worker::begin(&mut store, &st, &mut current, &mut q, &Thanks, now + 130.).unwrap(),
+            worker::begin(&mut store, &st, &mut current, &mut q, &thanks, now + 130.).unwrap(),
             worker::IntakeOutcome::Plan
         ));
         assert_eq!(q["parts"].as_array().unwrap().len(), 1);
@@ -1190,7 +1341,7 @@ fn fs_ticket_007_teacher_mentions_preserve_pending_work_and_isolate_unresolved_r
                 question_context::before_photo_reviews(&store, &current, "老师", 1500).unwrap();
             let mut q = json!({"id":id,"parts":evidence.parts,"history":evidence.history,"image_catalog":evidence.catalog});
             assert!(matches!(
-                worker::begin(&mut store, &st, &mut current, &mut q, &Thanks, now + 6.).unwrap(),
+                worker::begin(&mut store, &st, &mut current, &mut q, &thanks, now + 6.).unwrap(),
                 worker::IntakeOutcome::Plan
             ));
             assert_eq!(q["intent"]["action"], "PLAN");

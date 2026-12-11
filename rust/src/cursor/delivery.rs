@@ -102,6 +102,9 @@ pub(crate) fn prefix(setting: &str, name: &str) -> Result<String> {
     if super::fingerprint::is_visual_sender(name) {
         return Ok(String::new());
     }
+    if super::fingerprint::is_blank_sender(name) {
+        return render_prefix(setting, "");
+    }
     render_prefix(setting, &super::reader_roles::mention_name(name))
 }
 
@@ -597,6 +600,7 @@ pub fn send_due(
         };
         let tail = before["tail"].as_array().and_then(|p| p.last());
         if !answer
+            && !super::fingerprint::is_blank_sender(student)
             && tail.is_some_and(|o| {
                 o["side"] == "right" && o["kind"] == "text" && o["fingerprint"] == text_key(&body)
             })

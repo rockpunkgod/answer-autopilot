@@ -51,6 +51,7 @@ pub trait Material {
     fn photo(&mut self, db: &Connection, index: usize) -> Result<(String, Option<String>)>;
     fn save_thumb(&mut self, index: usize, id: i64);
     fn teacher_ack(&mut self, text: &str) -> Option<bool>;
+    fn unattributed(&mut self, _index: usize, _mid: i64) {}
 }
 fn quote(m: &Value) -> Option<String> {
     let q = &m["extra"]["quote"];
@@ -177,7 +178,15 @@ pub fn ingest(
             )?
             .1
         } else {
-            let teacher = matches!(role, "human" | "staff") && kind == "text";
+            // A generic ACK can also fit a different waiting student's ticket.
+            // Only the submitted blank recipient's anchored readback can claim it.
+            let shared_ack = role == "human"
+                && side == "right"
+                && kind == "text"
+                && quoted.is_none()
+                && fp == super::fingerprint::text_key(st.values["ack_text"].as_str().unwrap_or(""))
+                && roles::pending_blank_ack(db, g, &text)?;
+            let teacher = !shared_ack && matches!(role, "human" | "staff") && kind == "text";
             let ack = if teacher && local {
                 material.teacher_ack(&text)
             } else {
@@ -189,8 +198,12 @@ pub fn ingest(
             }
             tx.execute("INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,image_path,role,question_id,seen_at,quote) VALUES(?,?,?,?,?,?,?,?,NULL,?,?)",params![g,side,sender,kind,fp,text,path,role,at,quoted])?;
             let mid = tx.last_insert_rowid();
-            if !first && role == "self" && kind == "text" && quoted.is_none() {
-                delivery::remember_ack_readback(&tx, g, view, i, mid, at)?;
+            if !first && (role == "self" || shared_ack) && kind == "text" && quoted.is_none() {
+                let confirmed =
+                    delivery::remember_ack_readback(&tx, g, view, i, mid, at, shared_ack)?;
+                if shared_ack && confirmed {
+                    tx.execute("UPDATE messages SET role='self' WHERE id=?", [mid])?;
+                }
             }
             tx.commit()?;
             mid
@@ -199,6 +212,9 @@ pub fn ingest(
             material.save_thumb(i, mid)
         }
         if role == "unattributed" {
+            if super::cases::claim_shadow_report(db, g, epoch).unwrap_or(false) {
+                material.unattributed(i, mid);
+            }
             notice(
                 db,
                 g,

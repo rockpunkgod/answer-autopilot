@@ -128,6 +128,9 @@ pub(super) fn notice(
     delivery::event(db, at, level, body, &json!({"group_name":g,"id":id}))
 }
 pub fn is_staff(settings: &Settings, name: &str) -> bool {
+    if super::fingerprint::is_blank_sender(name) {
+        return false;
+    }
     settings.values["staff_names"]
         .as_array()
         .into_iter()
@@ -192,7 +195,7 @@ pub fn canonical(db: &Connection, g: &str, sender: &str, uncertain: bool) -> Res
     if sender.is_empty() {
         return Ok(String::new());
     }
-    if super::fingerprint::is_visual_sender(sender) {
+    if super::fingerprint::is_visual_sender(sender) || super::fingerprint::is_blank_sender(sender) {
         return Ok(if uncertain {
             String::new()
         } else {
@@ -323,6 +326,20 @@ pub fn waiting(db: &Connection, g: &str) -> Result<Vec<Value>> {
         }
     }
     Ok(out)
+}
+pub(super) fn pending_blank_ack(db: &Connection, g: &str, observed: &str) -> Result<bool> {
+    let pending = rows(
+        db,
+        "SELECT q.student, json_extract(k.value,'$.text') AS body FROM questions q
+         JOIN kv k ON k.key='delivery_pending:'||q.id WHERE q.group_name=? AND q.ack_state='DUE'
+         AND json_extract(k.value,'$.kind')='ack' AND json_extract(k.value,'$.phase')='submitting'",
+        [g],
+    )?;
+    Ok(pending.iter().any(|p| {
+        let student = s(p, "student");
+        super::fingerprint::is_blank_sender(student)
+            && super::receipts::exact_addressed_ack(s(p, "body"), student, observed)
+    }))
 }
 pub fn ack_copy(db: &Connection, g: &str, settings: &Settings, fp: &str) -> Result<bool> {
     let ack = settings.values["ack_text"].as_str().unwrap_or_default();

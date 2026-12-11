@@ -7,6 +7,9 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+#[path = "blank_names.rs"]
+mod blank_names;
+
 pub(super) fn dhash(im: &RgbImage, size: usize) -> String {
     let gray: Vec<_> = im
         .pixels()
@@ -1064,6 +1067,7 @@ pub(super) fn read(
         bands.push((y, y));
     }
     let mut messages = vec![];
+    let mut unread_name_lines = vec![];
     let mut skip = None;
     for (index, &(top, bottom)) in bands.iter().enumerate() {
         let height = bottom - top;
@@ -1236,6 +1240,9 @@ pub(super) fn read(
                 m.extra["_label"] = json!([top, score, signature]);
             }
         }
+        if m.kind == "name" && m.sender.is_empty() && !m.cut {
+            unread_name_lines.push(bounds);
+        }
         messages.push(m);
     }
     let mut sender = String::new();
@@ -1278,5 +1285,6 @@ pub(super) fn read(
             result.push(m);
         }
     }
+    blank_names::assign(im, layout, rows, &unread_name_lines, &mut result, name_ocr);
     Ok(result)
 }

@@ -296,6 +296,26 @@ fn fs_read_051_known_name_corrects_saved_guess() {
 }
 
 #[test]
+fn fs_read_052_blank_sender_neither_supplies_nor_adopts_a_label() {
+    let blank = crate::cursor::fingerprint::blank_sender(b"synthetic avatar");
+    for (named_score, blank_score) in [(0.99, 0.8), (0.8, 0.99)] {
+        let mut rows = frame(
+            &[("甲", "甲", named_score), ("甲", "乙", blank_score)],
+            0.,
+            1.,
+        );
+        rows[1].sender = blank.clone();
+        finish(&mut rows, 0, None).unwrap();
+        assert_eq!(rows[0].sender, "甲");
+        assert_eq!(rows[1].sender, blank);
+        assert!(
+            rows.iter()
+                .all(|m| m.extra.get("sender_label_merged").is_none())
+        );
+    }
+}
+
+#[test]
 fn fs_read_051_similar_glyphs_and_ties() {
     for (a, b) in [
         ("日", "目"),

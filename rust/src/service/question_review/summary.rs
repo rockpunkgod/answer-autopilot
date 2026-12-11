@@ -55,10 +55,15 @@ fn conclusions_for(parts: &[String], keys: &[&str], own: Option<&str>) -> Vec<St
         for k in keys {
             for m in re(k).captures_iter(p).flatten() {
                 let span = m.get(0).unwrap();
+                if own.is_some() && yes(r"^\s*(?:看起来|乍看|初看|似乎|好像)", &p[span.end()..])
+                {
+                    continue;
+                }
                 // Scoped numbers such as "巩固36" compare by their digits.
                 if let Some(n) = own
-                    && let Ok(Some(c)) = rx(r"(\d{1,3})\s*(?:题|空)?\s*(?:要|应该?|就|则|还是)?\s*$")
-                        .captures(prefix(p, span.start(), 8).1)
+                    && let Ok(Some(c)) =
+                        rx(r"(\d{1,3})\s*(?:题|空)?\s*(?:要|应该?|就|则|还是)?\s*$")
+                            .captures(prefix(p, span.start(), 8).1)
                     && c[1] != *n.chars().filter(char::is_ascii_digit).collect::<String>()
                 {
                     continue;
@@ -66,7 +71,10 @@ fn conclusions_for(parts: &[String], keys: &[&str], own: Option<&str>) -> Vec<St
                 // "B可以成立，但C更贴切" does not settle on B.
                 if *k == "ACCEPTED"
                     && m[0].contains("可以成立")
-                    && yes(r"^[^。；;！？?\n]{0,4}[，,]\s*(?:但|不过|可是)", &p[span.end()..])
+                    && yes(
+                        r"^[^。；;！？?\n]{0,4}[，,]\s*(?:但|不过|可是)",
+                        &p[span.end()..],
+                    )
                 {
                     continue;
                 }
@@ -84,6 +92,41 @@ fn conclusions_for(parts: &[String], keys: &[&str], own: Option<&str>) -> Vec<St
         }
     }
     out
+}
+
+// Check the whole assertion, including the cue, so a negation or a question
+// about the proposed match cannot serve as evidence for the summary.
+fn summary_affirmed(part: &str, start: usize, end: usize) -> bool {
+    let before = part[..start]
+        .rsplit(['。', '！', '？', '；', ';', '，', ',', '\n'])
+        .next()
+        .unwrap_or("");
+    !yes(
+        "如果|假如|假设|是否|难道|并非|不是|不能|未必|不一定|不完全|并不|没能|没有|不可能|不代表|看似|似乎|仅仅",
+        before,
+    ) && affirmed(part, start, end)
+}
+
+fn summary_choices(parts: &[String]) -> Vec<String> {
+    let mut choices = Vec::new();
+    for part in parts {
+        for pattern in [
+            r"(?:正好对上|正对上|正好对应|直接对应|答案(?:就|最后)?落在|(?:这(?:一|道)?[题空]|答案确实|所以)是|也?就是(?=\s*[A-G]\s*(?:项|的|[，,。；;]|$))|只能是|最后落在)\s*([A-G])(?![A-Za-z])",
+            r"(?<![A-Za-z])([A-G])\s*(?:项)?(?:是站得住的|站得住|是对的|能立住|正确|对得上|整句对得上|定(?=[。；，,\s]|$))",
+            r"(?:^|(?<=[，,。；;]))\s*([A-G])\s*(?:项)?对(?=[。；，,]|$)",
+            r"^\s*(?:落(?:在|到)?|用|接)\s*([A-G])(?=\s*(?:[。；，,]|$))",
+            r"(?<![A-Za-z])([A-G])\s*(?:项的?|的|说)\s*[A-Za-z][A-Za-z'-]*(?:[ \t]+[A-Za-z][A-Za-z'-]*){0,18}\s*(?:正(?:好)?(?:接住|对应|对上|覆盖)|(?:正是|就是)(?:这句的|它的)(?:同源替换|概括)|是同源替换|对得上)",
+            r"你写\s*([A-G])\s*[，,]\s*是对的",
+        ] {
+            for m in rx(pattern).captures_iter(part).flatten() {
+                let span = m.get(0).unwrap();
+                if summary_affirmed(part, span.start(), span.end()) {
+                    choices.push(m[1].to_owned());
+                }
+            }
+        }
+    }
+    choices
 }
 
 #[cfg(test)]
@@ -128,14 +171,17 @@ pub(crate) fn answer_words(part: &str, w: &str) -> bool {
         let cue = rx(
             r"(?:所以(?:应为|是)?|选(?:择)?|填(?:入|的是)?|答案(?:是|为)?|应(?:该)?用|用(?:[\u4e00-\u9fff]{1,8}(?:式|形|词|时|级))?[，,]?|只有|就是|是|变成?|加\s*[A-Za-z-]+\s*成)\s*$",
         );
-        if let Ok(Some(g)) = cue.find(before)
-        {
+        if let Ok(Some(g)) = cue.find(before) {
             // A rejected *different* fill word after a comma does not
             // withdraw the answer immediately before the comma.
             let contrast = rx(r"^\s*[，,]\s*不能(?:再|只)?填\s+([a-zA-Z]+)\b")
-                .captures(&part[m.end()..]).ok().flatten();
+                .captures(&part[m.end()..])
+                .ok()
+                .flatten();
             let clause = if w.bytes().all(|b| b.is_ascii_alphabetic())
-                && contrast.as_ref().is_some_and(|c| c[1].to_lowercase() != w.to_lowercase())
+                && contrast
+                    .as_ref()
+                    .is_some_and(|c| c[1].to_lowercase() != w.to_lowercase())
             {
                 &part[..m.end()]
             } else {
@@ -179,9 +225,28 @@ fn stated(parts: &[String], l: &str, w: &str) -> bool {
         return false;
     }
     if !l.is_empty()&&parts.iter().any(|p|yes(&format!(r"(?:排[除掉]|(?:不(?:该|应|能|要)?|误|错)选)\s*{l}(?![A-Za-z])|(?<![A-Za-z]){l}\s*(?:项)?(?:错误|不成立|不对|有误)"),p)){return false}
-    parts
-        .iter()
-        .any(|p| answer_words(p, w) || (!l.is_empty() && explained(p, l, w)))
+    parts.iter().any(|p| {
+        answer_words(p, w) || (!l.is_empty() && explained(p, l, w)) || summary_words(p, w, l)
+    })
+}
+
+fn summary_words(part: &str, words: &str, letter: &str) -> bool {
+    let words = phrase(words);
+    let pattern = if letter.is_empty() {
+        format!(
+            r"(?:(?:合起来|(?:要|用|变成?|保留|填|需要|改成)(?:关系代词|形容词性物主代词|复数|单数|名词|副词|形容词|过去分词|第三人称单数)|空位要)\s*(?i:{words})(?![A-Za-z])|保留\s*(?i:{words})\s*原形|(?<![A-Za-z])(?i:{words})\s*对(?=[。；，,]|$))"
+        )
+    } else {
+        // summary_items retains at most four words. Allow the remainder of a
+        // labelled English quotation before the explicit assessment.
+        format!(
+            r"(?<![A-Za-z])(?:{letter}\s*(?:项)?(?:的|说)?\s*(?i:{words})(?![A-Za-z])(?:[ \t]+[A-Za-z'-]+){{0,18}}\s*(?:就是答案|是对的|对得上|正好(?:对应|接住|覆盖)|正对应|正接这|最接近|对(?=[。；，,]|$))|(?i:{words})(?![A-Za-z])\s*(?:就是答案|最(?:合适?|准|接近))|(?:正好对应|对上|对应|所以定)\s*(?i:{words})(?![A-Za-z]))"
+        )
+    };
+    rx(&pattern)
+        .find_iter(part)
+        .flatten()
+        .any(|m| summary_affirmed(part, m.start(), m.end()))
 }
 fn alternatives(parts: &[String], w: &str) -> bool {
     let mut accepted = HashSet::new();
@@ -196,6 +261,15 @@ fn alternatives(parts: &[String], w: &str) -> bool {
     })
 }
 pub(crate) fn sections(body: &str, keys: &HashSet<String>) -> HashMap<String, Vec<String>> {
+    sections_for(body, keys, None)
+}
+
+fn sections_for(
+    body: &str,
+    keys: &HashSet<String>,
+    summary_evidence: Option<&str>,
+) -> HashMap<String, Vec<String>> {
+    let evidence = summary_evidence.unwrap_or(body);
     let mut marks = vec![];
     for m in re("BODY_NUMBER").captures_iter(body).flatten() {
         let p = m.get(0).unwrap();
@@ -215,10 +289,19 @@ pub(crate) fn sections(body: &str, keys: &HashSet<String>) -> HashMap<String, Ve
         let p = m.get(1).unwrap();
         marks.push((p.start(),p.end(),p.as_str().into()));
     }
+    if summary_evidence.is_some() {
+        let landing = rx(
+            r"(?<![\dA-Za-z])(?:第\s*)?(\d{1,3})(?!\d)(?=\s*(?:这道题选|(?:落(?:在|到)?|用|接|正好对上|对应|答案就落在)\s*[A-G](?![A-Za-z])))",
+        );
+        for m in landing.captures_iter(body).flatten() {
+            let p = m.get(0).unwrap();
+            marks.push((p.start(), p.end(), m[1].into()));
+        }
+    }
     marks.sort();
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     if marks.is_empty() && keys.len() == 1 {
-        return HashMap::from([(keys.iter().next().unwrap().clone(), vec![body.into()])]);
+        return HashMap::from([(keys.iter().next().unwrap().clone(), vec![evidence.into()])]);
     }
     for (i, (start, end, key)) in marks.iter().enumerate() {
         if !keys.contains(key) {
@@ -235,7 +318,7 @@ pub(crate) fn sections(body: &str, keys: &HashSet<String>) -> HashMap<String, Ve
             .flatten()
             .map(|m| m.as_str())
             .unwrap_or("");
-        let part = format!("{pre}{}", &body[*end..stop]);
+        let part = format!("{pre}{}", &evidence[*end..stop]);
         out.entry(key.into()).or_default().push(part.clone());
         if i > 0
             && marks[i - 1].1 <= *start
@@ -248,27 +331,91 @@ pub(crate) fn sections(body: &str, keys: &HashSet<String>) -> HashMap<String, Ve
     out
 }
 
+// Find question boundaries in the original text, even inside a student's
+// proposal. Keep their byte offsets valid in the text checked for conclusions.
+fn summary_evidence(body: &str) -> std::borrow::Cow<'_, str> {
+    rx(r"(?:你说|你选|你以为|你想|你写成|你填|学生|如果|要是|假如|假设|去找)[^。.!！?？；;，,\n]*")
+        .replace_all(body, |c: &fancy_regex::Captures<'_>| "#".repeat(c[0].len()))
+}
+
 fn numbered_ordinals(body: &str) -> String {
     // Only ordinals explicitly naming a question/blank; never turn English
     // text, paragraph numbers or arbitrary quantities into question markers.
     let ordinals = rx(r"第([一二三四五六七八九十]{1,3})(?=\s*[空题])");
-    let digit = |c: char| "一二三四五六七八九".chars().position(|x| x == c).map(|i| i + 1);
-    ordinals.replace_all(body, |c: &fancy_regex::Captures<'_>| {
-        let n = &c[1];
-        let parsed = if let Some((a,b)) = n.split_once('十') {
-            let tens = if a.is_empty() { Some(1) } else if a.chars().count() == 1 { a.chars().next().and_then(digit) } else { None };
-            let ones = if b.is_empty() { Some(0) } else if b.chars().count() == 1 { b.chars().next().and_then(digit) } else { None };
-            tens.zip(ones).map(|(t,o)| t*10+o)
-        } else if n.chars().count() == 1 {
-            n.chars().next().and_then(digit)
-        } else { None };
-        parsed.map_or_else(|| c[0].to_owned(), |n| format!("第{n}"))
-    }).into_owned()
+    let digit = |c: char| {
+        "一二三四五六七八九"
+            .chars()
+            .position(|x| x == c)
+            .map(|i| i + 1)
+    };
+    ordinals
+        .replace_all(body, |c: &fancy_regex::Captures<'_>| {
+            let n = &c[1];
+            let parsed = if let Some((a, b)) = n.split_once('十') {
+                let tens = if a.is_empty() {
+                    Some(1)
+                } else if a.chars().count() == 1 {
+                    a.chars().next().and_then(digit)
+                } else {
+                    None
+                };
+                let ones = if b.is_empty() {
+                    Some(0)
+                } else if b.chars().count() == 1 {
+                    b.chars().next().and_then(digit)
+                } else {
+                    None
+                };
+                tens.zip(ones).map(|(t, o)| t * 10 + o)
+            } else if n.chars().count() == 1 {
+                n.chars().next().and_then(digit)
+            } else {
+                None
+            };
+            parsed.map_or_else(|| c[0].to_owned(), |n| format!("第{n}"))
+        })
+        .into_owned()
 }
 fn blocks(body: &str, summary: &str) -> Vec<(String, String)> {
     let head = rx("【([^】]+)】");
     let all = head.captures_iter(summary).flatten().collect::<Vec<_>>();
     if all.len() > 1 && summary[..all[0].get(0).unwrap().start()].trim().is_empty() {
+        if let Some((main, extra)) = body.split_once("【老师补充】") {
+            let mut materials = blocks(main, summary);
+            let switches: Vec<_> = rx(r"(?m)^\s*(阅读|完形|语法填空|七选五)(?=第\s*\d)")
+                .captures_iter(extra)
+                .flatten()
+                .collect();
+            if materials.len() == all.len()
+                && let Some(first) = switches.first()
+                && !yes(
+                    r"\d|(?<![A-Za-z])[A-G](?![A-Za-z])",
+                    &extra[..first.get(0).unwrap().start()],
+                )
+                && !extra.contains("【老师补充】")
+            {
+                for (i, switch) in switches.iter().enumerate() {
+                    let mut owners = all
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, h)| h[1].contains(&switch[1]));
+                    let Some((owner, _)) = owners.next().filter(|_| owners.next().is_none()) else {
+                        break;
+                    };
+                    let end = switches
+                        .get(i + 1)
+                        .map_or(extra.len(), |s| s.get(0).unwrap().start());
+                    materials[owner].0.push('\n');
+                    materials[owner]
+                        .0
+                        .push_str(&extra[switch.get(0).unwrap().start()..end]);
+                    if i + 1 == switches.len() {
+                        return materials;
+                    }
+                }
+            }
+            return vec![(body.into(), head.replace_all(summary, "").into_owned())];
+        }
         let mut out = vec![];
         let mut start = 0;
         let change = r"(?:接下来|接着|下面|现在|然后)(?:来)?(?:看|讲)\s*";
@@ -306,6 +453,25 @@ fn blocks(body: &str, summary: &str) -> Vec<(String, String)> {
                 })
                 .map(|m| m.get(0).unwrap().start())
                 .collect();
+            }
+            if offsets.is_empty() {
+                // A transition can quote the title without its parenthesized
+                // subtitle, or use the unique translated title in the header.
+                let titles: Vec<_> = name
+                    .split(['（', '）', '(', ')', '/', '／', '…', '·'])
+                    .map(|s| s.trim().trim_end_matches('.').trim())
+                    .filter(|s| {
+                        s.chars().count() >= 4
+                            && all.iter().filter(|h| h[1].contains(s)).count() == 1
+                    })
+                    .collect();
+                offsets =
+                    rx(r"(?m)^(?:接下来|接着|下面|现在|然后)(?:来)?(?:看|讲)[^。！？\n]{1,100}")
+                        .find_iter(rest)
+                        .flatten()
+                        .filter(|m| titles.iter().any(|t| m.as_str().contains(t)))
+                        .map(|m| m.start())
+                        .collect();
             }
             if offsets.len() != 1 {
                 out.clear();
@@ -352,6 +518,26 @@ fn unnumbered_blank(subtotal: &str) -> Option<String> {
             .join("/")
     })
 }
+
+// A repeated, verbatim English option identifies the units inside it as
+// quantities. Keep ordinary numbered fills available to the shared parser.
+fn mask_quoted_quantities<'a>(body: &str, summary: &'a str) -> std::borrow::Cow<'a, str> {
+    if !yes(
+        r"\d+\s+(?:minutes?|hours?|days?|weeks?|months?|years?)\b",
+        summary,
+    ) {
+        return std::borrow::Cow::Borrowed(summary);
+    }
+    let quote = rx(r"(?<!\d)\d{1,3}\s+([A-G]\s+[A-Za-z][A-Za-z0-9 ,'-]*)");
+    let quantity = rx(r"\b\d+(?=\s+(?:minutes?|hours?|days?|weeks?|months?|years?)\b)");
+    quote.replace_all(summary, |c: &fancy_regex::Captures<'_>| {
+        if body.contains(c[1].trim_end_matches([' ', ','])) {
+            quantity.replace_all(&c[0], "").into_owned()
+        } else {
+            c[0].to_owned()
+        }
+    })
+}
 pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
     let sum = summary.trim();
     if sum.is_empty() {
@@ -369,19 +555,35 @@ pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
     let (mut problems, mut done, mut pending) = (vec![], vec![], vec![]);
     let mut count = 0;
     for (exp, subtotal) in blocks(body, sum) {
-        let items =
-            crate::segments::summary_items(&subtotal, true, false, true).unwrap_or_default();
-        let numbered = numbered_ordinals(&exp);
+        let items = crate::segments::summary_items(
+            &mask_quoted_quantities(&exp, &subtotal),
+            true,
+            false,
+            true,
+        )
+        .unwrap_or_default();
+        // "第3题第一空" names a blank within question 3.
+        let nested =
+            rx(r"(第\s*\d+\s*题)\s*第[一二三四五六七八九十]+空").replace_all(&exp, "${1}的空");
+        let numbered = numbered_ordinals(&nested);
+        // An entire declarative sentence can be just a question/choice pair.
+        let numbered = rx(r"(?m)(?:^|(?<=[。；;]))[ \t]*(?:第\s*)?(\d{1,3})\s*(?:题|空)?[ \t]+([A-G])(?=[ \t]*(?:[。；;]|$))")
+            .replace_all(&numbered, "第${1}题选${2}");
         let pairs=rx(r"(?<![A-Za-z])([A-G])\s*归\s*(?:第\s*)?(\d{1,3})(?!\d)(?:\s*题)?(?=\s*[，,。；;！？?!\n]|\s*$)").replace_all(&numbered,"第${2}题选${1}");
         let pairs = rx(r"这(?:一)?题落在\s*([A-G])(?![A-Za-z])").replace_all(&pairs, "选${1}");
-        let sections = sections(&pairs, &items.iter().map(|(n, _, _)| n.clone()).collect());
+        let evidence = summary_evidence(&pairs);
+        let sections = sections_for(
+            &pairs,
+            &items.iter().map(|(n, _, _)| n.clone()).collect(),
+            Some(&evidence),
+        );
         if items.is_empty()
             && let Some(w) = unnumbered_blank(&subtotal)
         {
             // A single blank printed without a number (AA-046): check the fill word against the
             // whole explanation of this block, with the same rules as a numbered blank.
             count += 1;
-            let whole = [pairs.to_string()];
+            let whole = [evidence.into_owned()];
             if if w.contains('/') {
                 alternatives(&whole, &w)
             } else {
@@ -411,6 +613,9 @@ pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
             };
             if !l.is_empty() && explicit.is_empty() {
                 explicit = conclusions_for(parts, &["ACCEPTED", "INFERRED"], Some(n))
+            }
+            if !l.is_empty() {
+                explicit.extend(summary_choices(parts));
             }
             if explicit.iter().any(|v| v != l) {
                 let mut unique = vec![];

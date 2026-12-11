@@ -185,6 +185,13 @@ pub(super) fn exact_addressed_ack(body: &str, student: &str, observed: &str) -> 
     if student.is_empty() || crate::cursor::fingerprint::is_visual_sender(student) {
         return false;
     }
+    // Blank recipients have a visible @ but no name. The callers still require
+    // a unique submitted intent and its captured pre-send boundary.
+    let student = if crate::cursor::fingerprint::is_blank_sender(student) {
+        ""
+    } else {
+        student
+    };
     let Some(rest) = body
         .strip_prefix(['@', '\u{ff20}'])
         .and_then(|s| s.strip_prefix(student))

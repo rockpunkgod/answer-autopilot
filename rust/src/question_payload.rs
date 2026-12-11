@@ -65,7 +65,9 @@ pub fn question_payload(
             checked_papers::restore_grading(ocr, verified, cloze, &grading, &evidence.catalog);
     }
     let student = row["student"].as_str().unwrap_or_default();
-    let student = if crate::cursor::fingerprint::is_visual_sender(student) {
+    let student = if crate::cursor::fingerprint::is_visual_sender(student)
+        || crate::cursor::fingerprint::is_blank_sender(student)
+    {
         "同学"
     } else {
         student
@@ -154,3 +156,8 @@ fn attach_unchecked(
     }
     Ok(())
 }
+
+#[cfg(test)]
+use tests as answer_vision;
+#[cfg(test)]
+mod tests;

@@ -163,10 +163,11 @@ pub(in crate::cursor) fn remember(
     index: usize,
     mid: i64,
     seen_at: &str,
-) -> Result<()> {
+    shared_ack: bool,
+) -> Result<bool> {
     let row = &view[index];
     if text_key(s(row, "text")).chars().count() >= 20 {
-        return Ok(());
+        return Ok(false);
     }
     let clock = index
         .checked_sub(1)
@@ -176,13 +177,13 @@ pub(in crate::cursor) fn remember(
         .filter(|r| r["cut"] != true)
         .and_then(|r| ack_observation_time(s(r, "text"), seen_at));
     if clock.is_some() && observed_minute.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     if row["cut"] == true || row["extra"]["quote"].is_object() {
-        return Ok(());
+        return Ok(false);
     }
     let Some(seen) = ledger::event_timestamp(seen_at) else {
-        return Ok(());
+        return Ok(false);
     };
     let mut stmt = db.prepare("SELECT q.id,q.student,k.value FROM questions q JOIN kv k ON k.key='delivery_pending:' || q.id WHERE q.group_name=? AND q.ack_state='DUE'")?;
     let mut candidates = vec![];
@@ -248,14 +249,21 @@ pub(in crate::cursor) fn remember(
             continue;
         }
         if !crate::cursor::receipts::prior_ack(db, group, &student, body, prepared, mid)? {
-            candidates.push((qid, pending));
+            candidates.push((
+                qid,
+                pending,
+                crate::cursor::fingerprint::is_blank_sender(&student),
+            ));
         }
     }
-    if let [(qid, pending)] = candidates.as_mut_slice() {
+    if let [(qid, pending, blank_recipient)] = candidates.as_mut_slice()
+        && (!shared_ack || *blank_recipient)
+    {
         pending["reader_ack_id"] = mid.into();
         put(db, &journal::pending_key(*qid), pending)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) fn recorded(db: &Connection, row: &Value, body: &str, pending: &Value) -> Result<bool> {
@@ -289,6 +297,47 @@ mod tests {
     use super::*;
     use crate::cursor::receipts::ack_tail_end;
     use serde_json::json;
+
+    #[test]
+    fn fs_read_052_shared_ack_cannot_credit_a_named_recipient() {
+        let mut store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let tx = store.connection_mut().transaction().unwrap();
+        let group = "合成练习群";
+        let at = "2026-01-10T10:10:13+09:00";
+        tx.execute(
+            "INSERT INTO questions(group_name,student,status,ack_state) VALUES(?,'收','READY','DUE')",
+            [group],
+        )
+        .unwrap();
+        let key = journal::pending_key(tx.last_insert_rowid());
+        let view = [
+            json!({"side":"left","kind":"text","sender":"收","fingerprint":"syntheticcontext"}),
+            json!({"side":"left","kind":"text","sender":"收","fingerprint":"syntheticquestion"}),
+            json!({"side":"center","kind":"text","text":"10:10"}),
+            json!({"side":"right","kind":"text","text":"收到","fingerprint":"收到"}),
+        ];
+        // With the address and separator lost, this older submitted text also reads “收到”.
+        let pending = json!({"kind":"ack","phase":"submitting","text":"＠收 到",
+            "at":ledger::event_timestamp(at).unwrap(),"reader_after_id":0,
+            "before":{"version":4,"tail":&view[..2]}});
+        put(&tx, &key, &pending).unwrap();
+        for row in &view {
+            tx.execute(
+                "INSERT INTO messages(group_name,side,kind,sender,fingerprint,text,seen_at) VALUES(?,?,?,?,?,?,?)",
+                params![group,s(row,"side"),"text",s(row,"sender"),s(row,"fingerprint"),s(row,"text"),at],
+            )
+            .unwrap();
+        }
+        let mid = tx.last_insert_rowid();
+        assert!(!remember(&tx, group, &view, 3, mid, at, true).unwrap());
+        assert_eq!(ledger::kv(&tx, &key).unwrap().unwrap(), pending);
+        // The same observation has a unique, valid capture if it is not a shared ACK.
+        assert!(remember(&tx, group, &view, 3, mid, at, false).unwrap());
+        assert_eq!(
+            ledger::kv(&tx, &key).unwrap().unwrap()["reader_ack_id"],
+            mid
+        );
+    }
 
     #[test]
     fn short_sender_fallback_is_only_for_capture_text() {

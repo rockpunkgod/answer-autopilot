@@ -1376,6 +1376,15 @@
       "historical_ref": "AA-087 空判定与多数维持讲解的合成对照，含语法填空及多题混合判定"
     },
     {
+      "case_id": "FS-VERIFY-026",
+      "domain": "verification",
+      "title": "汇总核对按题归属识别肯定结论，保留答错及缺答提示",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_026_question_scoped_conclusions",
+      "historical_ref": "AA-094 跨题归属、肯定落点、否定与疑问的合成对照；第182单第22题复述学生思路时提到另一选项。变异回归覆盖试探性选项、词形结论、题内空号、独立题号答案句及带题号的落点"
+    },
+    {
       "case_id": "FS-READ-033",
       "domain": "reading",
       "title": "选群时跳过当前打开的会话所在行：刚点开的是别的群，就不再点它",
@@ -1959,6 +1968,16 @@
       "historical_ref": "AA-088 合成标签、照片和文字；fs_read_051_similar_glyphs_and_ties 覆盖近形汉字、视觉身份和同分排序"
     },
     {
+      "case_id": "FS-READ-052",
+      "domain": "reading",
+      "title": "完整空白昵称按头像建单，未知发送者限额留帧，旧读位不重收",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_chat",
+      "test_name": "blank_nickname::fs_read_052_blank_sender",
+      "historical_ref": "AA-095 合成头像、昵称标签和空行，生产昵称行样式待留帧核对"
+    },
+    {
       "case_id": "FS-TICKET-055",
       "domain": "ticket",
       "title": "全天收题与本地补发并入，开工后计算重试期限，先回收到再等候发送讲解",
@@ -2059,6 +2078,15 @@
       "historical_ref": "AA-092 第643单，合成消息与原图路径"
     },
     {
+      "case_id": "FS-TICKET-065",
+      "domain": "ticket",
+      "title": "致谢配表情或只发表情时忽略，有原图、较长 OCR 或提问文字时继续处理",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_065_stickers_after_thanks",
+      "historical_ref": "AA-096 第687单，合成消息、缩略图 OCR 与原图路径"
+    },
+    {
       "case_id": "FS-INFRA-020",
       "domain": "infrastructure",
       "title": "聊天区不足设置下限时告警并限频，恢复记录信息",
@@ -2094,6 +2122,15 @@
       "suite": "lib",
       "test_name": "workbench_router::cache_photos::files::tests::opened_file_boundary",
       "historical_ref": "AA-082 临时目录内外的合成文件句柄"
+    },
+    {
+      "case_id": "FS-INFRA-021",
+      "domain": "infrastructure",
+      "title": "空闲归档补推积压提交，失败等待后重试一次，同步后无新题不推送",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_021_archive_retries_pending_pushes",
+      "historical_ref": "AA-097 临时本地仓库与裸仓库，模拟无上游、本地领先、首次和连续推送失败"
     },
     {
       "case_id": "FS-VISION-034",

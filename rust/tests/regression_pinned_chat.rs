@@ -6,6 +6,9 @@ use answer_autopilot::cursor::{
 };
 use image::{Rgb, RgbImage};
 
+#[path = "pinned_chat/blank_nickname.rs"]
+mod blank_nickname;
+
 #[test]
 fn fs_read_007_pinned_notice_is_not_a_chat_bubble() {
     let background = [245, 247, 250];

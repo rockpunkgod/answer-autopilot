@@ -1,6 +1,8 @@
 //! Off-duty question archive, git and the local-workbench archive job.
 mod material;
 mod render;
+#[cfg(test)]
+mod tests;
 use crate::{
     completion,
     config::{Settings, truthy},
@@ -248,6 +250,7 @@ fn process(
     repo: &Path,
     manual: bool,
     model: &mut Model<'_>,
+    retry_wait: impl FnOnce(),
 ) -> Result<Value, String> {
     let remote = cfg.values["archive_remote"].as_str().unwrap_or("").trim();
     ensure(repo, remote)?;
@@ -432,11 +435,18 @@ fn process(
             &json!(after.max(entries.iter().map(id).max().unwrap_or(after))),
         )?;
     }
+    // rev-list returns no count when there is no upstream, so a push is needed.
     if truthy(&cfg.values["archive_push"])
         && !remote.is_empty()
-        && (result["committed"] == true || manual)
+        && (result["committed"] == true
+            || manual
+            || git(repo, &["rev-list", "--count", "@{u}..HEAD"], false)? != "0")
     {
-        match git(repo, &["push", "-u", "origin", "HEAD"], true) {
+        let push = || git(repo, &["push", "-u", "origin", "HEAD"], true);
+        match push().or_else(|_| {
+            retry_wait();
+            push()
+        }) {
             Ok(_) => result["pushed"] = json!(true),
             Err(e) => result["error"] = json!(e),
         }
@@ -473,7 +483,9 @@ pub fn run_with_model(
             Err(e) => return Err(e.to_string()),
         }
     }
-    let result = process(cfg, db, Path::new(directory), manual, model);
+    let result = process(cfg, db, Path::new(directory), manual, model, || {
+        thread::sleep(Duration::from_secs(15));
+    });
     if let Err(e) = &result {
         put(
             db,

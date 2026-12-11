@@ -59,7 +59,7 @@ fn cancelled(stop: &AtomicBool) -> Result<()> {
         Ok(())
     }
 }
-fn snapshot(rec: &mut cases::CaseRecorder, f: &Screen) {
+fn snapshot(rec: &mut cases::CaseRecorder, f: &Screen) -> bool {
     use image::ImageEncoder;
     let im = f.chat_image();
     let mut buf = vec![];
@@ -75,7 +75,7 @@ fn snapshot(rec: &mut cases::CaseRecorder, f: &Screen) {
         image::ExtendedColorType::Rgb8,
     )
     .is_ok();
-    let _ = rec.remember_page(ok.then_some(&buf));
+    rec.remember_page(ok.then_some(&buf)).is_ok() && ok
 }
 struct WindowHistory<'a> {
     d: &'a mut DesktopWindow,
@@ -121,7 +121,7 @@ impl history::History for WindowHistory<'_> {
         let msgs = self
             .nav
             .complete_page_messages(self.d, self.g, &p, parsed)?;
-        let (rows, shift) = sequence::history_page(
+        let (mut rows, shift) = sequence::history_page(
             msgs,
             self.index,
             (last.chat_image(), last.layout.chat, self.visible_chat),
@@ -129,7 +129,12 @@ impl history::History for WindowHistory<'_> {
         );
         self.visible_chat = visible;
         if let Some(rec) = self.recorder() {
-            snapshot(rec, &p)
+            // Page numbers restart after restore; recorder slots do not.
+            let slot = rec.page_count();
+            snapshot(rec, &p);
+            for row in &mut rows {
+                row.evidence_page = Some(slot);
+            }
         }
         self.older = Some(p);
         Ok(Some(history::Older { rows, shift, at }))
@@ -275,6 +280,7 @@ impl Reader {
                     self.last_view.remove(g);
                 }
                 let (mut new, first) = got?;
+                let archive = history.archive.take();
                 drop(history);
                 nav.verify_view(d, g, &mut frame)?;
                 if expected > 0 && !first && sequence::counted(&new) < expected {
@@ -298,6 +304,7 @@ impl Reader {
                     g,
                     st,
                     source: &new,
+                    evidence: Some((&frame, archive)),
                     model: None,
                 };
                 let replay = reader_data::ingest(
@@ -319,6 +326,7 @@ impl Reader {
                     g,
                     st,
                     source: &visible,
+                    evidence: None,
                     model: None,
                 };
                 reader_data::refresh_reloaded(
@@ -453,6 +461,7 @@ impl Reader {
             g,
             st,
             source: &found,
+            evidence: None,
             model: None,
         };
         let mut pictures = 0;

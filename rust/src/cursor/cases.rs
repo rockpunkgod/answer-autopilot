@@ -99,6 +99,10 @@ impl CaseRecorder {
         }
         Ok(())
     }
+    #[cfg(all(windows, feature = "native-ocr"))]
+    pub(super) fn page_count(&self) -> usize {
+        self.ranges.len()
+    }
     pub fn page_bytes(&mut self, index: usize) -> io::Result<Option<Vec<u8>>> {
         let Some((offset, size)) = self.ranges.get(index).copied().flatten() else {
             return Ok(None);

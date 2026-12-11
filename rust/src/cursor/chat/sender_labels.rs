@@ -1,6 +1,9 @@
 //! Match the rendered nickname itself, independently of what OCR called it.
 use super::{ChatMessage, Result, contrast};
-use crate::cursor::{fingerprint::is_visual_sender, ledger};
+use crate::cursor::{
+    fingerprint::{is_blank_sender, is_visual_sender},
+    ledger,
+};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use image::{
     Rgb, RgbImage,
@@ -170,7 +173,12 @@ pub(super) fn finish(
         let Some(label) = m.extra.as_object_mut().and_then(|o| o.remove("_label")) else {
             continue;
         };
-        if m.side != "left" || m.sender_cut || m.sender.is_empty() || is_visual_sender(&m.sender) {
+        if m.side != "left"
+            || m.sender_cut
+            || m.sender.is_empty()
+            || is_visual_sender(&m.sender)
+            || is_blank_sender(&m.sender)
+        {
             continue;
         }
         let Some(y) = label[0].as_i64() else { continue };

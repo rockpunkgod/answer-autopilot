@@ -8,6 +8,97 @@ use answer_autopilot::{
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
+#[test]
+fn replay_summary_cases() {
+    let Some(path) = std::env::var_os("AA_SUMMARY_CASES") else {
+        return;
+    };
+    let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let notes: Vec<_> = cases
+        .into_iter()
+        .map(|c| {
+            let note = check_summary(
+                c["body"].as_str().unwrap(),
+                c["summary"].as_str().unwrap(),
+                c["writing"].as_bool().unwrap(),
+            );
+            json!({"id": c["id"], "note": note})
+        })
+        .collect();
+    if let Some(path) = std::env::var_os("AA_SUMMARY_OUT") {
+        std::fs::write(path, serde_json::to_vec(&notes).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn fs_verify_026_question_scoped_conclusions() {
+    for (body, summary) in [
+        ("第25题，选 B 看起来合理。核对末句，答案是 D。", "25 D"),
+        ("第7空，保留 walk 原形。", "7 walk"),
+        ("第3题第一空，选 C。", "3 C"),
+        ("12 A。13 B。", "12 A；13 B"),
+        ("12 落 C。13 落 D。", "12 C；13 D"),
+    ] {
+        let note = check_summary(body, summary, false);
+        assert!(note.starts_with("讲解与汇总相符"), "{body} → {note}");
+    }
+    for destination in ["是留给 38 的", "属于第38题", "放在 38", "先留到 38"] {
+        let body = format!("第36题，所以 D {destination}。所以 36 落 G。");
+        assert!(check_summary(&body, "36 G", false).starts_with("讲解与汇总相符"));
+    }
+    for body in [
+        "第26题，这层意思正好对上 C。",
+        "第26题，答案就落在 C。",
+        "第26题，这个动作直接对应 C。",
+        "第26题，你写 C，是对的。",
+        "第26题，你说这句难懂，正好对应 C。",
+        "第26题，就是 C 项。",
+        "第26题，C 项正确。",
+    ] {
+        assert!(
+            check_summary(body, "26 C", false).starts_with("讲解与汇总相符"),
+            "{body}"
+        );
+    }
+    for (body, summary) in [
+        ("第26题，最后选 B。", "26 D"),
+        ("第26题，先看这段话的主语。", "26 C"),
+        ("第26题，这层意思正好对上 C 吗？", "26 C"),
+        ("第26题，这层意思并非正好对上 C。", "26 C"),
+        ("第26题，这个词对应 C，但整项说反了。", "26 C"),
+        ("第26题，是否要用复数 maps？", "26 maps"),
+        ("第26题，这个词对应 C。", "26 C"),
+        ("第26题，这个词对上 C。", "26 C"),
+        ("第26题，这个词对回 C。", "26 C"),
+        ("第26题，你说这个动作正好对应 C。", "26 C"),
+        ("学生认为第26题选 C。", "26 C"),
+        ("第26题，要是词义直接对应 C。", "26 C"),
+        ("第26题，你想保留 maps 原形。", "26 maps"),
+        ("第26题，正好对上的是原文。C 项只涉及地点。", "26 C"),
+        ("第26题，先看原文。第27题，正好对上 C。", "26 C"),
+        ("第26题，答案是 A。【老师补充】第26题答案就落在 C。", "26 A"),
+    ] {
+        assert!(
+            check_summary(body, summary, false).starts_with("讲解里没有对应结论：第26题"),
+            "{body}"
+        );
+    }
+    let body = "第22题，调查人员查明了原因，所以 B 正确。你说后面有从句，就去找表示回忆的词，对应 A 的 recalled。";
+    assert!(check_summary(body, "22 B determined", false).starts_with("讲解与汇总相符"));
+    let summary = "36 G Practise for 12 minutes a day。37 B";
+    let body = "备选句 G Practise for 12 minutes a day。第36题选 G。第37题选 B。";
+    assert!(check_summary(body, summary, false).starts_with("讲解与汇总相符"));
+    assert!(check_summary(&body.replace("选 G", "选 F"), summary, false).contains("正文选F"));
+
+    let summary = "【Weather（阅读理解）】3 A；【Gardens（完形填空）】3 D";
+    let body = "第3题选 A。\n接下来讲完形填空，第3空选 D。\n【老师补充】阅读第3题选 C。";
+    let note = check_summary(body, summary, false);
+    assert!(
+        note.contains("汇总选A") && !note.contains("汇总选D"),
+        "{note}"
+    );
+}
+
 #[cfg(feature = "native-ocr")]
 #[test]
 fn reading_review_binds_the_printed_passage_and_corrects_adjacent_margin_ink() {

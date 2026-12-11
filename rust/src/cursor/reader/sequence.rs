@@ -17,6 +17,7 @@ pub struct Bubble {
     pub message: Arc<ChatMessage>,
     verified_name: Arc<std::sync::OnceLock<String>>,
     pub page: usize,
+    pub(super) evidence_page: Option<usize>,
     pub slot: usize,
     // The original bounds stay valid for recording. The offset is used only while stitching.
     coordinate_page: usize,
@@ -58,6 +59,7 @@ pub fn wrap(messages: Vec<ChatMessage>, page: usize) -> Vec<Bubble> {
         .enumerate()
         .map(|(slot, m)| Bubble {
             page,
+            evidence_page: None,
             slot,
             coordinate_page: page,
             offset: 0,
@@ -559,6 +561,12 @@ impl Batch<'_> {
     pub fn student(&self, m: &Bubble) -> bool {
         m.side == "left" && !m.name().is_empty() && !roles::is_staff(self.st, m.name())
     }
+    fn batch_name(&self, m: &Bubble) -> Result<String> {
+        // Ordinary OCR uses the stored name list read-only during backscroll.
+        // A complete avatar key is already exact and is never added to that list.
+        let uncertain = m.name_cut() || !fingerprint::is_blank_sender(m.name());
+        roles::canonical(self.db, self.group, m.name(), uncertain)
+    }
     fn replied(&self, a: &[Bubble]) -> bool {
         a.iter()
             .any(|m| m.side == "right" || m.side == "left" && roles::is_staff(self.st, m.name()))
@@ -600,12 +608,9 @@ impl Batch<'_> {
             return Ok((edge, false));
         }
         let sender = rows[i].name();
-        let name = roles::canonical(self.db, self.group, sender, true)?;
+        let name = self.batch_name(&rows[i])?;
         let mut top = i;
-        while top > 0
-            && self.student(&rows[top - 1])
-            && roles::canonical(self.db, self.group, rows[top - 1].name(), true)? == name
-        {
+        while top > 0 && self.student(&rows[top - 1]) && self.batch_name(&rows[top - 1])? == name {
             top -= 1
         }
         let Some(last) = self.last_read else {
@@ -653,9 +658,7 @@ impl Batch<'_> {
         .then_some(i)
     }
     pub fn same_student(&self, m: &Bubble) -> Result<bool> {
-        Ok(self.student(m)
-            && roles::canonical(self.db, self.group, m.name(), true)?
-                == roles::canonical(self.db, self.group, self.latest[0].name(), true)?)
+        Ok(self.student(m) && self.batch_name(m)? == self.batch_name(&self.latest[0])?)
     }
     pub fn finish(&self, rows: Vec<Bubble>, edge: Option<(usize, usize)>) -> Result<Vec<Bubble>> {
         let g = self.group;
@@ -663,7 +666,7 @@ impl Batch<'_> {
         let mut why = vec![];
         if let Some(idx) = edge.and_then(|id| rows.iter().position(|m| m.id() == id)) {
             let m = &rows[idx];
-            let name = roles::canonical(self.db, g, m.name(), true)?;
+            let name = self.batch_name(m)?;
             let exists=self.db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE group_name=? AND sender=? AND side='left' AND kind='image' AND fingerprint=?)",params![g,name,m.fingerprint],|r|r.get::<_,bool>(0))?;
             if !exists {
                 starts.push(idx);

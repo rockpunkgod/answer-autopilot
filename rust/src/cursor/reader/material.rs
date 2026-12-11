@@ -12,6 +12,7 @@ pub(super) struct NativeMaterial<'a> {
     pub st: &'a Settings,
     pub source: &'a [Bubble],
     pub model: Option<Ollama>,
+    pub evidence: Option<(&'a Screen, Option<cases::CaseRecorder>)>,
 }
 impl reader_data::Material for NativeMaterial<'_> {
     fn photo(&mut self, db: &Connection, index: usize) -> Result<(String, Option<String>)> {
@@ -77,6 +78,31 @@ impl reader_data::Material for NativeMaterial<'_> {
         if fs::create_dir_all(&root).is_ok() {
             let _ = im.save(root.join(format!("{id}.png")));
         }
+    }
+    fn unattributed(&mut self, index: usize, mid: i64) {
+        let row = &self.source[index];
+        let Some((latest, older)) = &mut self.evidence else {
+            return;
+        };
+        let Ok(mut case) = cases::CaseRecorder::open(&self.st.home) else {
+            return;
+        };
+        if row.page == 0 {
+            if !snapshot(&mut case, latest) {
+                return;
+            }
+        } else if let Some(png) = row
+            .evidence_page
+            .and_then(|i| older.as_mut()?.page_bytes(i).ok()?)
+        {
+            if case.remember_page(Some(&png)).is_err() {
+                return;
+            }
+        } else {
+            return;
+        }
+        let detail = json!({"view":[row.record()], "decision":{"message_id":mid}});
+        let _ = case.record(self.g, "unattributed_sender", &detail);
     }
     fn teacher_ack(&mut self, text: &str) -> Option<bool> {
         if self.model.is_none() {

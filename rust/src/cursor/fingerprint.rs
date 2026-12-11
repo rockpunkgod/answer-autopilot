@@ -56,6 +56,9 @@ pub fn read_name(input: &str) -> bool {
 }
 
 pub fn norm_name(input: &str) -> String {
+    if is_blank_sender(input) {
+        return input.to_owned();
+    }
     let key = read_key(input);
     if !key.is_empty() {
         return key;
@@ -75,7 +78,7 @@ pub fn norm_name(input: &str) -> String {
 
 // A normalized key is either the established ASCII/Han projection or a complete Unicode name.
 pub(crate) fn exact_unicode_name_key(key: &str) -> bool {
-    key.chars().next().is_some_and(|c| !legacy_name_char(c))
+    is_blank_sender(key) || key.chars().next().is_some_and(|c| !legacy_name_char(c))
 }
 
 pub(crate) fn name_similarity(first: &str, second: &str) -> f64 {
@@ -93,6 +96,7 @@ pub(crate) fn name_key_contains(full: &str, part: &str) -> bool {
 }
 
 const VISUAL_SENDER_PREFIX: &str = "wx-visual-";
+const BLANK_SENDER_PREFIX: &str = "wx-blank-";
 
 pub(crate) fn visual_sender(bytes: &[u8]) -> String {
     use blake2::{Blake2b, Digest, digest::consts::U16};
@@ -100,9 +104,22 @@ pub(crate) fn visual_sender(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn is_visual_sender(name: &str) -> bool {
-    name.strip_prefix(VISUAL_SENDER_PREFIX).is_some_and(|id| {
-        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
-    })
+    has_digest(name, VISUAL_SENDER_PREFIX)
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+pub(crate) fn blank_sender(avatar: &[u8]) -> String {
+    use blake2::{Blake2b, Digest, digest::consts::U16};
+    format!("{BLANK_SENDER_PREFIX}{:x}", Blake2b::<U16>::digest(avatar))
+}
+
+pub(crate) fn is_blank_sender(name: &str) -> bool {
+    has_digest(name, BLANK_SENDER_PREFIX)
+}
+
+fn has_digest(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 pub fn plain(fingerprint: &str) -> String {
@@ -272,7 +289,8 @@ pub fn ledger_covers(bubble: &Value, entry: &Value) -> bool {
     }
     if entry["kind"] == "ack" {
         body.trim_start_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
-            .starts_with(['@', '＠'])
+            .strip_prefix(['@', '＠'])
+            .is_some_and(|rest| !rest.starts_with(char::is_whitespace))
             && text_key(text) == text_key(body)
     } else {
         covers(text, body)
