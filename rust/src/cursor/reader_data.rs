@@ -1,4 +1,6 @@
 //! Durable intake, read-position reset and reconciliation. All question and message mutations share a transaction.
+mod attribution;
+
 use super::{
     delivery::{self, Result},
     documents, ledger,
@@ -101,8 +103,19 @@ pub fn ingest(
             }
         }
     }
-    for m in &view[skip..] {
-        if m["side"] == "left" && m["sender_cut"] != true && !s(m, "sender").is_empty() {
+    let mut attribution =
+        attribution::Attribution::inspect(db, g, st, view, skip, skip + old, material)?;
+    roles::remember_rejected(
+        db,
+        g,
+        attribution.reasons.keys().map(|&i| s(&view[i], "sender")),
+    )?;
+    for (i, m) in view.iter().enumerate().skip(skip) {
+        if m["side"] == "left"
+            && m["sender_cut"] != true
+            && !s(m, "sender").is_empty()
+            && !attribution.reasons.contains_key(&i)
+        {
             roles::canonical(db, g, s(m, "sender"), false)?;
         }
     }
@@ -112,7 +125,8 @@ pub fn ingest(
         let side = s(m, "side");
         let kind = s(m, "kind");
         let fp = s(m, "fingerprint");
-        let mut sender = if side == "left" {
+        let reason = attribution.reasons.get(&i);
+        let mut sender = if side == "left" && reason.is_none() {
             roles::canonical(db, g, s(m, "sender"), m["sender_cut"] == true)?
         } else {
             String::new()
@@ -148,7 +162,10 @@ pub fn ingest(
         let mut path = None;
         let picture = kind == "image" && matches!(role, "student" | "unattributed");
         if picture {
-            (text, path) = material.photo(db, i)?;
+            (text, path) = attribution
+                .photos
+                .remove(&i)
+                .unwrap_or_else(|| material.photo(db, i))?;
         } else if role == "student" && truthy(&m["extra"]["file"]) {
             text = documents::message_text(
                 &m["extra"]["file"],
@@ -215,13 +232,16 @@ pub fn ingest(
             if super::cases::claim_shadow_report(db, g, epoch).unwrap_or(false) {
                 material.unattributed(i, mid);
             }
+            let detail = reason.map_or(String::new(), |why| format!("（{why}）"));
             notice(
                 db,
                 g,
                 None,
                 at,
                 "WARN",
-                &format!("{g}：消息 {mid} 的发送者未识别，已保留内容待确认，未归为老师或学生"),
+                &format!(
+                    "{g}：消息 {mid} 的发送者未识别{detail}，已保留内容待确认，未归为老师或学生"
+                ),
             )?
         }
     }

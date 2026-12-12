@@ -8,6 +8,8 @@ use image::{Rgb, RgbImage};
 
 #[path = "pinned_chat/blank_nickname.rs"]
 mod blank_nickname;
+#[path = "pinned_chat/photo_echo.rs"]
+mod photo_echo;
 
 #[test]
 fn fs_read_007_pinned_notice_is_not_a_chat_bubble() {

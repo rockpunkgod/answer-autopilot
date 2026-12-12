@@ -192,6 +192,80 @@ pub(super) fn staff_student_reply(
     Ok(same_student.then(|| (alias.to_owned(), reply, quote)))
 }
 pub fn canonical(db: &Connection, g: &str, sender: &str, uncertain: bool) -> Result<String> {
+    resolve_sender(db, g, sender, uncertain, true)
+}
+
+pub(super) fn remember_rejected<'a>(
+    db: &mut Connection,
+    group: &str,
+    names: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<()> {
+    if names.len() == 0 {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let key = format!("rejected_senders:{group}");
+    let mut recent = ledger::kv(&tx, &key)?
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    for name in names {
+        recent.retain(|v| v != name);
+        recent.push(json!(name));
+        recent.drain(..recent.len().saturating_sub(50));
+    }
+    ledger::put(&tx, &key, &Value::Array(recent))?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn sentence_label(sender: &str) -> bool {
+    let mut words = sender.split_whitespace().filter(|word| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '\'' | '’'))
+    });
+    sender.contains([',', '.', ';', '?', '!', '，', '。', '；', '？', '！'])
+        && (sender.chars().count() > 64 || words.nth(5).is_some())
+}
+
+#[cfg(test)]
+#[test]
+fn fs_read_054_rejected_names_keep_the_fifty_most_recent_distinct_spellings() {
+    let mut store = crate::store::Store::open(":memory:".as_ref()).unwrap();
+    let names: Vec<_> = (1..=50).map(|i| format!("合成标签{i}")).collect();
+    remember_rejected(
+        store.connection_mut(),
+        "测试",
+        names.iter().map(String::as_str),
+    )
+    .unwrap();
+    remember_rejected(
+        store.connection_mut(),
+        "测试",
+        ["合成标签1", "新标签"].into_iter(),
+    )
+    .unwrap();
+    let expected: Vec<_> = names[2..]
+        .iter()
+        .map(String::as_str)
+        .chain(["合成标签1", "新标签"])
+        .collect();
+    assert_eq!(
+        store.get("rejected_senders:测试").unwrap(),
+        Some(json!(expected))
+    );
+}
+
+// With learn=false, use the same name matches as intake without registering a new spelling.
+pub(super) fn resolve_sender(
+    db: &Connection,
+    g: &str,
+    sender: &str,
+    uncertain: bool,
+    learn: bool,
+) -> Result<String> {
     if sender.is_empty() {
         return Ok(String::new());
     }
@@ -242,15 +316,27 @@ pub fn canonical(db: &Connection, g: &str, sender: &str, uncertain: bool) -> Res
     {
         return Ok(known.into());
     }
-    if !uncertain {
+    let fallback = if learn { sender } else { "" };
+    if !uncertain && learn && !sentence_label(sender) {
         let mut names = known;
         names.push(json!(sender));
         names.drain(..names.len().saturating_sub(300));
-        db.execute("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,Value::Array(names).to_string()])?;
+        // Rejected spellings can still submit a genuine new message. Only learning is vetoed.
+        db.execute(
+            "INSERT INTO kv(key,value) SELECT ?1,?2 WHERE NOT EXISTS (
+                SELECT 1 FROM kv, json_each(kv.value) AS entry WHERE kv.key=?3 AND entry.value=?4
+            ) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                key,
+                Value::Array(names).to_string(),
+                format!("rejected_senders:{g}"),
+                sender
+            ],
+        )?;
         return Ok(sender.into());
     }
-    if mixed {
-        return Ok(sender.into());
+    if !uncertain || mixed {
+        return Ok(fallback.into());
     }
     let mut ranked = clean
         .iter()
@@ -262,7 +348,7 @@ pub fn canonical(db: &Connection, g: &str, sender: &str, uncertain: bool) -> Res
     Ok(ranked
         .first()
         .filter(|(w, _)| *w >= 0.5 && ranked.get(1).is_none_or(|(v, _)| *w > *v))
-        .map_or(sender, |r| r.1)
+        .map_or(fallback, |r| r.1)
         .to_owned())
 }
 pub fn ours(db: &Connection, g: &str, settings: &Settings) -> Result<Vec<String>> {
