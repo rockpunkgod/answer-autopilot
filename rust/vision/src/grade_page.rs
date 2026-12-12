@@ -73,12 +73,10 @@ pub(crate) fn lock_for(path: &Path) -> Arc<Mutex<()>> {
     lock
 }
 pub(crate) fn save(path: &Path, data: &Value) -> PhotoResult<()> {
-    let dir = path.parent().ok_or("看图记录缺少保存目录")?;
-    fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    let (mut file, target) = photos::stage_beside(path)?;
     serde_json::to_writer(&mut file, data)?;
     file.flush()?;
-    file.persist(path)?;
+    file.persist(target)?;
     Ok(())
 }
 pub(crate) fn upright(ocr: &mut PageOcr, path: &Path) -> PhotoResult<RgbImage> {
@@ -501,6 +499,22 @@ impl Grader<'_> {
 #[cfg(test)]
 mod tests {
     use super::{retryable, unnumbered_once};
+
+    #[test]
+    fn grade_cache_replaces_the_record_and_leaves_no_staging_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("u2-grade");
+        let file = dir.join("page.json");
+        super::save(&file, &serde_json::json!({"status":"PARTIAL"})).unwrap();
+        let grade = serde_json::json!({"status":"GRADED", "materials":[]});
+        super::save(&file, &grade).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            grade
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
 
     /// Asking U2 again cannot add numbers a page never printed, so an unnumbered reply gets one
     /// more try and then stands (AA-046); broken or interrupted replies are retried as before.

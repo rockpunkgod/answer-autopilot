@@ -61,14 +61,13 @@ pub fn quality(path: &Path) -> (u32, u64) {
         .unwrap_or_default()
 }
 pub fn persist_png(image: &RgbImage, dir: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(dir).map_err(|e| error(&e.to_string()))?;
     let name = format!("{:x}", Sha256::digest(image.as_raw()));
     let p = dir.join(format!("{}.png", &name[..24]));
-    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| error(&e.to_string()))?;
+    let (mut temp, target) = photos::stage_beside(&p).map_err(|e| error(&e.to_string()))?;
     image
         .write_to(temp.as_file_mut(), image::ImageFormat::Png)
         .map_err(|e| error(&e.to_string()))?;
-    if let Err(e) = temp.persist_noclobber(&p) {
+    if let Err(e) = temp.persist_noclobber(&target) {
         if e.error.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(error(&e.error.to_string()));
         }

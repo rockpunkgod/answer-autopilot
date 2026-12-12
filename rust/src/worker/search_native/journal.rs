@@ -4,18 +4,16 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::Write,path::{Path,PathBuf},thread,time::{Duration,Instant}};
-use tempfile::NamedTempFile;
 
 pub const PROTOCOL:&str="14.53.0";
 pub const MAX_RESPONSE:usize=6*1024*1024;
 pub fn sha(bytes:impl AsRef<[u8]>)->String{format!("{:x}",Sha256::digest(bytes))}
 fn timestamp()->String{Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros,false)}
 pub fn save(path:&Path,v:&Value)->Result<(),String>{
-    let dir=path.parent().ok_or("invalid journal path")?;
-    let mut tmp=NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+    let (mut tmp,target)=answer_vision::photos::stage_beside(path).map_err(|e|e.to_string())?;
     let mut sorted=v.clone();sorted.sort_all_objects();
     tmp.write_all(spaced_json(&sorted).as_bytes()).and_then(|_|tmp.as_file().sync_all()).map_err(|e|e.to_string())?;
-    tmp.persist(path).map_err(|e|e.to_string())?;Ok(())
+    tmp.persist(target).map_err(|e|e.to_string())?;Ok(())
 }
 pub(super) fn hold(path:&Path,timeout:Duration)->Result<File,String>{
     let mut file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(|e|e.to_string())?;

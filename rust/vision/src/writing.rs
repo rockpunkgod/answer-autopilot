@@ -487,12 +487,10 @@ where
     };
     let units = validate(&raw)?;
     let write = || -> PhotoResult<()> {
-        let dir = path.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let (mut tmp, target) = crate::photos::stage_beside(&path)?;
         serde_json::to_writer(&mut tmp, &raw)?;
         tmp.flush()?;
-        tmp.persist(&path)?;
+        tmp.persist(target)?;
         Ok(())
     };
     if let Err(e) = write() {

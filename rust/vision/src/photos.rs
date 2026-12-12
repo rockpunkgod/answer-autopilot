@@ -1,9 +1,29 @@
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use std::error::Error;
 use std::io::{self, Cursor};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub type PhotoResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Cache directories may be junctions to another volume. Stage and publish in
+/// the same resolved directory. Keep the logical path in the caller's records.
+pub fn stage_beside(target: &Path) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid cache path",
+        ));
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::create_dir_all(dir)?;
+    let physical = std::fs::canonicalize(dir)?;
+    let file = tempfile::NamedTempFile::new_in(&physical)?;
+    Ok((file, physical.join(name)))
+}
 
 pub fn decode(bytes: &[u8]) -> PhotoResult<RgbImage> {
     decode_orientation(bytes, true)

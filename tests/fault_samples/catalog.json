@@ -2175,6 +2175,26 @@
       "historical_ref": "AA-104，合成编辑框相同和修改两种情形，窗口接口替身"
     },
     {
+      "case_id": "FS-INFRA-023",
+      "domain": "infrastructure",
+      "title": "目录联接下按实际目录暂存并发布缓存，搜题可更新，预览保持逻辑路径且不覆盖",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_infra",
+      "test_name": "fs_infra_023_stage_and_publish_cache_in_the_resolved_folder",
+      "historical_ref": "AA-107，第 715 单。临时目录建真实 Windows 联接，核对两侧读回和失败清理"
+    },
+    {
+      "case_id": "FS-INFRA-GAP-002",
+      "domain": "infrastructure",
+      "title": "Windows 进程经缓存目录联接随机独占创建临时文件反复返回 AlreadyExists",
+      "reproducible_offline": false,
+      "suite": null,
+      "test_name": null,
+      "historical_ref": "AA-107，现场看图与搜题记录出现 too many temporary files exist",
+      "evidence_gap": "离线测试能验证实际目录暂存策略，无法稳定触发原机系统错误。需自然来单观察保存及再次命中。"
+    },
+    {
       "case_id": "FS-INFRA-022",
       "domain": "infrastructure",
       "title": "发送中点击立即重试保留当前发送版本，确认后只推进一次",

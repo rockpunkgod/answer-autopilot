@@ -276,12 +276,12 @@ pub(super) fn describe(
     {
         return Ok(None);
     }
-    let mut temp = tempfile::NamedTempFile::new_in(&base)?;
+    let (mut temp, target) = photos::stage_beside(&cache)?;
     serde_json::to_writer(
         &mut temp,
         &json!({"sha256":digest,"number":n,"options":opts}),
     )?;
     temp.flush()?;
-    temp.persist(cache)?;
+    temp.persist(target)?;
     Ok(Some(opts))
 }

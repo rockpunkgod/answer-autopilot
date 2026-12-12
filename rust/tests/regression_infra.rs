@@ -19,6 +19,55 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, fs, io};
 
+/// AA-107. Exercise a real Windows junction, across volumes when the build
+/// directory and the OS temp directory are on different drives.
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_infra_023_stage_and_publish_cache_in_the_resolved_folder() {
+    use answer_autopilot::{cursor::photo_intake::persist_png, worker::search_native::journal};
+    use answer_vision::photos;
+    use std::{os::windows::process::CommandExt, process::Command};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let home = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let made = Command::new("cmd")
+        .current_dir(home.path())
+        .env("AA_TEST_TARGET", scratch.path())
+        .args(["/D", "/C"])
+        .raw_arg(r#"mklink /J cache "%AA_TEST_TARGET%""#)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink /J failed: {made:?}");
+    let link = home.path().join("cache");
+    let physical = fs::canonicalize(scratch.path()).unwrap();
+    let path = link.join("lookup.json");
+    let (tmp, target) = photos::stage_beside(&path).unwrap();
+    assert_eq!(tmp.path().parent(), Some(physical.as_path()));
+    assert_eq!(target, physical.join("lookup.json"));
+    drop(tmp);
+
+    journal::save(&path, &json!({"state":"started"})).unwrap();
+    let final_value = json!({"state":"done","hits":[]});
+    journal::save(&path, &final_value).unwrap();
+    for file in [path, target] {
+        let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved, final_value);
+    }
+    let preview = link.join("previews");
+    let image = image::RgbImage::new(4, 4);
+    let logical = persist_png(&image, &preview).unwrap();
+    assert_eq!(logical.parent(), Some(preview.as_path()));
+    assert_eq!(image::open(&logical).unwrap().to_rgb8(), image);
+    fs::write(&logical, b"existing").unwrap();
+    assert_eq!(persist_png(&image, &preview).unwrap(), logical);
+    assert_eq!(fs::read(&logical).unwrap(), b"existing");
+    assert_eq!(fs::read_dir(&physical).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&preview).unwrap().count(), 1);
+    fs::remove_dir(&link).unwrap();
+    assert!(physical.join("lookup.json").is_file());
+}
+
 struct MockKeeperActions {
     probes: VecDeque<String>,
     terminated: Vec<String>,

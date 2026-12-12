@@ -266,12 +266,10 @@ where
     }
     let observations = Value::Array(obs);
     let save = || -> PhotoResult<()> {
-        let dir = target.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        let mut f = tempfile::NamedTempFile::new_in(dir)?;
+        let (mut f, physical) = photos::stage_beside(&target)?;
         serde_json::to_writer(&mut f, &observations)?;
         f.flush()?;
-        f.persist(&target)?;
+        f.persist(physical)?;
         Ok(())
     };
     if let Err(e) = save() {
