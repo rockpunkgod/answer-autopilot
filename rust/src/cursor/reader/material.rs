@@ -134,7 +134,7 @@ pub(super) fn recover(
 ) -> Result<BTreeSet<(usize, usize)>> {
     let mut rows = crate::store::rows(
         db,
-        "SELECT id,side,kind,sender,fingerprint,role,question_id FROM messages WHERE group_name=? AND side!='center' AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 100",
+        "SELECT id,side,kind,sender,fingerprint,role,question_id FROM screen_messages WHERE group_name=? AND side!='center' AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 100",
         [g],
     )?;
     rows.reverse();

@@ -2565,6 +2565,33 @@
       "historical_ref": "AA-113，第 724 单。使用合成引文、独立问题、未匹配历史原文与缺失引文"
     },
     {
+      "case_id": "FS-READ-065",
+      "domain": "reading",
+      "title": "补入原图不推动读位，同秒真实重发仍可正常收题",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_read_065_workbench_photo_keeps_chat_boundary_and_real_resend",
+      "historical_ref": "AA-114，第 727 单。合成原单与另建单、旧版补图和同图同秒真消息"
+    },
+    {
+      "case_id": "FS-READ-066",
+      "domain": "reading",
+      "title": "导入附件不充当收到回读锚点，也不覆盖最新聊天位置",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::delivery::ack_readback::tests::fs_read_066_import_is_not_an_ack_anchor_or_a_new_chat_row",
+      "historical_ref": "AA-114，合成旧版读位、群隔离、收到回读、旧版发送边界及真实后续图片"
+    },
+    {
+      "case_id": "FS-VERIFY-028",
+      "domain": "verification",
+      "title": "按句号和空号分别核对双空填词，避免跨句误认或漏掉第二空",
+      "reproducible_offline": true,
+      "suite": "regression_gap_review",
+      "test_name": "fs_verify_028_two_fills_are_scoped_to_their_numbered_sentence",
+      "historical_ref": "AA-115，第 728 单。合成双空短语、否定、单空缺答和串句"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

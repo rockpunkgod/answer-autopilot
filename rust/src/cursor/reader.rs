@@ -363,8 +363,8 @@ impl Reader {
                 && saved.get("preview").is_none()
                 && let Some(last) = accepted.iter().rev().find(|m| m.side != "center")
             {
-                let current=db.query_row("SELECT COALESCE(MAX(id),0) FROM messages WHERE group_name=? AND role NOT IN ('context','record','recalled')",[g],|r|r.get::<_,i64>(0))?;
-                if saved["last_id"] == current
+                let current = reader_data::latest_on_screen(db, g)?;
+                if reader_data::boundary_matches(db, g, &saved, current)?
                     && saved["tail"]
                         .as_array()
                         .and_then(|t| t.iter().find(|r| r["side"] != "center"))

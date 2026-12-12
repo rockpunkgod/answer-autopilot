@@ -312,7 +312,8 @@ pub(super) fn add(
             fingerprint: &p.fingerprint,
             quoted_json: None,
         };
-        record_part(&tx, &msg, target, &at)?;
+        let mid = record_part(&tx, &msg, target, &at)?;
+        put(&tx, &format!("cache_photo_part:{mid}"), &Value::Bool(true))?;
         if let Err(e) = &p.text {
             crate::cursor::delivery::event(
                 &tx,

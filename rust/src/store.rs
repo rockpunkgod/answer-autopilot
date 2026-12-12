@@ -47,6 +47,25 @@ impl Store {
             }
         }
         tx.execute_batch("CREATE INDEX IF NOT EXISTS events_question ON events(question_id)")?;
+        // Older workbenches recorded the source ticket and file digest, but not the
+        // message id. Require the import event in the same group, ticket and second.
+        // A later real resend can have the very same path. Never mark ambiguous rows.
+        tx.execute_batch(
+            "WITH candidates AS (
+             SELECT MIN(m.id) AS mid
+             FROM kv k, json_each(CASE WHEN json_valid(k.value) THEN k.value END) f
+             JOIN messages m ON m.question_id=f.value
+             WHERE k.key GLOB 'cache_photo_imports:[0-9]*'
+               AND f.type='integer' AND length(f.key)=64 AND f.key NOT GLOB '*[^0-9a-f]*'
+               AND m.kind='image' AND m.side='left' AND m.role='student'
+               AND substr(replace(m.image_path,char(92),'/'),-69) IN ('/'||f.key||'.jpg','/'||f.key||'.png')
+             GROUP BY k.key,f.key HAVING count(*)=1)
+             INSERT OR IGNORE INTO kv(key,value)
+             SELECT 'cache_photo_part:'||m.id,'true' FROM candidates c JOIN messages m ON m.id=c.mid
+             WHERE NOT EXISTS (SELECT 1 FROM kv WHERE key='cache_photo_part:'||m.id)
+               AND EXISTS (SELECT 1 FROM events e WHERE e.question_id=m.question_id
+                   AND e.group_name=m.group_name AND e.at=m.seen_at AND e.text LIKE '工作台补收 %')",
+        )?;
         tx.commit()?;
         Ok(Self(db))
     }

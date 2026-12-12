@@ -248,12 +248,12 @@ fn select_view(
     let saved = r.saved;
     let tail_all = crate::store::rows(
         db,
-        "SELECT id,side,kind,sender,fingerprint,text,seen_at FROM messages WHERE group_name=? AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 600",
+        "SELECT id,side,kind,sender,fingerprint,text,seen_at FROM screen_messages WHERE group_name=? AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 600",
         [g],
     )?;
     let tail = record_cards::collapse_cards(&tail_all);
     let last = tail.first().and_then(|r| r["id"].as_i64()).unwrap_or(0);
-    let screen_tail = if saved["last_id"] == last {
+    let screen_tail = if reader_data::boundary_matches(db, g, saved, last)? {
         saved["tail"]
             .as_array()
             .filter(|v| !v.is_empty())

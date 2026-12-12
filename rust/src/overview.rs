@@ -2,7 +2,7 @@
 mod architecture;
 use crate::{
     config::{Settings, truthy},
-    cursor::{ledger::kv, queue},
+    cursor::{ledger::kv, queue, reader_data},
     duty::{group_on, in_duty},
     history_api::{ApiError, rows, status_text},
     settings_view::key,
@@ -47,12 +47,12 @@ pub struct Runtime<'a> {
 
 fn read_up_to(db: &Connection, group: &str) -> Result<Value> {
     let saved = get(db, &format!("read_boundary:{group}"))?;
-    let latest=db.query_row("SELECT COALESCE(MAX(id),0) FROM messages WHERE group_name=? AND role NOT IN ('context','record','recalled')",[group],|r|r.get::<_,i64>(0))?;
-    let cursor = (saved["last_id"] == latest)
+    let latest = reader_data::latest_on_screen(db, group)?;
+    let cursor = reader_data::boundary_matches(db, group, &saved, latest)?
         .then(|| list(&saved["tail"]).iter().find(|v| v["side"] != "center"))
         .flatten();
     let stored = if cursor.is_none() || saved["preview"].is_null() {
-        rows(db,"SELECT side,sender,kind,fingerprint,text,seen_at FROM messages WHERE group_name=? AND side<>'center'
+        rows(db,"SELECT side,sender,kind,fingerprint,text,seen_at FROM screen_messages WHERE group_name=? AND side<>'center'
             AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 1",[group])?.pop()
     } else {
         None

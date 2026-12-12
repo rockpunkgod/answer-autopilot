@@ -723,7 +723,7 @@ impl Batch<'_> {
         if let Some(idx) = edge.and_then(|id| rows.iter().position(|m| m.id() == id)) {
             let m = &rows[idx];
             let name = self.batch_name(m)?;
-            let exists=self.db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE group_name=? AND sender=? AND side='left' AND kind='image' AND fingerprint=?)",params![g,name,m.fingerprint],|r|r.get::<_,bool>(0))?;
+            let exists=self.db.query_row("SELECT EXISTS(SELECT 1 FROM screen_messages WHERE group_name=? AND sender=? AND side='left' AND kind='image' AND fingerprint=?)",params![g,name,m.fingerprint],|r|r.get::<_,bool>(0))?;
             if !exists {
                 starts.push(idx);
                 why.push("在相邻两屏核实了屏顶露出的同学手稿".to_owned());

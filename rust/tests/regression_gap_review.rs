@@ -15,6 +15,52 @@ fn fs_verify_gap_chinese_ordinals_and_contrasted_fill_word() {
 }
 
 #[test]
+fn fs_verify_028_two_fills_are_scoped_to_their_numbered_sentence() {
+    let body = "第1句，第一空看过去的时间，填 opened。第二空强调延续，填 has grown。\n\
+        第2句，第一空用过去完成时，填 had arrived。第二空是被动，填 had been moved。\n\
+        第3句，第一空作状语，填 Walking。第二空看主语，填 notices。\n\
+        第4句，第一空修饰名词，填 painted。第二空表示正在进行，填 is being cleaned。\n\
+        第5句，第一空说明动作更早，填 to have heard。第二空填 has been found。";
+    let summary = "1 opened, has grown\n2 had arrived, had been moved\n3 Walking，notices\n\
+        4 painted, is being cleaned\n5 to have heard, has been found";
+    let note = check_summary(body, summary, false);
+    assert_eq!(
+        note,
+        format!("讲解与汇总相符：{}", summary.replace('，', ", ").replace('\n', "，"))
+    );
+
+    for (from, to, missing) in [
+        ("第二空填 has been found。", "", "第5题第2空"),
+        ("填 had been moved", "不能填 had been moved", "第2题第2空"),
+        ("填 painted", "提示词是 painted", "第4题第1空"),
+        ("填 has grown", "填 has grown taller", "第1题第2空"),
+        ("填 notices", "先看主语。第8题填 notices", "第3题第2空"),
+        (
+            "填 Walking。第二空看主语，填 notices",
+            "填 notices。第二空填 Walking",
+            "第3题第1空",
+        ),
+        (
+            "填 has grown。\n第2句",
+            "看时态。\n第2句，第二空填 has grown",
+            "第1题第2空",
+        ),
+        ("第4句", "第14句", "第4题"),
+    ] {
+        let note = check_summary(&body.replace(from, to), summary, false);
+        assert!(note.contains(missing), "{from} → {note}");
+    }
+    let short = check_summary(body, &summary.replace(", has grown", ""), false);
+    assert!(short.contains("第1题第2空"), "{short}");
+    let ordinary = check_summary(
+        "看第2句的时间。第一空填 early。第二空填 slowly。第3题选 C。",
+        "1 early，2 slowly，3 C",
+        false,
+    );
+    assert_eq!(ordinary, "讲解与汇总相符：1 early，2 slowly，3C");
+}
+
+#[test]
 fn fs_verify_gap_rejected_inference_does_not_become_choice() {
     let body = "第12题看原句，说明两件事不同，C却说它们完全相同。故这题落在A。";
     let good = check_summary(body, "12 A", false);

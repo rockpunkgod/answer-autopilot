@@ -82,7 +82,7 @@ pub fn ingest(
     if first {
         let history = rows(
             db,
-            "SELECT side,kind,sender,fingerprint,text,seen_at FROM messages WHERE group_name=? AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 600",
+            "SELECT side,kind,sender,fingerprint,text,seen_at FROM screen_messages WHERE group_name=? AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 600",
             [g],
         )?;
         old = first_boundary(view, &history, st, at, changes);
@@ -517,6 +517,37 @@ pub fn refresh_reloaded(
     }
     Ok(())
 }
+pub(crate) fn latest_on_screen(db: &Connection, group: &str) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT COALESCE(MAX(id),0) FROM screen_messages
+         WHERE group_name=? AND role NOT IN ('context','record','recalled')",
+        [group],
+        |r| r.get(0),
+    )
+}
+
+/// An older client could save the id of an imported attachment along with a
+/// genuine screen capture. Only reuse that capture while no later chat row exists.
+pub(crate) fn boundary_matches(
+    db: &Connection,
+    group: &str,
+    saved: &Value,
+    latest: i64,
+) -> rusqlite::Result<bool> {
+    let Some(mid) = saved["last_id"].as_i64() else {
+        return Ok(false);
+    };
+    if mid <= latest || latest == 0 {
+        return Ok(mid == latest);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages m JOIN kv k ON k.key='cache_photo_part:'||m.id
+         WHERE m.id=? AND m.group_name=? AND m.kind='image' AND m.role='student')",
+        params![mid, group],
+        |r| r.get(0),
+    )
+}
+
 pub fn save_boundary(
     db: &mut Connection,
     g: &str,
@@ -525,7 +556,7 @@ pub fn save_boundary(
     signature: &str,
     resynced: bool,
 ) -> Result<()> {
-    let newest=db.query_row("SELECT COALESCE(MAX(id),0) FROM messages WHERE group_name=? AND role NOT IN ('context','record','recalled')",[g],|r|r.get::<_,i64>(0))?;
+    let newest = latest_on_screen(db, g)?;
     let Some(last) = messages.iter().rev().find(|m| m["side"] != "center") else {
         return Ok(());
     };

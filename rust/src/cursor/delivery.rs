@@ -431,7 +431,7 @@ fn interrupt(
 }
 
 fn legacy_boundary(db: &Connection, group: &str, q: i64) -> Result<Value> {
-    let mut st=db.prepare("SELECT side,kind,sender,fingerprint FROM messages WHERE group_name=? AND id<=(SELECT MAX(id) FROM messages WHERE question_id=? AND group_name=? AND role='student') AND side IN ('left','right') AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 4")?;
+    let mut st=db.prepare("SELECT side,kind,sender,fingerprint FROM screen_messages WHERE group_name=? AND id<=(SELECT MAX(id) FROM screen_messages WHERE question_id=? AND group_name=? AND role='student') AND side IN ('left','right') AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 4")?;
     let mut rows = st
         .query_map(params![group, q, group], |r| {
             Ok(

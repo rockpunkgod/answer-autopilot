@@ -538,6 +538,74 @@ fn mask_quoted_quantities<'a>(body: &str, summary: &'a str) -> std::borrow::Cow<
         }
     })
 }
+
+// AA-115: in "第3句，第一空…第二空…" the blank numbers restart in each sentence.
+// Keep the comma-separated pair on its own summary line, outside the shared item parser.
+fn sentence_fills(body: &str, subtotal: &str) -> HashMap<String, [(String, bool); 2]> {
+    let mut checked = HashMap::new();
+    if !yes(r"第[ \t]*\d{1,3}[ \t]*句", body)
+        || !yes(r"第[ \t]*[一二12][ \t]*空", body)
+        || !yes(r"[A-Za-z][ \t]*[,，][ \t]*[A-Za-z]", subtotal)
+            && !yes(r"第[ \t]*\d{1,3}[ \t]*句[，,：: \t]*第[一1]空", body)
+    {
+        return checked;
+    }
+    let body = numbered_ordinals(body);
+    let headers = rx(r"第[ \t]*(\d{1,3})[ \t]*([句题])")
+        .captures_iter(&body)
+        .flatten()
+        .collect::<Vec<_>>();
+    let keys = HashSet::from(["1".to_owned(), "2".to_owned()]);
+    let row = rx(
+        r"(?m)^[ \t]*(\d{1,3})[ \t]+([A-Za-z][A-Za-z'’ \t-]*)(?:[,，][ \t]*([A-Za-z][A-Za-z'’ \t-]*)?)?[。.]?\r?$",
+    );
+    // A gloss ("提示词是 …") or the prefix of a longer verb phrase is not a fill.
+    let fill = rx(
+        r"(?:填(?:入|的是)?|答案(?:应为|是|为)|应该?用)[ \t]*[：:]?[ \t]*([A-Za-z][A-Za-z'’ \t-]*)",
+    );
+    for m in row.captures_iter(subtotal).flatten() {
+        let mut owners = headers
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| &h[2] == "句" && h[1] == m[1]);
+        let mut blanks = HashMap::new();
+        if let Some((i, header)) = owners.next()
+            && owners.next().is_none()
+        {
+            let end = headers
+                .get(i + 1)
+                .map_or(body.len(), |h| h.get(0).unwrap().start());
+            let sentence = &body[header.get(0).unwrap().end()..end];
+            blanks = sections_for(sentence, &keys, Some(&summary_evidence(sentence)));
+            // Ordinary question references such as "2 填…" are not a second blank.
+            blanks.retain(|key, _| yes(&format!(r"第[ \t]*{key}[ \t]*空"), sentence));
+        }
+        if !m[0].contains([',', '，']) && blanks.len() != 2 {
+            continue;
+        }
+        let check = |key: &str, index| {
+            let word = m.get(index).map_or("", |v| v.as_str().trim());
+            let ok = blanks.get(key).is_some_and(|parts| {
+                let [part] = parts.as_slice() else {
+                    return false;
+                };
+                let mut answers = fill
+                    .captures_iter(part)
+                    .flatten()
+                    .filter(|c| {
+                        let span = c.get(0).unwrap();
+                        summary_affirmed(part, span.start(), span.end())
+                    })
+                    .peekable();
+                answers.peek().is_some() && answers.all(|c| c[1].trim().eq_ignore_ascii_case(word))
+            });
+            (word.to_owned(), ok)
+        };
+        checked.insert(m[1].to_owned(), [check("1", 2), check("2", 3)]);
+    }
+    checked
+}
+
 pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
     let sum = summary.trim();
     if sum.is_empty() {
@@ -595,9 +663,23 @@ pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
             }
             continue;
         }
+        let fills = sentence_fills(&exp, &subtotal);
         for (n, l, w) in &items {
             count += 1;
-            let parts = if items.iter().filter(|(p, _, _)| p == n).count() == 1 {
+            let unique = items.iter().filter(|(p, _, _)| p == n).count() == 1;
+            if unique
+                && l.is_empty()
+                && let Some(pair) = fills.get(n)
+            {
+                for (i, (word, ok)) in pair.iter().enumerate() {
+                    if !ok {
+                        problems.push(format!("第{n}题第{}空 {word}", i + 1).trim_end().to_owned());
+                    }
+                }
+                done.push(format!("{n} {}, {}", pair[0].0, pair[1].0));
+                continue;
+            }
+            let parts = if unique {
                 sections.get(n).map(Vec::as_slice).unwrap_or(&[])
             } else {
                 &[]

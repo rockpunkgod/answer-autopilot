@@ -624,6 +624,113 @@ fn fs_infra_018_cache_boundary() {
 }
 
 #[test]
+fn fs_read_065_workbench_photo_keeps_chat_boundary_and_real_resend() {
+    use answer_autopilot::{
+        cursor::{journal, reader_data::save_boundary},
+        intake::{StudentMessage, record_student},
+    };
+    let group = "合成群";
+    let key = format!("read_boundary:{group}");
+    let at = "2026-01-07T08:00:00Z";
+    let shown = [json!({"side":"left","kind":"text","sender":"甲",
+        "fingerprint":"synthetic","text":"请说明蓝色圈出的选项"})];
+    for (status, target) in [("READY", 1), ("SENT", 2)] {
+        let mut f = PhotoFixture::new(status);
+        let save = |s: &mut Store| {
+            save_boundary(s.connection_mut(), group, &shown, at, "screen", false).unwrap();
+            s.get(&key).unwrap().unwrap()["last_id"].as_i64().unwrap()
+        };
+        assert_eq!(save(&mut f.db), 1);
+        let hash = f.photo("attached.png", 180, 96, 0, false);
+        assert_eq!(f.add(json!([hash])).unwrap()["new_id"], target);
+        assert_eq!(save(&mut f.db), 1);
+        let file = f.home.path().join("autopilot.db");
+        let reader =
+            Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let latest = || {
+            reader
+                .query_row(
+                    "SELECT MAX(id) FROM screen_messages WHERE group_name=? AND role='student'",
+                    [group],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(latest(), 1);
+        let (path, seen): (String, String) =
+            f.db.connection()
+                .query_row(
+                    "SELECT image_path,seen_at FROM messages WHERE id=2",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+        // The delivery fence includes the attachment, even though the cursor does not.
+        let intent = journal::Intent {
+            kind: "ack",
+            text: "收到",
+            before: &Value::Null,
+            posted: false,
+            retry_draft: None,
+            freeze: None,
+            epoch: 1.,
+            iso: at,
+        };
+        let row = f.row(target);
+        let pending = journal::prepare(f.db.connection_mut(), &row, &intent)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending["reader_after_id"], 2);
+        // Re-open a simulated pre-fix store. Recover only the named, timed import.
+        f.db.connection()
+            .execute("DELETE FROM kv WHERE key='cache_photo_part:2'", [])
+            .unwrap();
+        f.db = Store::open(&file).unwrap();
+        assert_eq!(save(&mut f.db), 1);
+        let msg = StudentMessage {
+            group,
+            sender: "甲",
+            kind: "image",
+            text: "真正发来的同图",
+            image_path: Some(&path),
+            fingerprint: "samephoto",
+            quoted_json: None,
+        };
+        let (qid, mid) = record_student(f.db.connection_mut(), &msg, false, 2., &seen).unwrap();
+        assert_eq!((qid, mid), (target, 3));
+        assert_eq!(save(&mut f.db), 3);
+        // A second real observation in the very same batch is still deduplicated.
+        record_student(f.db.connection_mut(), &msg, false, 2., &seen).unwrap();
+        assert_eq!(save(&mut f.db), 3);
+        // If the first event has expired, a later import event at the time of the
+        // real resend must not be used to reassign a digest to a different row.
+        f.db.connection()
+            .execute(
+                "UPDATE messages SET seen_at='2025-12-31T18:00:00Z' WHERE id=2",
+                [],
+            )
+            .unwrap();
+        f.db = Store::open(&file).unwrap();
+        assert_eq!(latest(), 3);
+        // For ambiguous old captures, never hide either copy by its shared digest.
+        f.db.connection()
+            .execute("DELETE FROM kv WHERE key='cache_photo_part:2'", [])
+            .unwrap();
+        f.db = Store::open(&file).unwrap();
+        assert_eq!(
+            f.db.connection()
+                .query_row(
+                    "SELECT count(*) FROM screen_messages WHERE kind='image' AND role='student'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
+        );
+    }
+}
+
+#[test]
 fn fs_ticket_059_cache_merge() {
     let mut f = PhotoFixture::new("ANSWERED");
     let old = f.original(0);

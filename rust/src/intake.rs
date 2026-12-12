@@ -213,7 +213,7 @@ pub(crate) fn record_student_in_batch(
     let qid = attach(&tx, msg, local_intent, now, at)?;
     let duplicate = {
         let mut stmt = tx.prepare_cached(
-            "SELECT text,image_path FROM messages WHERE question_id=? AND group_name=? AND sender=? AND role='student' AND kind=? AND seen_at=?",
+            "SELECT text,image_path FROM screen_messages WHERE question_id=? AND group_name=? AND sender=? AND role='student' AND kind=? AND seen_at=?",
         )?;
         let matches = stmt.query_map(params![qid, msg.group, msg.sender, msg.kind, at], |row| {
             let text_field = |index: usize| match row.get_ref(index)? {

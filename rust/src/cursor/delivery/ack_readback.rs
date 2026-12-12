@@ -43,7 +43,7 @@ fn follows_capture(
     if anchor["kind"] != "image" && s(anchor, "fingerprint").chars().count() < 8 {
         return Ok(None);
     }
-    let mut st = db.prepare("SELECT side,kind,sender,fingerprint FROM messages WHERE group_name=? AND id<=? AND side IN ('left','right') AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 32")?;
+    let mut st = db.prepare("SELECT side,kind,sender,fingerprint FROM screen_messages WHERE group_name=? AND id<=? AND side IN ('left','right') AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 32")?;
     let mut previous = st
         .query_map(params![group, after_id], |r| {
             Ok(serde_json::json!({
@@ -108,7 +108,7 @@ fn anchored_students(
 ) -> Result<bool> {
     let mut stored = crate::store::rows(
         db,
-        "SELECT id,side,kind,fingerprint,sender,role,seen_at FROM messages
+        "SELECT id,side,kind,fingerprint,sender,role,seen_at FROM screen_messages
          WHERE group_name=? AND id<? AND role NOT IN ('context','record','recalled')
          ORDER BY id DESC LIMIT ?",
         params![group, mid, index + 32],
@@ -297,6 +297,54 @@ mod tests {
     use super::*;
     use crate::cursor::receipts::ack_tail_end;
     use serde_json::json;
+
+    #[test]
+    fn fs_read_066_import_is_not_an_ack_anchor_or_a_new_chat_row() {
+        use crate::cursor::reader_data::{boundary_matches, latest_on_screen};
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = store.connection();
+        let g = "合成群";
+        let tail = [
+            json!({"side":"left","kind":"text","sender":"甲","fingerprint":"firstrequest"}),
+            json!({"side":"left","kind":"text","sender":"甲","fingerprint":"secondrequest"}),
+        ];
+        for row in &tail {
+            db.execute(
+                "INSERT INTO messages(group_name,question_id,side,kind,sender,role,fingerprint)
+                        VALUES(?,1,'left','text','甲','student',?)",
+                params![g, s(row, "fingerprint")],
+            )
+            .unwrap();
+        }
+        let image = "INSERT INTO messages(group_name,question_id,side,kind,sender,role,fingerprint)
+                     VALUES(?,1,'left','image','甲','student','samephoto')";
+        db.execute(image, [g]).unwrap();
+        store.put("cache_photo_part:3", &json!(true)).unwrap();
+        let old = json!({"last_id":3});
+        let latest = latest_on_screen(db, g).unwrap();
+        assert_eq!(latest, 2);
+        assert!(boundary_matches(db, g, &old, latest).unwrap());
+        assert!(!boundary_matches(db, "另一群", &old, latest).unwrap());
+        let ack = [
+            json!({"side":"center"}),
+            json!({"side":"right","kind":"text"}),
+        ];
+        assert_eq!(
+            follows_capture(db, g, 3, &tail, &ack, 1).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            super::super::legacy_boundary(db, g, 1).unwrap()["tail"],
+            json!(tail)
+        );
+
+        // The real image posted subsequently invalidates the old capture.
+        db.execute(image, [g]).unwrap();
+        let latest = latest_on_screen(db, g).unwrap();
+        assert_eq!(latest, 4);
+        assert!(!boundary_matches(db, g, &old, latest).unwrap());
+        assert_eq!(follows_capture(db, g, 4, &tail, &ack, 1).unwrap(), None);
+    }
 
     #[test]
     fn fs_read_052_shared_ack_cannot_credit_a_named_recipient() {

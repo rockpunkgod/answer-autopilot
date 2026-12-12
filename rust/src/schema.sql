@@ -17,3 +17,8 @@ CREATE INDEX IF NOT EXISTS questions_status ON questions(status, group_name);
 CREATE INDEX IF NOT EXISTS questions_student ON questions(group_name, student, id);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, level TEXT, text TEXT);
+-- Keep imported images in student coursework and in the durable send watermark.
+-- Only screen-based comparisons omit them, including on separate reader connections.
+CREATE VIEW IF NOT EXISTS screen_messages AS
+  SELECT * FROM messages WHERE kind IS NOT 'image' OR NOT EXISTS
+    (SELECT 1 FROM kv WHERE key='cache_photo_part:'||messages.id);

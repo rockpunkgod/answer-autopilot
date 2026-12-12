@@ -299,7 +299,7 @@ pub(super) fn resolve_sender(
     if !fuller.is_empty()
         && (clean.contains(&sender) || db.query_row(
             "SELECT EXISTS(SELECT 1 FROM questions WHERE group_name=?1 AND student=?2)
-                OR EXISTS(SELECT 1 FROM messages WHERE group_name=?1 AND sender=?2 AND side='left' AND role IN ('student','old','staff'))",
+                OR EXISTS(SELECT 1 FROM screen_messages WHERE group_name=?1 AND sender=?2 AND side='left' AND role IN ('student','old','staff'))",
             params![g,sender], |r| r.get::<_,bool>(0),
         )?)
     {
@@ -648,7 +648,7 @@ impl TeacherMemory {
             if !said.is_empty() {
                 for m in rows(
                     db,
-                    "SELECT question_id,text FROM messages WHERE group_name=? AND role='student' AND question_id IS NOT NULL ORDER BY id DESC LIMIT 200",
+                    "SELECT question_id,text FROM screen_messages WHERE group_name=? AND role='student' AND question_id IS NOT NULL ORDER BY id DESC LIMIT 200",
                     [g],
                 )? {
                     if text_key(s(&m, "text")).contains(&said) {
