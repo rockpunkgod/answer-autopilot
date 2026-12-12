@@ -173,11 +173,26 @@ fn recover(
         return Ok(None);
     }
     let suffix = &label[mark.end()..];
+    let h = b - y;
+    let conflict = |s: &str| {
+        HINT.captures_iter(s)
+            .any(|m| !hint.eq_ignore_ascii_case(&m[1]))
+    };
+    // The print in parentheses may occupy its own OCR box after the underline.
+    // Never corroborate a different word just because the article matches.
+    let adjacent_hint = |([l, t, _, u], s, c): &Row| {
+        *c >= 0.8
+            && *l >= r - h / 2
+            && *l <= r + 3 * h
+            && *t < *b
+            && *u > *y
+            && HINT.find(s.trim()).is_some_and(|m| m.as_str() == s.trim())
+            && conflict(s)
+    };
     if !hint.is_empty()
         && letters(suffix).len() <= 10
-        && !HINT
-            .captures_iter(suffix)
-            .any(|m| !hint.eq_ignore_ascii_case(&m[1]))
+        && !conflict(suffix)
+        && !lines.iter().any(adjacent_hint)
         && let Some(rhs) = continued_article(row, lines, after)
     {
         return Ok(Some(clue(before, &rhs, hint, "article")));
@@ -209,6 +224,7 @@ pub(super) fn verify(
     boxes: &[BoxRect],
 ) -> PhotoResult<()> {
     let lines = ocr.rows(image, true, true)?;
+    let mut failed = None;
     for m in page["materials"]
         .as_array_mut()
         .into_iter()
@@ -221,14 +237,16 @@ pub(super) fn verify(
             .flatten()
             .filter(|i| candidate(i))
         {
-            if let Some(data) = recover(item, &lines, boxes, image.dimensions(), &mut |windows| {
+            match recover(item, &lines, boxes, image.dimensions(), &mut |windows| {
                 ocr.isolated_readings(&mut windows.map(|b| crop(image, b)))
-            })? {
-                item["print_anchor"] = data;
+            }) {
+                Ok(Some(data)) => item["print_anchor"] = data,
+                Ok(None) => (),
+                Err(error) => failed = Some(error),
             }
         }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -286,6 +304,21 @@ mod tests {
         };
         assert!(recover_hint("have").is_none());
         assert_eq!(recover_hint("be").unwrap()["after"], "an artist in town");
+        let mut separate = lines;
+        separate[0].1 = "she planned 18.".into();
+        separate.push(([548, 25, 605, 50], "(be)".into(), 0.97));
+        for (hint, ok) in [("have", false), ("be", true)] {
+            let item =
+                json!({"number":18,"before":"she planned","after":"artist in town","hint":hint});
+            assert_eq!(
+                recover(&item, &separate, &[], (680, 200), &mut |_| panic!(
+                    "unneeded OCR"
+                ))
+                .unwrap()
+                .is_some(),
+                ok
+            );
+        }
     }
     #[test]
     fn fs_vision_044_detached_number_and_article_require_same_column() {

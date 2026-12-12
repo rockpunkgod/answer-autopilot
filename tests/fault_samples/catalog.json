@@ -2750,6 +2750,35 @@
       "historical_ref": "AA-129，合成同页另一篇已覆盖、同号、明确跳过及重复绑定"
     },
     {
+      "case_id": "FS-READ-075",
+      "domain": "reading",
+      "title": "过期读位下按未读范围区分已被回复的学生与尚在等候的同学，保留原图位置",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_075_stale_unread_does_not_assign_a_teacher_reply_to_every_student",
+      "historical_ref": "AA-128，合成 26 条未读的跨屏收取、同文引用、收到、补问、漏识别末条、关闭和时段外边界"
+    },
+    {
+      "case_id": "FS-READ-076",
+      "domain": "reading",
+      "title": "连续翻页每完成一屏更新已有心跳，失败、停止和无进展不续期",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::fs_read_076_history_progress_drives_the_existing_heartbeat",
+      "historical_ref": "AA-128，合成 120 屏 720 秒和停滞 601 秒"
+    },
+    {
+      "case_id": "FS-READ-077",
+      "domain": "reading",
+      "title": "两人问相同问题时，教师引用和点名只更新被回复的学生",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_077_teacher_reply_respects_quoted_sender_over_duplicate_text",
+      "historical_ref": "AA-128，合成同文不同人、短名子串、未知引用人与上一接管对象"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

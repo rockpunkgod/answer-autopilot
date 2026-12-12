@@ -594,6 +594,27 @@ impl NativeNavigation {
         old: &mut Screen,
         page_notches: i32,
     ) -> Result<Option<Screen>> {
+        self.history_page(|nav| nav.read_older(d, g, old, page_notches))
+    }
+    // Only a completed window operation is a liveness signal. A stalled
+    // capture or OCR must still be caught by the normal supervisor timeout.
+    fn history_page<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let page = read(self)?;
+        if page.is_some() {
+            self.beat();
+        }
+        Ok(page)
+    }
+    fn read_older(
+        &mut self,
+        d: &mut DesktopWindow,
+        g: &str,
+        old: &mut Screen,
+        page_notches: i32,
+    ) -> Result<Option<Screen>> {
         let page_notches = page_notches.max(1);
         let active = self.read_cursor_mode == "active";
         let base = self.verify_view(d, g, old)?;
@@ -781,4 +802,29 @@ impl Navigation for NativeNavigation {
             step,
         })
     }
+}
+
+#[test]
+fn fs_read_076_history_progress_drives_the_existing_heartbeat() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let mut nav = NativeNavigation::new("shadow".into(), PathBuf::new(), 3, None);
+    let time = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(AtomicUsize::new(0));
+    let (clock, last) = (time.clone(), observed.clone());
+    nav.heartbeat = Some(Box::new(move || {
+        last.store(clock.load(Ordering::Relaxed), Ordering::Relaxed);
+    }));
+    for i in 1..=120 {
+        let page = nav.history_page(|_| {
+            time.fetch_add(6, Ordering::Relaxed);
+            assert_eq!(observed.load(Ordering::Relaxed), (i - 1) * 6);
+            Ok(Some(i))
+        }).unwrap();
+        assert_eq!(page, Some(i));
+        assert_eq!(observed.load(Ordering::Relaxed), i * 6);
+    }
+    time.fetch_add(601, Ordering::Relaxed);
+    assert!(nav.history_page::<()>(|_| Ok(None)).unwrap().is_none());
+    assert!(nav.history_page::<()>(|_| Err(Error::Navigation("offline".into()))).is_err());
+    assert!(time.load(Ordering::Relaxed) - observed.load(Ordering::Relaxed) > 600);
 }

@@ -41,7 +41,13 @@ fn fs_vision_049_task_material_limits_local_grammar_review() {
     )
     .unwrap();
     assert_eq!(ok, json!({}));
+    for quoted in ["“an”","‘an’","「an」","\"an\""]{
+        let correct=format!("第18空，artist 前面不用加冠词，因为原文已经有{quoted}。");
+        assert_eq!(conflicts(&correct,"18 to be",&anchors,&Default::default()).unwrap(),json!({}));
+    }
     q["grading"]["images"][0]["materials"][0]["items"][0]["number"] = json!(19);
+    assert!(locate(&q)["18"].is_null());
+    q["grading"]["images"][0]["materials"].as_array_mut().unwrap().remove(0);
     assert!(locate(&q)["18"].is_null());
 }
 
@@ -93,6 +99,25 @@ fn fs_vision_047_mixed_photos_keep_unmentioned_reading_corrections_in_their_pass
     let again = classify(&q, &out);
     assert_eq!(again["tasks"].as_array().unwrap().len(), 3);
     assert_eq!(again["targets"], out["targets"]);
+    for refs in [json!([2, 3]), json!([2]), json!([3])] {
+        let mut earlier = out.clone();
+        earlier["tasks"][2]["material"] = json!("Pilot");
+        earlier["tasks"][2]["images"] = refs;
+        let continued = classify(&q, &earlier);
+        assert_eq!(
+            continued["tasks"].as_array().unwrap().len(),
+            3,
+            "{continued}"
+        );
+        assert_eq!(continued["tasks"][2]["images"], json!([2, 3]));
+    }
+    let mut different = q.clone();
+    different["grading"]["images"][1]["materials"][0]["material"] = json!("A: Pilot");
+    different["grading"]["images"][2]["materials"][0]["material"] = json!("B: Valley");
+    assert_eq!(
+        classify(&different, &plan)["tasks"][2]["images"],
+        json!([3])
+    );
     q["image_catalog"][1]["text"] = json!("A different article on another exam.");
     assert_eq!(classify(&q, &plan)["tasks"][2]["images"], json!([3]));
     q["parts"]

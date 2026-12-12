@@ -235,6 +235,7 @@ pub fn view(
     h: &mut impl History,
     changes: &mut read_anchor::Changes,
 ) -> Result<(Vec<Bubble>, bool)> {
+    changes.confirmed_unread = None;
     let result = select_view(db, r, h, changes);
     if matches!(&result, Err(Error::Viewport(msg)) if msg == UNCONFIRMED)
         && cases::claim_unconfirmed_report(db, r.group, r.epoch)
@@ -510,21 +511,19 @@ fn select_view(
                         if gap {
                             return Err(Error::Viewport(GAP.into()));
                         }
-                        return Ok((
-                            fresh(
-                                db,
-                                r,
-                                h,
-                                true,
-                                pages == 0,
-                                (pages > 0).then_some(if r.expected > 0 {
-                                    unread_pool
-                                } else {
-                                    all
-                                }),
-                            )?,
+                        let rows = fresh(
+                            db,
+                            r,
+                            h,
                             true,
-                        ));
+                            pages == 0,
+                            (pages > 0).then_some(if r.expected > 0 { unread_pool } else { all }),
+                        )?;
+                        if initialized && r.bottom.confirmed {
+                            changes.confirmed_unread = sequence::unread_start(&rows, r.expected)
+                                .map(|i| i..rows.len());
+                        }
+                        return Ok((rows, true));
                     }
                     "first_read" => break,
                     "abort" => {
@@ -600,6 +599,10 @@ fn select_view(
                 true,
                 (date && pages > 0).then_some(unread_pool),
             )?;
+            if !date && initialized && r.bottom.confirmed {
+                changes.confirmed_unread = sequence::unread_start(&rows, r.expected)
+                    .map(|i| i..rows.len());
+            }
             // The alert says the read went on from this screen, so only once it has.
             if overdue {
                 alert(db)?;
@@ -638,6 +641,17 @@ fn select_view(
         pages += 1;
     }
     h.restore()?;
+    // A changed frame can lose the teacher's last bubble. Keep the prior
+    // on-screen boundary through the exhaustion fallback as well.
+    if !gap && !veto && r.bottom.confirmed && truthy(&saved["resynced"])
+        && let (Some(screen), Some(last)) = (screen_tail, tail.first())
+        && let Some(i) = read_anchor::restored_pair(
+            &sequence::records(&all), screen, last, r.at, ack, |name| roles::is_staff(r.st,name),
+        )
+        && sequence::counted(&all[i+1..]) >= r.expected
+    {
+        return Ok((all.split_off(i+1),false));
+    }
     if mode == "shadow" && !reported && fail < 2 && cases::claim_shadow_report(db, g, r.epoch)? {
         record!("shadow_disagrees", "retry", true);
         notice(

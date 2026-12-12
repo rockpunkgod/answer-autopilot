@@ -57,6 +57,28 @@ static LEAN: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+/// Explicit passage letters outweigh shared headers or repeated OCR text.
+fn passage_labels_differ(a: &str, b: &str) -> bool {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:阅读(?:理解)?|语法填空|passage|text|section)?\s*[\[【(（]?\s*([a-g])(?:\s*(?:篇|文|阅读|[.．、:：\]】)）]|$))").unwrap()
+    });
+    let label = |s: &str| LABEL.captures(s).map(|m| m[1].to_ascii_lowercase());
+    matches!((label(a), label(b)), (Some(left), Some(right)) if left != right)
+}
+/// A generic description is not evidence of a different section.
+pub(crate) fn different_section(a: &str, b: &str) -> bool {
+    let title = |v: &str| {
+        let v = v.trim();
+        v.len() >= 3
+            && v.bytes().all(|c| c.is_ascii_alphabetic())
+            && !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "grammar" | "reading" | "text" | "passage" | "part" | "section"
+            )
+    };
+    passage_labels_differ(a, b) || title(a) && title(b) && !a.trim().eq_ignore_ascii_case(b.trim())
+}
+
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }

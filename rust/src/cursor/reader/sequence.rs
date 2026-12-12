@@ -311,6 +311,14 @@ pub(super) fn counted(view: &[Bubble]) -> usize {
         })
         .count()
 }
+pub(super) fn unread_start(view: &[Bubble], count: usize) -> Option<usize> {
+    view.iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| counted(std::slice::from_ref(*m)) != 0)
+        .nth(count.checked_sub(1)?)
+        .map(|(i, _)| i)
+}
 fn translated(a: &Bubble, b: &Bubble, shift: Option<i32>) -> bool {
     shift.is_some_and(|s| {
         s >= 0
@@ -826,16 +834,7 @@ impl Batch<'_> {
                 // the end of history. Neither confirms the missing messages.
                 return Err(Error::Viewport(history::GAP.into()));
             }
-            let mut total = 0;
-            let mut start = 0;
-            for (i, r) in rows.iter().enumerate().rev() {
-                total += counted(std::slice::from_ref(r));
-                if total >= exp {
-                    start = i;
-                    break;
-                }
-            }
-            starts.push(start);
+            starts.push(unread_start(&rows, exp).ok_or_else(|| Error::Viewport(history::GAP.into()))?);
             why.push(format!("企业微信显示的 {exp} 条未读"))
         }
         if self.burst && self.expected == 0 && !self.replied(self.latest) {

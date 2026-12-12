@@ -446,7 +446,36 @@ pub fn ack_copy(db: &Connection, g: &str, settings: &Settings, fp: &str) -> Resu
     Ok(false)
 }
 
-fn unicode_mentions<'a>(text: &str, questions: &'a [Value]) -> Option<BTreeSet<&'a str>> {
+/// OCR sometimes drops the space after a nickname. Do not use an arbitrary
+/// nickname prefix to split two people with similar names.
+static REPLY_LEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:这(?:道题|一题|个空|题|一空)|这里(?:要|应该|是|选|填)|先(?:看|找|读)|第\s*\d+\s*[题空]|(?:选|答案是)\s*[A-D]\b)").unwrap()
+});
+
+pub(super) fn explanation(text: &str) -> bool {
+    REPLY_LEAD
+        .find(text.trim_start())
+        .is_some_and(|m| m.start() == 0)
+}
+
+fn joined_body(token: &str) -> Option<&str> {
+    let start = token.chars().next()?.len_utf8();
+    let rest = &token[start..];
+    let pos = [
+        rest.find("收到"),
+        rest.find("稍等"),
+        REPLY_LEAD.find(rest).map(|m| m.start()),
+    ]
+    .into_iter()
+    .flatten()
+    .min()?;
+    Some(&rest[pos..])
+}
+
+pub(super) fn teacher_mentions<'a>(
+    text: &str,
+    students: impl Iterator<Item = &'a str> + Clone,
+) -> Option<BTreeSet<&'a str>> {
     let mut matches = BTreeSet::new();
     let mut addressed = false;
     for token in text
@@ -457,24 +486,41 @@ fn unicode_mentions<'a>(text: &str, questions: &'a [Value]) -> Option<BTreeSet<&
             continue;
         };
         let first = first.to_string();
-        if !read_name(&first) || !exact_unicode_name_key(&norm_name(&first)) {
-            continue;
-        }
+        let unicode = exact_unicode_name_key(&norm_name(&first));
         addressed = true;
         let token = token.nfc().collect::<String>();
+        let joined = joined_body(&token);
+        let key = norm_name(&token);
+        let prefix = norm_name(
+            token
+                .split(['，', ',', '：', ':', '、'])
+                .next()
+                .unwrap_or_default(),
+        );
         // A known nickname can itself contain punctuation. Prefer the complete, longest name.
-        let name = questions
-            .iter()
-            .map(|r| s(r, "student"))
+        let name = students
+            .clone()
             .filter_map(|name| {
                 let full = name.nfc().collect::<String>();
-                let rest = token.strip_prefix(&full)?;
-                (!full.is_empty()
-                    && (rest.is_empty() || rest.starts_with(['，', ',', '：', ':', '、'])))
-                .then_some((full.len(), name))
+                let exact = token.strip_prefix(&full).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with(['，', ',', '：', ':', '、'])
+                });
+                let nick = norm_name(name);
+                let folded = !unicode && !nick.is_empty() && (nick == key || nick == prefix);
+                let compact = joined
+                    .and_then(|body| token.strip_suffix(body))
+                    .is_some_and(|before| {
+                        before == full || !unicode && !nick.is_empty() && norm_name(before) == nick
+                    });
+                (!full.is_empty() && (exact || folded || compact)).then_some((
+                    exact,
+                    folded,
+                    full.len(),
+                    name,
+                ))
             })
             .max();
-        if let Some((_, name)) = name {
+        if let Some((_, _, _, name)) = name {
             matches.insert(name);
         }
     }
@@ -492,13 +538,15 @@ fn teacher_acked(
     let waiting = waiting(db, g)?;
     let who = norm_name(s(quote, "sender"));
     let head = norm_name(&text.chars().take(24).collect::<String>());
-    let mentions = unicode_mentions(text, &waiting);
+    let mentions = teacher_mentions(text, waiting.iter().map(|r|s(r,"student")));
     let named = waiting.iter().find(|r| {
         let n = norm_name(s(r, "student"));
-        if let Some(names) = &mentions {
+        if !who.is_empty() {
+            n == who
+        } else if let Some(names) = &mentions {
             names.contains(s(r, "student"))
         } else {
-            !n.is_empty() && (n == who || !exact_unicode_name_key(&n) && head.contains(&n))
+            !n.is_empty() && !exact_unicode_name_key(&n) && head.contains(&n)
         }
     });
     let fallback = waiting.len() == 1
@@ -583,7 +631,14 @@ pub(crate) fn explicit_teacher_ack(text: &str) -> bool {
     static ACK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:收到|好的?|稍等(?:一下)?|马上|在的?|嗯+|ok|OK|好)(?:了|哈|啊|呀|哦|喔)*[!！。.~～]*$").unwrap()
     });
-    ACK.is_match(teacher_body(text))
+    let body = teacher_body(text);
+    ACK.is_match(body) || text_key(body) == "收到老师马上看"
+}
+
+pub(super) fn teacher_ack_text(st: &Settings, text: &str) -> bool {
+    let configured = text_key(st.values["ack_text"].as_str().unwrap_or_default());
+    explicit_teacher_ack(text)
+        || !configured.is_empty() && text_key(teacher_body(text)) == configured
 }
 
 fn teacher_body(text: &str) -> &str {
@@ -591,6 +646,12 @@ fn teacher_body(text: &str) -> &str {
         Regex::new(r"^[\s\x1c-\x1f]*(?:[@＠][^\s\x1c-\x1f]+[\s\x1c-\x1f]*)+").unwrap()
     });
     let ocr_space = |c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c);
+    if let Some(after) = text.trim_start_matches(ocr_space).strip_prefix(['@', '＠'])
+        && let Some(token) = after.split(ocr_space).next()
+        && let Some(body) = joined_body(token)
+    {
+        return &after[token.len() - body.len()..];
+    }
     // Strip leading recipients, including the compact "＠学生，稍等" form.
     let rest = MENTIONS
         .find(text)
@@ -623,7 +684,7 @@ impl TeacherMemory {
     ) -> Result<Option<i64>> {
         let rest = teacher_body(text);
         if ack == Some(true)
-            || text_key(rest).chars().count() <= 2
+            || text_key(rest).chars().count() <= 2 && !explanation(rest)
             || ack.is_none() && explicit_teacher_ack(text)
         {
             teacher_acked(db, g, text, quote, epoch, at)?;
@@ -640,7 +701,8 @@ impl TeacherMemory {
             params![g, date.to_rfc3339_opts(SecondsFormat::Secs, false)],
         )?;
         let mut target = None;
-        if !s(quote, "sender").is_empty() {
+        let who = norm_name(s(quote, "sender"));
+        if !who.is_empty() {
             let said = text_key(s(quote, "text"))
                 .chars()
                 .take(24)
@@ -651,23 +713,26 @@ impl TeacherMemory {
                     "SELECT question_id,text FROM screen_messages WHERE group_name=? AND role='student' AND question_id IS NOT NULL ORDER BY id DESC LIMIT 200",
                     [g],
                 )? {
-                    if text_key(s(&m, "text")).contains(&said) {
-                        target = qs.iter().find(|r| r["id"] == m["question_id"]);
+                    if text_key(s(&m, "text")).contains(&said)
+                        && let Some(r) = qs.iter().find(|r| {
+                            r["id"] == m["question_id"] && norm_name(s(r, "student")) == who
+                        })
+                    {
+                        target = Some(r);
                         break;
                     }
                 }
             }
             if target.is_none() {
-                let who = norm_name(s(quote, "sender"));
                 target = pick(qs.iter().filter(|r| norm_name(s(r, "student")) == who))
             }
         }
-        let mentions = unicode_mentions(text, &qs);
+        let mentions = teacher_mentions(text, qs.iter().map(|r|s(r,"student")));
         if target.is_none()
             && let Some(names) = &mentions
         {
             target = pick(qs.iter().filter(|r| names.contains(s(r, "student"))));
-        } else if target.is_none() {
+        } else if target.is_none() && who.is_empty() {
             let head = norm_name(&text.chars().take(24).collect::<String>());
             let key = norm_name(text);
             let contains = |r: &&Value, h: &str| {
@@ -681,6 +746,7 @@ impl TeacherMemory {
             )
         }
         if target.is_none()
+            && who.is_empty()
             && mentions.is_none()
             && !text.trim_start().starts_with(['@', '＠'])
             && let Some((id, when)) = self.last.get(g)

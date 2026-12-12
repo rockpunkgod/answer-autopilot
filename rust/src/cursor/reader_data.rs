@@ -1,5 +1,6 @@
 //! Durable intake, read-position reset and reconciliation. All question and message mutations share a transaction.
 mod attribution;
+mod stale;
 
 use super::{
     delivery::{self, Result},
@@ -40,6 +41,8 @@ pub fn first_boundary(
             true,
             changes,
         ) {
+            // An actual stored anchor always outranks a reconstructed unread count.
+            changes.confirmed_unread = None;
             return n + 1;
         }
     }
@@ -78,6 +81,7 @@ pub fn ingest(
     let mut old = 0;
     let mut replay = false;
     let mut has_history = false;
+    let mut restored = BTreeSet::new();
     let bodies = roles::ours(db, g, st)?;
     if first {
         let history = rows(
@@ -90,19 +94,42 @@ pub fn ingest(
         if has_history {
             skip = old;
             old = 0;
+            if let Some(confirmed) = changes.confirmed_unread.take() {
+                restored = stale::unanswered(db, st, g, view, confirmed, skip, at)?;
+            }
+            // A selectively restored row is behind the saved on-screen tail.
+            // It must never become an alternative anchor for skipped replies.
             replay = !view[skip..].iter().any(|m| m["side"] != "center");
-            if skip != 0 {
+            let omitted = skip - restored.len();
+            if omitted != 0 {
                 notice(
                     db,
                     g,
                     None,
                     at,
                     "INFO",
-                    &format!("{g}：重新定位，跳过画面中 {skip} 条历史记录"),
+                    &format!("{g}：重新定位，跳过画面中 {omitted} 条历史记录"),
                 )?
             }
         }
     }
+    let added = view.len() - skip + restored.len();
+    let masked;
+    let view = if let Some(&first_pending) = restored.first() {
+        // Keep the original indices used for OCR crops and thumbnails. Exclude
+        // completed conversations from attribution as well as ticket creation.
+        let mut selected = view.to_vec();
+        for (i, row) in selected.iter_mut().enumerate().take(skip).skip(first_pending) {
+            if !restored.contains(&i) {
+                *row = Value::Null;
+            }
+        }
+        skip = first_pending;
+        masked = selected;
+        &masked[..]
+    } else {
+        view
+    };
     let mut attribution =
         attribution::Attribution::inspect(db, g, st, view, skip, skip + old, material)?;
     roles::remember_rejected(
@@ -122,6 +149,9 @@ pub fn ingest(
     let local = truthy(&st.values["local_intent_enabled"]);
     let mut duplicates = BTreeMap::new();
     for (i, m) in view.iter().enumerate().skip(skip) {
+        if m.is_null() {
+            continue;
+        }
         let side = s(m, "side");
         let kind = s(m, "kind");
         let fp = s(m, "fingerprint");
@@ -204,7 +234,9 @@ pub fn ingest(
                 && fp == super::fingerprint::text_key(st.values["ack_text"].as_str().unwrap_or(""))
                 && roles::pending_blank_ack(db, g, &text)?;
             let teacher = !shared_ack && matches!(role, "human" | "staff") && kind == "text";
-            let ack = if teacher && local {
+            let ack = if teacher && roles::teacher_ack_text(st, &text) {
+                Some(true)
+            } else if teacher && local {
                 material.teacher_ack(&text)
             } else {
                 None
@@ -259,7 +291,7 @@ pub fn ingest(
             None,
             at,
             "INFO",
-            &format!("{g}：{act}，新增 {} 条消息记录", view.len() - skip),
+            &format!("{g}：{act}，新增 {added} 条消息记录"),
         )?
     }
     Ok(replay)

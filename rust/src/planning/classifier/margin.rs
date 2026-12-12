@@ -26,37 +26,48 @@ fn overlap(a: &Value, b: &Value) -> bool {
     right.windows(RUN).any(|chunk| hits.contains(chunk))
 }
 
-fn pages(q: &Value, photos: &[Value], page: &Value, n: u32) -> BTreeSet<i64> {
-    let Some(id) = page["image_number"].as_i64() else {
-        return BTreeSet::new();
-    };
-    let mut used = BTreeSet::from([id]);
-    if let Some(prev) = photos.iter().find(|p| {
-        p["image_number"].as_i64() == id.checked_sub(1)
+fn previous<'a>(
+    q: &'a Value,
+    photos: &[Value],
+    page: &Value,
+    material: &Value,
+    n: u32,
+) -> Option<(i64, &'a Value)> {
+    let id = page["image_number"].as_i64()?.checked_sub(1)?;
+    let prev = photos.iter().find(|p| {
+        p["image_number"].as_i64() == Some(id)
             && p["question_id"] == page["question_id"]
             && p["id"] != page["id"]
             && !truthy(&p["crop_source_id"])
             && (!truthy(&page["image_path"]) || p["image_path"] != page["image_path"])
-    }) && let Some(other) = materials::page_grade(q, prev)
-        && items(&other["materials"]).iter().any(|m| {
-            m["type"] == "阅读理解" && items(&m["items"]).iter().any(|i| number(i) == Some(n))
-        })
-        && overlap(prev, page)
-    {
-        used.insert(id - 1);
-    }
-    used
+    })?;
+    let other = materials::page_grade(q, prev)?;
+    let mut matches = items(&other["materials"]).iter().filter(|m| {
+        m["type"] == "阅读理解" && items(&m["items"]).iter().any(|i| number(i) == Some(n))
+    });
+    let section = matches.next()?;
+    (matches.next().is_none()
+        && !crate::planning::passage_labels_differ(
+            s(&section["material"]),
+            s(&material["material"]),
+        )
+        && overlap(prev, page))
+    .then_some((id, section))
 }
 
 fn same_section(
     t: &Value,
     grade: &Value,
     material: &Value,
+    previous: Option<(i64, &Value)>,
     in_section: &BTreeSet<u32>,
     ns: &BTreeSet<u32>,
 ) -> bool {
     let title = s(&t["material"]);
     let name = s(&material["material"]);
+    if crate::planning::passage_labels_differ(title, name) {
+        return false;
+    }
     let matches = |m: &Value| {
         photo::same_label(title, s(&m["material"]))
             || items(&m["aliases"])
@@ -67,13 +78,17 @@ fn same_section(
     if matches(material) {
         return true;
     }
-    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^\s*(?:阅读(?:理解)?\s*)?([a-g])(?:\s*篇|\s*文|\s*阅读|$|[.、])").unwrap()
-    });
-    let label = |s: &str| LABEL.captures(s).map(|m| m[1].to_ascii_lowercase());
-    if let (Some(a), Some(b)) = (label(title), label(name))
-        && a != b
+    // Tasks can reference either part of a continued passage while using
+    // the other part's title. The caller has checked the page intersection.
+    if let Some((_, earlier)) = previous
+        && matches(earlier)
+        && !items(&grade["materials"])
+            .iter()
+            .any(|m| m != material && m["type"] == "阅读理解" && matches(m))
     {
+        return true;
+    }
+    if crate::planning::different_section(title, name) {
         return false;
     }
     let mut others = items(&grade["materials"])
@@ -136,12 +151,16 @@ pub(super) fn bind(q: &Value, photos: &[Value], tasks: &mut Vec<Value>) -> bool 
                 .filter(|r| r["margin_correction"] == true)
             {
                 let Some(n) = number(row) else { continue };
-                let images = pages(q, photos, page, n);
-                if images.is_empty() {
+                let Some(id) = page["image_number"].as_i64() else {
                     continue;
+                };
+                let previous = previous(q, photos, page, material, n);
+                let mut images = BTreeSet::from([id]);
+                if let Some((prev, _)) = previous {
+                    images.insert(prev);
                 }
                 let mut matching = vec![];
-                let mut covered = false;
+                let mut covered = None;
                 for (index, t) in tasks.iter().enumerate().filter(|(_, t)| {
                     t["type"] == "阅读理解"
                         && items(&t["images"])
@@ -152,19 +171,26 @@ pub(super) fn bind(q: &Value, photos: &[Value], tasks: &mut Vec<Value>) -> bool 
                     let Some(ns) = named(s(&t["targets"])).ok() else {
                         continue;
                     };
-                    if !same_section(t, grade, material, &in_section, &ns) {
+                    if !same_section(t, grade, material, previous, &in_section, &ns) {
                         continue;
                     }
                     if ns.contains(&n) || ns.is_empty() && s(&t["targets"]).contains(['全', '整'])
                     {
-                        covered = true;
+                        covered = Some(index);
                         break;
                     }
                     if !ns.is_empty() {
                         matching.push((index, ns));
                     }
                 }
-                if covered {
+                if let Some(index) = covered {
+                    let task = &mut tasks[index];
+                    let mut refs = selected(std::slice::from_ref(task));
+                    if !images.is_subset(&refs) {
+                        refs.extend(images);
+                        task["images"] = json!(refs);
+                        changed = true;
+                    }
                     continue;
                 }
                 let note = format!(
@@ -212,6 +238,17 @@ mod tests {
         let mut tasks =
             vec![json!({"type":"阅读理解","images":[3],"targets":"全篇","material":"B篇"})];
         assert!(!bind(&q, std::slice::from_ref(&page), &mut tasks));
+        q["grading"]["images"][0]["materials"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        q["grading"]["images"][0]["materials"][0]["material"] = json!("B：森林");
+        for name in ["A：海洋", "A: Ocean", "Passage A", "【A】"] {
+            let mut task =
+                vec![json!({"type":"阅读理解","images":[3],"targets":"全篇","material":name})];
+            assert!(bind(&q, std::slice::from_ref(&page), &mut task), "{name}");
+            assert_eq!(task[1]["targets"], "18");
+        }
         q["reading"] = json!({"skip":[18]});
         assert!(!bind(&q, &[page], &mut vec![]));
     }

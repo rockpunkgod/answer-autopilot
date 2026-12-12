@@ -41,6 +41,9 @@ pub fn task_grammar_evidence(
             .iter()
             .filter(|m| m["type"] == "语法填空")
         {
+            if crate::planning::different_section(material, s(section, "material")) {
+                continue;
+            }
             for row in list(&section["items"]) {
                 let n = string_number(&row["number"]);
                 if numbers.contains(&n) {

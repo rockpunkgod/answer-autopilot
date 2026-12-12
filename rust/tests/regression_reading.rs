@@ -263,6 +263,72 @@ fn unicode_teacher_mentions_ack_and_reply_only_to_the_exact_student() {
 }
 
 #[test]
+fn fs_read_077_teacher_reply_respects_quoted_sender_over_duplicate_text() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let db = store.connection();
+    let group = "合成引用测试群";
+    let now = chrono::Local::now();
+    let at = now.to_rfc3339();
+    let epoch = now.timestamp() as f64;
+    let shared = "能讲一下这个空的时态吗";
+    let insert = |name: &str| {
+        db.execute(
+            "INSERT INTO questions(group_name,student,status,created_at) VALUES(?,?,'READY',?)",
+            [group, name, &at],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        db.execute("INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,question_id,seen_at) VALUES(?,'left',?,'text',?,?,'student',?,?)",
+            rusqlite::params![group,name,shared,shared,id,at]).unwrap();
+        id
+    };
+    let older = insert("学生甲");
+    let newer = insert("甲");
+    let mut memory = TeacherMemory::default();
+    let mut reply = |text: &str, who: &str, ack| {
+        let quote = if who.is_empty() {
+            serde_json::Value::Null
+        } else {
+            json!({"sender":who,"text":shared})
+        };
+        memory
+            .reply(db, group, text, &quote, Some(ack), epoch, &at)
+            .unwrap()
+    };
+    let state = |id| {
+        db.query_row(
+            "SELECT status,ack_state FROM questions WHERE id=?",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        reply("先看主句的时态，再看时间状语。", "学生甲", false),
+        Some(older)
+    );
+    assert_eq!(state(newer), ("READY".into(), "PENDING".into()));
+    assert_eq!(reply("这里要用过去时。", "另一位学生", false), None);
+    assert_eq!(reply("＠学生甲 收到", "", true), None);
+    assert_eq!(state(newer), ("READY".into(), "PENDING".into()));
+    assert_eq!(reply("＠学生甲 继续看题干提示。", "", false), Some(older));
+    assert_eq!(
+        reply("先看这里 ＠学生甲 这题应该用过去时。", "", false),
+        Some(older)
+    );
+    assert_eq!(reply("＠学生甲这道题要用过去时。", "", false), Some(older));
+    assert_eq!(reply("＠学生甲同桌 这道题要用过去时。", "", false), None);
+    let third = insert("学生丙");
+    assert_eq!(reply("＠学生丙收到", "", true), None);
+    assert_eq!(state(third), ("READY".into(), "SENT".into()));
+    assert_eq!(reply("＠学生丙选B。", "", false), Some(third));
+    assert_eq!(state(third), ("HUMAN".into(), "SENT".into()));
+    assert_eq!(state(newer), ("READY".into(), "PENDING".into()));
+    assert_eq!(reply("收到", "甲", true), None);
+    assert_eq!(state(newer), ("READY".into(), "SENT".into()));
+}
+
+#[test]
 fn fs_read_001_cross_midnight_and_weekend_duty_windows() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Settings::load(dir.path());
@@ -1812,6 +1878,366 @@ mod paging {
             Err(e) => Err((e, pages.asked)),
         }
     }
+    #[test]
+    fn fs_read_075_stale_unread_does_not_assign_a_teacher_reply_to_every_student() {
+        use answer_autopilot::cursor::{reader_data, reader_roles::TeacherMemory};
+        struct Captures(Vec<usize>);
+        impl reader_data::Material for Captures {
+            fn photo(
+                &mut self,
+                _: &rusqlite::Connection,
+                index: usize,
+            ) -> Result<(String, Option<String>)> {
+                self.0.push(index);
+                Ok((
+                    "synthetic printed sentence".into(),
+                    Some("offline.jpg".into()),
+                ))
+            }
+            fn save_thumb(&mut self, index: usize, _: i64) {
+                assert_eq!(self.0.last(), Some(&index));
+            }
+            fn teacher_ack(&mut self, _: &str) -> Option<bool> {
+                panic!("no model")
+            }
+        }
+        for case in [
+            "reply",
+            "quote",
+            "reverse-quote",
+            "partial-quote",
+            "ack",
+            "again",
+            "photo",
+            "no-count",
+            "closed",
+            "outside",
+            "self",
+            "only-answered",
+            "other",
+            "other-quote",
+            "configured",
+            "fallback",
+            "continued",
+            "outside-ack",
+            "last-ack",
+            "compact",
+            "compact-ack",
+            "compact-long",
+            "notice",
+            "timeline",
+            "mid",
+        ] {
+            let (dir, mut store) = fixture(&[("right", STORED)], &[], "2025-12-31T12:00:00+09:00");
+            let db = store.connection_mut();
+            let mut st = Settings::load(dir.path());
+            st.values["staff_names"] = json!(["合成助教"]);
+            st.values["test_mode"] = json!(false);
+            st.values["local_intent_enabled"] = json!(false);
+            st.values["duty_hours"] = json!(if case.starts_with("outside") {
+                "04:00-05:00"
+            } else {
+                ""
+            });
+            st.values["duty_timezone"] = json!("Asia/Tokyo");
+            if case == "closed" {
+                db.execute("UPDATE groups SET enabled=0", []).unwrap();
+            }
+            let at = "2026-01-01T00:50:00+09:00";
+            let epoch = utc(at).timestamp() as f64;
+            let mut fresh = vec![
+                message("left", "学生乙", "请讲解这道题的第二处错误"),
+                message("left", "学生甲", "请讲解这道题的第二处错误"),
+            ];
+            if case == "only-answered" {
+                fresh[0].sender = "学生甲".into();
+            }
+            if case == "reverse-quote" {
+                fresh.swap(0, 1);
+            }
+            if case.starts_with("other") {
+                fresh.truncate(1);
+            }
+            if case == "photo" {
+                fresh[0].kind = "image";
+            }
+            if case == "configured" {
+                st.values["ack_text"] = json!("已看到，老师等会儿回复你。");
+            }
+            let mut reply = message(
+                "left",
+                "合成助教",
+                match case {
+                    "ack" | "last-ack" | "continued" | "notice" | "timeline" => "＠学生甲 收到",
+                    "compact" => "＠学生甲这道题要用过去时。",
+                    "compact-ack" => "＠学生甲收到",
+                    "compact-long" => "＠学生甲收到，老师马上看～",
+                    "mid" => "先看这里 ＠学生甲 这题应该用过去时。",
+                    "outside-ack" | "fallback" => "＠学生甲 收到，老师马上看～",
+                    "configured" => "＠学生甲 已看到，老师等会儿回复你。",
+                    "quote" | "other-quote" | "reverse-quote" | "partial-quote" => {
+                        "这里要看完整的主句，先找谓语。"
+                    }
+                    _ => "＠学生甲 这里要看完整的主句，先找谓语。",
+                },
+            );
+            if case.ends_with("quote") {
+                reply.extra = json!({"quote":{"sender":"学生甲","text":"请讲解这道题的第二处错误"}});
+            }
+            fresh.push(reply);
+            if case == "timeline" {
+                fresh.push(message("center", "", "0:46"));
+            }
+            if matches!(case, "notice" | "timeline") {
+                fresh.push(message("left", "合成助教", "请大家注意明天的上课时间。"));
+            }
+            if case == "again" {
+                fresh.push(message("left", "学生甲", "我还有一个语法问题"));
+            }
+            if case == "last-ack" {
+                fresh.push(message(
+                    "left",
+                    "合成助教",
+                    "＠学生乙 这题是语法题，先看主语。",
+                ));
+            }
+            if case == "continued" {
+                fresh.push(message(
+                    "left",
+                    "合成助教",
+                    "这里要看完整的主句，先找谓语。",
+                ));
+            }
+            while fresh.len() < 26 {
+                let i = fresh.len();
+                let words = if case == "ack" {
+                    "＠学生甲 收到".to_string()
+                } else {
+                    format!(
+                        "{}第{i}段",
+                        char::from(b'a' + i as u8).to_string().repeat(14)
+                    )
+                };
+                fresh.push(message("left", "合成助教", &words));
+            }
+            if matches!(
+                case,
+                "ack" | "fallback" | "configured" | "outside-ack" | "compact-ack" | "compact-long"
+            ) {
+                fresh.truncate(3);
+            }
+            if case == "self" {
+                fresh.push(message("right", "", "以前已经发过的独立讲解"));
+            }
+            let expected = if case == "no-count" {
+                0
+            } else {
+                fresh.iter().filter(|r| r.side == "left").count()
+            };
+            let mut archive = CaseRecorder::open(dir.path()).unwrap();
+            archive.remember_page(None).unwrap();
+            let mut messages = vec![message("left", "旧学生", "这是未读角标之前的历史题")];
+            messages.extend(fresh);
+            let split = if case == "reply" || case == "photo" {
+                13
+            } else {
+                0
+            };
+            let mut pages = Pages {
+                older: vec![],
+                shift: None,
+                asked: 0,
+                archive,
+                reactions: None,
+            };
+            for (i, m) in messages.iter_mut().enumerate() {
+                let y = 50 + i as i32 * 66;
+                m.bounds = [15, y, 416, y + 50];
+            }
+            if split > 0 {
+                let distance = split as i32 * 66;
+                pages.shift = Some(distance);
+                pages.older.push(wrap(messages[..split + 3].to_vec(), 1));
+                for m in &mut messages[split..] {
+                    m.bounds[1] -= distance;
+                    m.bounds[3] -= distance;
+                }
+            }
+            let latest = wrap(messages[split..].to_vec(), 0);
+            let state = json!({"initialized":1,"error_count":0});
+            let make_request = |expected| Request {
+                st: &st,
+                group: GROUP,
+                latest: &latest,
+                at,
+                epoch,
+                expected,
+                signature: "",
+                bottom: BottomEvidence {
+                    confirmed: true,
+                    stable: true,
+                    jump: false,
+                    gap: None,
+                    rounds: 1,
+                },
+                saved: &Value::Null,
+                previous: 0,
+                group_state: &state,
+            };
+            let mut changes = Changes::default();
+            let (new, first) = view(db, &make_request(expected), &mut pages, &mut changes)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(first, "{case}");
+            let rows = new.iter().map(|m| m.record()).collect::<Vec<_>>();
+            let mut photos = Captures(vec![]);
+            let mut memory = TeacherMemory::default();
+            let replay = reader_data::ingest(
+                db,
+                &mut memory,
+                &st,
+                GROUP,
+                &rows,
+                first,
+                at,
+                epoch,
+                &mut photos,
+                &mut changes,
+            )
+            .unwrap();
+            reader_data::save_boundary(db, GROUP, &rows, at, "frame", replay).unwrap();
+            let json: String = db
+                .query_row(
+                    "SELECT value FROM kv WHERE key=?",
+                    [format!("read_boundary:{GROUP}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let saved: Value = serde_json::from_str(&json).unwrap();
+            let second = Request {
+                saved: &saved,
+                signature: "frame",
+                ..make_request(0)
+            };
+            let (next, first) = view(db, &second, &mut pages, &mut Changes::default()).unwrap();
+            assert!(next.is_empty() && !first, "{case}");
+            if matches!(case, "quote" | "reverse-quote" | "partial-quote") {
+                // A different screen signature cannot fall back to the only stored
+                // student if the last (answered) staff bubble is missing in OCR.
+                assert_eq!(saved["resynced"], true);
+                let mut changed = wrap(
+                    vec![
+                        message("left", "学生乙", "请讲解这道题的第二处错误"),
+                        message("left", "学生甲", "请讲解这道题的第二处错误"),
+                    ],
+                    0,
+                );
+                if case == "reverse-quote" {
+                    changed.swap(0, 1);
+                }
+                if case == "partial-quote" {
+                    changed.extend(wrap(
+                        vec![message(
+                            "left",
+                            "合成助教",
+                            "这里要看完整的主句，先找谓语。",
+                        )],
+                        0,
+                    ));
+                }
+                let lost = Request {
+                    latest: &changed,
+                    saved: &saved,
+                    signature: "repainted",
+                    ..make_request(0)
+                };
+                let result = view(db, &lost, &mut pages, &mut Changes::default());
+                assert!(
+                    result.is_err() || result.unwrap().0.is_empty(),
+                    "must not reingest 甲"
+                );
+                let retries = json!({"initialized":1,"error_count":2});
+                for extra in [false, true] {
+                    let mut visible = changed.clone();
+                    if extra {
+                        visible.extend(wrap(
+                            vec![message("left", "学生丙", "老师麻烦讲一下新的例题")],
+                            0,
+                        ));
+                    }
+                    let retry = Request {
+                        latest: &visible,
+                        saved: &saved,
+                        signature: "lost-staff",
+                        group_state: &retries,
+                        ..make_request(usize::from(extra))
+                    };
+                    let mut changes = Changes::default();
+                    let (batch, rebuild) = view(db, &retry, &mut pages, &mut changes).unwrap();
+                    assert_eq!(batch.len(), usize::from(extra), "{case} returned old rows");
+                    let records = batch.iter().map(|m| m.record()).collect::<Vec<_>>();
+                    reader_data::ingest(
+                        db,
+                        &mut memory,
+                        &st,
+                        GROUP,
+                        &records,
+                        rebuild,
+                        at,
+                        epoch,
+                        &mut photos,
+                        &mut changes,
+                    )
+                    .unwrap();
+                    let n: i64 = db
+                        .query_row("SELECT COUNT(*) FROM questions", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(n, 1 + i64::from(extra), "old reply reopened after retries");
+                }
+            }
+            let active = answer_autopilot::store::rows(
+                db,
+                "SELECT student,ack_state FROM questions ORDER BY id",
+                [],
+            )
+            .unwrap();
+            match case {
+                "closed" | "outside" | "outside-ack" | "self" | "only-answered" | "no-count" => {
+                    assert!(active.is_empty(), "{case} {active:?}")
+                }
+                "last-ack" => {
+                    assert_eq!(active.len(), 1, "{case} {active:?}");
+                    assert_eq!(active[0]["student"], "学生甲");
+                    assert_eq!(active[0]["ack_state"], "SENT");
+                }
+                "quote" | "reverse-quote" | "partial-quote" => {
+                    assert_eq!(active.len(), 2);
+                    assert_eq!(active[0]["student"], "学生乙");
+                    assert_eq!(active[1]["student"], "学生丙");
+                }
+                "ack" | "again" | "fallback" | "configured" | "compact-ack" | "compact-long"
+                | "notice" | "timeline" => {
+                    assert_eq!(active.len(), 2, "{case} {active:?}");
+                    assert_eq!(active[0]["student"], "学生乙");
+                    assert_eq!(active[1]["student"], "学生甲");
+                    assert_eq!(active[0]["ack_state"], "PENDING");
+                    assert_eq!(
+                        active[1]["ack_state"],
+                        if case == "again" { "PENDING" } else { "SENT" }
+                    );
+                }
+                _ => {
+                    assert_eq!(active.len(), 1, "{case} {active:?}");
+                    assert_eq!(active[0]["student"], "学生乙");
+                }
+            }
+            if case == "photo" {
+                assert_eq!(photos.0, vec![0]);
+            } else {
+                assert!(photos.0.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn fs_read_068_unread_gap_retries_change_step_and_keep_the_incomplete_batch() {
         use answer_autopilot::cursor::reader::record_read;

@@ -372,6 +372,8 @@ impl Search<'_> {
 pub struct Changes {
     pub recalled: Vec<i64>,
     pub reloaded: Vec<(i64, String)>,
+    // Exact, counted suffix of a completed stale read. Never persisted or reused.
+    pub(crate) confirmed_unread: Option<std::ops::Range<usize>>,
     // The saved screen tail has no database IDs. A positional recall there must be
     // corroborated against the durable tail before it can change a ticket.
     recall_without_id: bool,
@@ -745,6 +747,86 @@ pub fn with_sent_text(rows: &[Value], sent: &[Value]) -> Vec<Value> {
         })
         .collect()
 }
+/// After selective resync the last stored student can appear on either side
+/// of an already answered classmate before the teacher replies. When a repaint
+/// loses the staff suffix, neither the database row alone nor an isolated
+/// student is enough. Require both consecutive observations and their owners.
+pub(super) fn restored_pair(
+    view: &[Value],
+    screen: &[Value],
+    newest: &Value,
+    at: &str,
+    ack: &str,
+    staff: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let pos = screen
+        .iter()
+        .position(|m| m["side"] != "center" && !staff(s(m, "sender")))?;
+    if pos == 0
+        || !screen[..pos]
+            .iter()
+            .any(|m| m["side"] == "left" && staff(s(m, "sender")))
+    {
+        return None;
+    }
+    let last_student = &screen[pos];
+    let exact = |a: &Value, b: &Value| {
+        a["side"] == "left"
+            && b["side"] == "left"
+            && clean(a)
+            && clean(b)
+            && a["kind"] == b["kind"]
+            && !s(a, "fingerprint").is_empty()
+            && a["fingerprint"] == b["fingerprint"]
+            && a["sender"] == b["sender"]
+    };
+    // Bind the recovered database row to this exact capture, then require
+    // the entire run up to the last student, including a different sender.
+    let mut owner = false;
+    let mut other = false;
+    let mut count = 0;
+    for m in &screen[pos..] {
+        if m["side"] != "left" || !clean(m) || staff(s(m, "sender")) {
+            break;
+        }
+        owner |= exact(m, newest) && m["seen_at"] == newest["seen_at"];
+        other |= m["sender"] != last_student["sender"];
+        count += 1;
+        if owner && other {
+            break;
+        }
+    }
+    if !owner || !other {
+        return None;
+    }
+    let i = anchor(
+        view,
+        &screen[pos..],
+        at,
+        ack,
+        false,
+        false,
+        &mut Changes::default(),
+    )?;
+    if i + 1 < count
+        || !view[..=i]
+            .iter()
+            .rev()
+            .zip(&screen[pos..pos + count])
+            .all(|(a, b)| exact(a, b))
+    {
+        return None;
+    }
+    // A cropped reply can preserve some of the old paragraphs. Do not
+    // present those paragraphs to teacher takeover a second time.
+    let kept = view[i + 1..]
+        .iter()
+        .zip(screen[..pos].iter().rev())
+        .take_while(|(a, b)| exact(a, b) && staff(s(b, "sender")))
+        .count();
+    Some(i + kept)
+}
+
 pub fn history_anchor(
     view: &[Value],
     screen: Option<&[Value]>,
