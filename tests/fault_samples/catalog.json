@@ -2632,6 +2632,36 @@
       "historical_ref": "AA-116、AA-118、AA-119、AA-120，未读未补齐、同一分钟有无角标的相同问题与致谢接连出现、时钟冲突和旧讲解正文变化"
     },
     {
+      "case_id": "FS-READ-071",
+      "domain": "reading",
+      "title": "同窗历史翻页把气泡间空带误判为标题分隔线，按正向像素位移恢复当前帧完整消息",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::history_crop::tests::fs_read_071_recrop_history_only_with_same_header_and_measured_scroll",
+      "historical_ref": "AA-122，合成两种聊天区误裁、跨页补全发言人、同文不同槽位、改窗、标题变化、缩放和无有效位移"
+    },
+    {
+      "case_id": "FS-READ-072",
+      "domain": "reading",
+      "title": "同步动态致谢在整屏轻微平移和既往长讲解空格变化后仍能定位，保留后续真实提问",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::reactions::tests::fs_read_072_uniform_vertical_drift_preserves_only_the_old_animated_prefix",
+      "historical_ref": "AA-123，合成整屏平移与右侧空格、学生文字或身份变化、分钟变化、局部位移、静止帧像素及新增问题"
+    },
+    {
+      "case_id": "FS-READ-073",
+      "domain": "reading",
+      "title": "滚动后部分消息未被识别时，不能把同一位置的重叠记录再计入未读数",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_sequence",
+      "test_name": "fs_read_073_partial_ocr_cannot_count_the_same_slots_twice",
+      "historical_ref": "AA-124，合成漏首条和中间条、完整重叠及不同位置的真实重复"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

@@ -114,9 +114,12 @@ impl history::History for WindowHistory<'_> {
         let last = self.older.as_mut().unwrap_or(&mut *self.latest);
         self.started = true;
         self.scrolled = true;
-        let Some(p) = self.nav.older(self.d, self.g, last, self.step)? else {
+        let Some(mut p) = self.nav.older(self.d, self.g, last, self.step)? else {
             return Ok(None);
         };
+        if self.nav.read_cursor_mode == "shadow" {
+            p.restore_history_crop(last);
+        }
         self.index += 1;
         let at = now();
         let parsed = self.nav.messages(self.d, &p, self.previous)?;

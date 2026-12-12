@@ -542,6 +542,24 @@ pub fn fresh_join(
             })
             .unwrap_or(0),
     };
+    // Missing a bubble can break suffix/prefix alignment even when the
+    // measured scroll proves that some messages occupy the very same slots.
+    // Counting both copies would end the unread search prematurely.
+    if n == 0
+        && older.iter().any(|a| {
+            a.side == "left"
+                && !a.fingerprint.is_empty()
+                && newer.iter().any(|b| {
+                    a.side == b.side
+                        && a.kind == b.kind
+                        && translated(a, b, shift)
+                        && (a.fingerprint == b.fingerprint
+                            || receipts::same(&a.record(), &b.record()))
+                })
+        })
+    {
+        return None;
+    }
     let k = older.len() - n;
     if n <= all.len() {
         // A measured displacement establishes the slots, not the identity of

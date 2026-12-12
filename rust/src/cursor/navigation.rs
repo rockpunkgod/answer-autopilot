@@ -1,5 +1,6 @@
 //! Title-checked group selection and bounded, reversible scrolling of the main conversation.
 mod diagnostics;
+mod history_crop;
 pub(crate) mod reactions;
 mod shift;
 mod tall;
@@ -546,6 +547,9 @@ impl NativeNavigation {
                 gap,
                 rounds,
             };
+            if inspect_reactions && same && ev.confirmed && let Some(parsed) = &f.plain {
+                f.reactions = reactions::still(&f.bitmap, f.layout.chat, parsed);
+            }
             if delivery && !same && !ev.confirmed {
                 return Err(viewport("发送回读未确认最新位置，稍后重查"));
             }

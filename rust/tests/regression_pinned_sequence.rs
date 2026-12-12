@@ -42,6 +42,26 @@ fn message(world_y: i32, start: i32, text: &str, sender: &str) -> ChatMessage {
 }
 
 #[test]
+fn fs_read_073_partial_ocr_cannot_count_the_same_slots_twice() {
+    use answer_autopilot::cursor::reader::sequence::wrap;
+    let page = |shift| {
+        (0..5)
+            .map(|i| message(30 * i + shift, 0, &format!("合成的未读长消息第{i}条"), "甲"))
+            .collect::<Vec<_>>()
+    };
+    let prior = wrap(page(0), 0);
+    for omit in [0, 1, 3] {
+        let mut older = page(61);
+        older.remove(omit);
+        assert!(fresh_join(wrap(older, 1), &prior, &prior, Some(61)).is_none());
+    }
+    let complete = fresh_join(wrap(page(61), 1), &prior, &prior, Some(61)).unwrap();
+    assert_eq!(complete.len(), 5);
+    let apart = fresh_join(wrap(page(0), 1), &prior, &prior, Some(180)).unwrap();
+    assert_eq!(apart.len(), 10);
+}
+
+#[test]
 fn fs_read_067_unread_overlap_requires_distinct_complete_moving_landmarks() {
     use answer_autopilot::cursor::reader::sequence::wrap;
     let page = |start: i32| {

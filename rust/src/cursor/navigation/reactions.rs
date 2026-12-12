@@ -151,7 +151,98 @@ pub(super) fn stationary(pair: [Rect; 2], a: &ParsedChat, b: &ParsedChat) -> boo
     found == 2 && landmarks.len() >= 2
 }
 
-/// Match an entire saved first screen at the same coordinates. Never consume a
+/// Two identical scroll captures can sample the same frame of an animation.
+/// Use only two full, pixel-identical square reactions on an already confirmed
+/// screen. This cannot establish that scrolling has finished.
+pub(super) fn still(image: &RgbImage, chat: Rect, parsed: &ParsedChat) -> Option<[Rect; 2]> {
+    if parsed.chat != chat
+        || chat.right - chat.left != image.width() as i32
+        || chat.bottom - chat.top != image.height() as i32
+    {
+        return None;
+    }
+    let mut candidates = parsed.messages.iter().filter(|m| {
+        let [l, t, r, b] = m.bounds;
+        let (w, h) = (r - l, b - t);
+        m.side == "left"
+            && m.kind == "text"
+            && l >= chat.left
+            && t >= chat.top
+            && b <= chat.bottom
+            && r <= chat.left + image.width() as i32 / 2
+            && (96..=360).contains(&w)
+            && (96..=360).contains(&h)
+            && (w - h).abs() <= h / 5
+            && words(&m.text).is_some()
+    });
+    let (one, two) = (candidates.next()?, candidates.next()?);
+    let [l, t, r, b] = one.bounds;
+    let [x, y, z, end] = two.bounds;
+    if candidates.next().is_some()
+        || one.sender != two.sender
+        || (l, r, b - t) != (x, z, end - y)
+        || y < b + 20
+    {
+        return None;
+    }
+    let pair = [one, two].map(|m| {
+        let [left, top, right, bottom] = m.bounds;
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    });
+    if !stationary(pair, parsed, parsed) {
+        return None;
+    }
+    let line = |row: i32| {
+        let i = ((row - chat.top) as usize * image.width() as usize + (l - chat.left) as usize) * 3;
+        &image.as_raw()[i..i + (r - l) as usize * 3]
+    };
+    let mut drawn = 0;
+    for row in t..b {
+        let a = line(row);
+        if a != line(row + (y - t)) {
+            return None;
+        }
+        drawn += usize::from(a.chunks_exact(3).any(|pixel| pixel != &a[..3]));
+    }
+    (drawn >= 64).then_some(pair)
+}
+
+// A window redraw can shift the entire message list by a few pixels.
+// Compare both clocks and bubbles, never individual drifting landmarks.
+fn uniform_drift(old: &[Value], current: &[Value]) -> Option<bool> {
+    let (mut min, mut max) = (i64::MAX, i64::MIN);
+    for (a, b) in old.iter().zip(current) {
+        let dy = a["y"].as_i64()?.checked_sub(b["y"].as_i64()?)?;
+        if !(-6..=6).contains(&dy) {
+            return Some(false);
+        }
+        min = min.min(dy);
+        max = max.max(dy);
+    }
+    Some(min.abs_diff(max) <= 1)
+}
+
+fn same_text(prev: &Value, now: &Value) -> bool {
+    let compact = |c: &char| !c.is_whitespace();
+    prev["text"] == now["text"]
+        || now["side"] == "right"
+            && now["kind"] == "text"
+            && now["cut"] != true
+            && now["fingerprint"]
+                .as_str()
+                .is_some_and(|s| s.chars().count() >= 12)
+            && prev["text"]
+                .as_str()
+                .zip(now["text"].as_str())
+                .is_some_and(|(a, b)| a.chars().filter(compact).eq(b.chars().filter(compact)))
+}
+
+/// Match an entire saved first screen at consistent coordinates. Never consume a
 /// suffix added after it, even if it contains another copy of the same sticker.
 pub(crate) fn anchor(
     pair: [Rect; 2],
@@ -171,6 +262,7 @@ pub(crate) fn anchor(
         .count();
     let suffix_confirmed = added > 0 && (expected == 0 || added == expected);
     let current = state::observations(prefix, at, 0);
+    let aligned = uniform_drift(old, &current)?;
     let mut found = 0;
     let mut landmarks = std::collections::BTreeSet::new();
     let mut reaction = None;
@@ -178,7 +270,8 @@ pub(crate) fn anchor(
         if ["kind", "side", "sender", "cut", "sender_cut", "clock"]
             .iter()
             .any(|&k| prev[k] != now[k])
-            || prev["y"].as_i64()?.abs_diff(now["y"].as_i64()?) > 4
+            || !aligned
+                && prev["y"].as_i64()?.abs_diff(now["y"].as_i64()?) > 4
                 && !(suffix_confirmed
                     && now["side"] == "right"
                     && now["kind"] == "text"
@@ -207,7 +300,7 @@ pub(crate) fn anchor(
             reaction = Some(label);
             found += 1;
         } else {
-            if now["text"] != prev["text"] || now["fingerprint"] != prev["fingerprint"] {
+            if now["fingerprint"] != prev["fingerprint"] || !same_text(prev, now) {
                 return None;
             }
             if now["side"] == "center" && now["clock"].is_null() {
@@ -358,6 +451,67 @@ mod tests {
                 unread_above: None,
             },
         )
+    }
+
+    #[test]
+    fn fs_read_072_uniform_vertical_drift_preserves_only_the_old_animated_prefix() {
+        let (a, old) = frame(false);
+        let (b, new) = frame(true);
+        let pair = motion(&a, &b, CHAT).unwrap();
+        assert!(stationary(pair, &old, &new));
+        let mut prior = old
+            .messages
+            .iter()
+            .map(ChatMessage::record)
+            .collect::<Vec<_>>();
+        let mut view = new
+            .messages
+            .iter()
+            .map(ChatMessage::record)
+            .collect::<Vec<_>>();
+        for (i, row) in prior.iter_mut().enumerate() {
+            for edge in [1, 3] {
+                row["box"][edge] = json!(row["box"][edge].as_i64().unwrap() + 4 + (i % 2) as i64);
+            }
+            if row["side"] == "right" {
+                row["text"] = json!(row["text"].as_str().unwrap().replace("合成", "合 成"));
+            }
+        }
+        let saved = json!({"cursor_state":state::captured(&prior, AT, &[])});
+        let last = view.len() - 1;
+        assert_eq!(anchor(pair, &saved, &view, AT, 0), Some(last));
+        let same_frame = still(&b, CHAT, &new).unwrap();
+        assert_eq!(anchor(same_frame, &saved, &view, AT, 0), Some(last));
+        assert!(still(&a, CHAT, &old).is_none());
+        let mut changed = b.clone();
+        changed.put_pixel(42, 420, Rgb([7; 3]));
+        assert!(still(&changed, CHAT, &new).is_none());
+        let (_, mut different) = frame(true);
+        different.messages[last].sender = "乙".to_owned();
+        assert!(still(&b, CHAT, &different).is_none());
+        let mut question = view[last].clone();
+        question["text"] = json!("第十二题能再讲一下吗");
+        view.push(question);
+        assert_eq!(anchor(pair, &saved, &view, AT, 1), Some(last));
+        view.pop();
+        for (index, key, value) in [
+            (1, "text", json!("合成讲解一的完整长段落作为首个标志？")),
+            (1, "fingerprint", json!("不同讲解")),
+            (2, "text", json!("谢谢 12")),
+            (2, "sender", json!("乙")),
+            (3, "text", json!("08:29")),
+            (last, "text", json!("谢 谢？")),
+        ] {
+            let mut other = view.clone();
+            other[index][key] = value;
+            assert!(
+                anchor(pair, &saved, &other, AT, 0).is_none(),
+                "{index} {key}"
+            );
+        }
+        let mut shifted = saved.clone();
+        shifted["cursor_state"]["observations"][last]["y"] = json!(470);
+        assert!(anchor(pair, &shifted, &view, AT, 0).is_none());
     }
 
     #[test]
