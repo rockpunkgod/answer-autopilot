@@ -73,6 +73,13 @@ pub trait WindowDelivery {
     fn find_sent(&mut self, group: &str, body: &str, db: &Connection) -> Result<Found>;
     /// Captures, validates the requested group title, and recognizes the editor and send button.
     fn inspect(&mut self, group: &str, open_group: bool) -> Result<Composer>;
+    /// Exact editor image from the most recent title-verified inspection.
+    fn draft_digest(&self) -> Option<String> {
+        None
+    }
+    fn draft_text_matches(&self, _body: &str) -> bool {
+        false
+    }
     fn focus_editor(&mut self) -> Result<()>;
     fn type_text(&mut self, body: &str) -> Result<()>;
     fn erase_typed(&mut self, _count: usize) -> Result<()> {
@@ -157,8 +164,13 @@ fn since(at: f64) -> Option<String> {
         .map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, false))
 }
 
-fn reader_recorded(db: &Connection, group: &str, body: &str, at: f64) -> Result<bool> {
+fn reader_recorded(db: &Connection, group: &str, body: &str, pending: &Value) -> Result<bool> {
+    let Some(reader_after_id) = pending["reader_after_id"].as_i64().filter(|id| *id >= 0) else {
+        // A legacy checkpoint can still be confirmed from its viewport boundary.
+        return Ok(false);
+    };
     let target = text_key(body);
+    let at = pending["at"].as_f64().unwrap_or_default();
     if target.chars().count() < 20 || at == 0.0 {
         return Ok(false);
     }
@@ -167,8 +179,15 @@ fn reader_recorded(db: &Connection, group: &str, body: &str, at: f64) -> Result<
         .map(|v| text_key(s(v, "text")))
         .filter(|k| !k.is_empty() && *k != target)
         .collect();
-    let mut st=db.prepare("SELECT text FROM messages WHERE group_name=? AND side='right' AND kind='text' AND role='self' AND seen_at>=? ORDER BY id DESC LIMIT 40")?;
-    for got in st.query_map(params![group, since(at)], |r| r.get::<_, Option<String>>(0))? {
+    let mut st = db.prepare(
+        "SELECT text FROM messages
+         WHERE group_name=? AND id>? AND side='right' AND kind='text' AND role='self' AND seen_at>=?
+         ORDER BY id DESC LIMIT 40",
+    )?;
+    let observations = st.query_map(params![group, reader_after_id, since(at)], |row| {
+        row.get::<_, Option<String>>(0)
+    })?;
+    for got in observations {
         let key = text_key(&got?.unwrap_or_default());
         let mine = shared_run(&key, &target);
         if is_ours(&key, &target) && other.iter().all(|o| mine > shared_run(&key, o)) {
@@ -176,14 +195,6 @@ fn reader_recorded(db: &Connection, group: &str, body: &str, at: f64) -> Result<
         }
     }
     Ok(false)
-}
-
-fn teacher_since(db: &Connection, group: &str, at: f64) -> Result<bool> {
-    if at == 0.0 {
-        return Ok(true);
-    }
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE group_name=? AND side='right' AND role='human' AND seen_at>=?)",
-        params![group,since(at)],|r|r.get(0))?)
 }
 
 fn recorded_evidence(
@@ -196,18 +207,13 @@ fn recorded_evidence(
 ) -> Result<Recovery> {
     let group = s(row, "group_name");
     let q = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
-    let mut anchor = false;
     if found.is_none() {
-        let result = ui.find_sent(group, body, db)?;
-        found = result.receipt;
-        anchor = result.after_anchor;
+        found = ui.find_sent(group, body, db)?.receipt;
     }
-    let at = pending["at"].as_f64().unwrap_or(0.0);
     let recorded = found != Some(true)
         && (ack_readback::recorded(db, row, body, pending)?
-            || reader_recorded(db, group, body, at)?);
-    let teacher = anchor && teacher_since(db, group, at)?;
-    let result = journal::settle(db, q, pending, found, recorded, anchor, teacher, ui.now())?;
+            || reader_recorded(db, group, body, pending)?);
+    let result = journal::settle(db, q, pending, found, recorded, ui.now())?;
     let index = pending["index"].as_i64().unwrap_or(0) + 1;
     match result {
         Recovery::Wait if found == Some(false) => {
@@ -244,17 +250,6 @@ fn recorded_evidence(
             };
             event(db, &ui.now_iso(), "WARN", &note, row)?;
         }
-        Recovery::Confirmed if found != Some(true) && !recorded => {
-            event(
-                db,
-                &ui.now_iso(),
-                "WARN",
-                &format!(
-                    "{group}：#{q} 第 {index} 段逐字核对不上，但上一段之后有一条本账号的消息、老师没有手动发过，按已发出处理，不重发"
-                ),
-                row,
-            )?;
-        }
         _ => (),
     }
     Ok(result)
@@ -277,13 +272,24 @@ fn submit(
     q: i64,
     body: &str,
     intent: &mut Value,
-    posted: bool,
+    posted: &mut bool,
 ) -> Result<()> {
     let mut state = ui.inspect(group, true)?;
-    if posted && state.blank {
+    if *posted && state.blank {
         return Err(nav("已记录输入的草稿已移出，等待目标群气泡回读"));
     }
-    if !posted {
+    let mut reuse = None;
+    if !*posted && !state.blank && state.enabled
+        && let Some(expected) = intent["retry_draft"].as_str().filter(|s| !s.is_empty())
+        && ui.draft_digest().as_deref() == Some(expected)
+        && ui.draft_text_matches(body)
+    {
+        // This is the same draft that was on screen immediately before the
+        // interrupted click. The caret position is no longer known.
+        *posted = true;
+        reuse = Some(expected.to_owned());
+    }
+    if !*posted {
         if !state.blank {
             return Err(nav(
                 "COMPOSER_DRAFT_PRESERVED：输入框已有草稿或未找到发送按钮",
@@ -306,10 +312,16 @@ fn submit(
             ui.wait(200);
         }
     }
+    if let Some(expected) = reuse {
+        let current = ui.inspect(group, false)?;
+        if current.blank || !current.enabled || ui.draft_digest().as_deref() != Some(&expected) {
+            return Err(nav("COMPOSER_DRAFT_PRESERVED：恢复发送前草稿已变化"));
+        }
+    }
     if ui.paused() {
         return Err(nav("发送已暂停，保留输入框"));
     }
-    advance(db, q, intent, Advance::Submitting)?;
+    advance(db, q, intent, Advance::Submitting(ui.draft_digest()))?;
     ui.click_send()
 }
 
@@ -636,6 +648,11 @@ pub fn send_due(
                 text: &body,
                 before: &before,
                 posted,
+                retry_draft: if pending["phase"] == "submitting" && pending["composer_posted"] == true {
+                    pending["draft_digest"].as_str()
+                } else {
+                    pending["retry_draft"].as_str()
+                },
                 freeze: freeze.then_some(parts.as_slice()),
                 epoch: ui.now(),
                 iso: &ui.now_iso(),
@@ -644,7 +661,7 @@ pub fn send_due(
         else {
             return Ok(());
         };
-        let sent = submit(db, ui, group, q, &body, &mut intent, posted);
+        let sent = submit(db, ui, group, q, &body, &mut intent, &mut posted);
         match sent {
             Err(Error::Withdrawn(status)) => {
                 clean_withdrawn_draft(db, ui, row, group, &body, posted)?;

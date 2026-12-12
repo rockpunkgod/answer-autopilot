@@ -2139,6 +2139,71 @@
       "historical_ref": "AA-103，合成多页阅读、缺项与歧义反例"
     },
     {
+      "case_id": "FS-DELIVERY-022",
+      "domain": "delivery",
+      "title": "连续缺失中遇到未知需重新计时，锚点旁无关消息不能确认讲解",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_022_answer_readback_requires_consecutive_absence_or_times_out",
+      "historical_ref": "AA-104，合成三态回读、20 秒缺失判定和 600 秒讲解与收到分流"
+    },
+    {
+      "case_id": "FS-DELIVERY-023",
+      "domain": "delivery",
+      "title": "过期回读不能恢复已撤销的待发记录或清除新的记录",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_023_superseded_readback_preserves_live_checkpoint",
+      "historical_ref": "AA-104，合成工作台撤销和替换待发意图"
+    },
+    {
+      "case_id": "FS-DELIVERY-024",
+      "domain": "delivery",
+      "title": "相邻段同文时只采信本次提交前记录位置之后的聊天回读",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_024_answer_reader_watermark_excludes_prior_identical_segment",
+      "historical_ref": "AA-104，合成前一段气泡、当前段气泡和旧记录"
+    },
+    {
+      "case_id": "FS-DELIVERY-025",
+      "domain": "delivery",
+      "title": "点击中断且确认未发后，仅复用打字后保持原样的本段草稿",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_025_resume_only_unchanged_draft_after_interrupted_click",
+      "historical_ref": "AA-104，合成编辑框相同和修改两种情形，窗口接口替身"
+    },
+    {
+      "case_id": "FS-INFRA-022",
+      "domain": "infrastructure",
+      "title": "发送中点击立即重试保留当前发送版本，确认后只推进一次",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_022_retry_during_submission_keeps_receipt_current",
+      "historical_ref": "AA-104，合成工作台重试和正在回读的待发记录"
+    },
+    {
+      "case_id": "FS-TICKET-069",
+      "domain": "ticket",
+      "title": "仅合并内容与请求来源完全相同的阅读任务",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::task_scope_tests::fs_ticket_069_only_identical_reading_tasks_are_deduplicated",
+      "historical_ref": "AA-105，合成不同卷图、不同讲解重点、请求来源和作文"
+    },
+    {
+      "case_id": "FS-TICKET-070",
+      "domain": "ticket",
+      "title": "追问绑定图片后优先按原图消息标识与题号匹配历史题型",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::task_scope_tests::fs_ticket_070_text_followup_inherits_kind_from_the_same_photo",
+      "historical_ref": "AA-105，合成同题号异卷和图序号变化"
+    },
+    {
       "case_id": "FS-INFRA-020",
       "domain": "infrastructure",
       "title": "聊天区不足设置下限时告警并限频，恢复记录信息",

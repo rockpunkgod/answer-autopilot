@@ -40,6 +40,40 @@ fn workers_keep_their_initiating_ticket() {
 }
 
 #[test]
+fn usage_append_is_immediate_across_rotation_and_months() {
+    let dir = tempfile::tempdir().unwrap();
+    let usage = Usage::new(dir.path());
+    let at = 1_795_950_000.0;
+    let next = at + 31.0 * 86400.0;
+    let write = |id, time| {
+        usage.for_question(id).record_at(
+            time,
+            "fixture",
+            "answer",
+            "",
+            &Map::from_iter([("prompt".to_string(), json!(id))]),
+            Some(json!(["large".repeat(2048)])),
+        );
+    };
+    write(1, at);
+    let path = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(usage.lines_at(at, at).len(), 1);
+    std::fs::rename(&path, path.with_extension("old")).unwrap();
+    write(2, at);
+    write(3, at + 1.0);
+    write(4, next);
+    write(5, at + 2.0);
+    assert_eq!(usage.lines_at(at, next).len(), 4);
+    let summary = usage.summary_at(31.0 * 24.0, next);
+    assert_eq!(summary["fixture"]["answer"], json!({"calls":4,"prompt":14}));
+}
+
+#[test]
 fn opaque_content_and_unsupported_parts() {
     let text = "题".repeat(683);
     let data = format!("data:image/jpeg;base64,{}", "A".repeat(9000));

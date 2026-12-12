@@ -25,6 +25,7 @@ pub struct Intent<'a> {
     pub text: &'a str,
     pub before: &'a Value,
     pub posted: bool,
+    pub retry_draft: Option<&'a str>,
     pub freeze: Option<&'a [String]>,
     pub epoch: f64,
     pub iso: &'a str,
@@ -41,16 +42,17 @@ pub fn prepare(db: &mut Connection, row: &Value, intent: &Intent<'_>) -> Result<
             return Ok(None);
         }
     }
+    // DB reader observations are eligible only beyond this durable watermark.
+    let reader_after_id: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(id),0) FROM messages WHERE group_name=?",
+        [text(row, "group_name")],
+        |r| r.get(0),
+    )?;
     let mut value = json!({"kind":intent.kind,"index":index(row),"text":intent.text,"before":intent.before,
-                     "phase":"prepared","composer_posted":intent.posted,"at":intent.epoch});
-    if intent.kind == "ack" {
-        // DB reader observations are eligible only beyond this durable watermark.
-        let last: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(id),0) FROM messages WHERE group_name=?",
-            [text(row, "group_name")],
-            |r| r.get(0),
-        )?;
-        value["reader_after_id"] = last.into();
+                       "phase":"prepared","composer_posted":intent.posted,"at":intent.epoch,
+                       "reader_after_id":reader_after_id});
+    if let Some(digest) = intent.retry_draft {
+        value["retry_draft"] = digest.into();
     }
     put(&tx, &pending_key(q), &value)?;
     tx.commit()?;
@@ -59,7 +61,7 @@ pub fn prepare(db: &mut Connection, row: &Value, intent: &Intent<'_>) -> Result<
 
 pub enum Advance {
     Typed,
-    Submitting,
+    Submitting(Option<String>),
 }
 pub enum AdvanceResult {
     Updated(Value),
@@ -91,7 +93,13 @@ pub fn advance(
     let mut new = expected.clone();
     match stage {
         Advance::Typed => new["composer_posted"] = true.into(),
-        Advance::Submitting => new["phase"] = "submitting".into(),
+        Advance::Submitting(digest) => {
+            new["phase"] = "submitting".into();
+            new["composer_posted"] = true.into();
+            if let Some(digest) = digest {
+                new["draft_digest"] = digest.into();
+            }
+        }
     }
     put(&tx, &key, &new)?;
     tx.commit()?;
@@ -224,9 +232,10 @@ pub enum Recovery {
     Retry,
     Wait,
     SkipAck,
+    Superseded,
 }
 
-/// Interpret the same three-valued receipt and reader observations as _settle_unknown.
+/// Resolve a readback against the pending record that was active when it began.
 /// The caller schedules the group after SkipAck and emits the corresponding activity event.
 pub fn settle(
     db: &mut Connection,
@@ -234,15 +243,16 @@ pub fn settle(
     pending: &Value,
     observed: Option<bool>,
     reader_recorded: bool,
-    after_anchor: bool,
-    teacher_wrote: bool,
     now: f64,
 ) -> Result<Recovery> {
+    let key = pending_key(q);
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if kv(&tx, &key)?.as_ref() != Some(pending) {
+        return Ok(Recovery::Superseded);
+    }
     if observed == Some(true) || reader_recorded {
         return Ok(Recovery::Confirmed);
     }
-    let key = pending_key(q);
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if observed == Some(false) {
         if let Some(first) = pending["absent_at"].as_f64().filter(|t| *t != 0.0) {
             if now - first >= 20.0 {
@@ -260,6 +270,14 @@ pub fn settle(
     }
     let started = pending["at"].as_f64().filter(|t| *t != 0.0).unwrap_or(now);
     if now - started < 600.0 {
+        if let Some(fields) = pending.as_object()
+            && fields.contains_key("absent_at")
+        {
+            let mut fields = fields.clone();
+            fields.remove("absent_at");
+            put(&tx, &key, &Value::Object(fields))?;
+            tx.commit()?;
+        }
         return Ok(Recovery::Wait);
     }
     if pending["kind"] == "ack" {
@@ -267,9 +285,6 @@ pub fn settle(
         tx.execute("DELETE FROM kv WHERE key=?", [key])?;
         tx.commit()?;
         return Ok(Recovery::SkipAck);
-    }
-    if after_anchor && !teacher_wrote {
-        return Ok(Recovery::Confirmed);
     }
     tx.execute("DELETE FROM kv WHERE key=?", [key])?;
     tx.commit()?;

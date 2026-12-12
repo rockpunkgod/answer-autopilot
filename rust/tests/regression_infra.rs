@@ -823,6 +823,70 @@ fn fs_infra_004_workbench_local_api_and_lan_sensitive_route_blocking() {
 }
 
 #[test]
+fn fs_infra_022_retry_during_submission_keeps_receipt_current() {
+    use answer_autopilot::cursor::{journal, ledger};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Workbench::open(dir.path(), dir.path()).unwrap();
+    let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let rt = Runtime {
+        moment: "2026-12-01T12:00:00+09:00".parse().unwrap(),
+        pid: 1,
+        started_at: "",
+        worker_alive: true,
+        worker_restarts: 0,
+        health: &Value::Null,
+    };
+    store.connection().execute(
+        "INSERT INTO questions(id,group_name,student,status,created_at,updated_at,answer,sent_segments)
+         VALUES(1,'fixture','甲','SENDING','2026-12-01T11:00:00+09:00',42,'第一段',0)",
+        [],
+    ).unwrap();
+    let snapshot = json!({"id":1,"group_name":"fixture","updated_at":42.0,"sent_segments":0});
+    let pending = json!({"kind":"answer","phase":"submitting","index":0,"text":"第一段"});
+    store.put("delivery_pending:1", &pending).unwrap();
+    store
+        .put("delivery_retry:1", &json!({"retry_at":99}))
+        .unwrap();
+    app.post(
+        "/api/question/action",
+        &json!({"id":1,"action":"retry"}),
+        &json!({"id":"local"}),
+        &rt,
+        &mut MockHost,
+    )
+    .unwrap();
+    assert_eq!(
+        store.get("delivery_retry:1").unwrap().unwrap()["retry_at"],
+        0
+    );
+    assert_eq!(store.get("delivery_pending:1").unwrap(), Some(pending));
+    let db = store.connection_mut();
+    let state: String = db
+        .query_row("SELECT status FROM questions WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "SENDING");
+    let confirmed = journal::confirm_at(
+        db,
+        &snapshot,
+        "answer",
+        "第一段",
+        "2026-12-01T12:00:01+09:00",
+        100.0,
+    )
+    .unwrap();
+    assert_eq!(confirmed, journal::Confirmation::Current);
+    let sent: i64 = db
+        .query_row("SELECT sent_segments FROM questions WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(sent, 1);
+    assert_eq!(ledger::recent(db, "fixture", 10).unwrap().len(), 1);
+    assert!(store.get("delivery_pending:1").unwrap().is_none());
+}
+
+#[test]
 fn fs_infra_017_waiting_deadlines_and_manual_retry() {
     use answer_autopilot::overview::late_questions;
 

@@ -1,6 +1,7 @@
 use answer_autopilot::{
     cursor::{
         delivery::{self, Composer, Error, Found, Settings as DeliverySettings, WindowDelivery},
+        journal::{self, Recovery},
         ledger::{self, Receipt},
         queue,
     },
@@ -23,6 +24,8 @@ struct MockWindow {
     withdraw_on_inspect: Option<(usize, std::path::PathBuf, i64)>,
     inspections: Vec<bool>,
     editor: Vec<u16>,
+    edit_on_inspect: Option<usize>,
+    unreadable_draft: bool,
     erasures: Vec<usize>,
     typed: Vec<String>,
     sent_clicks: usize,
@@ -46,6 +49,8 @@ impl MockWindow {
             withdraw_on_inspect: None,
             inspections: vec![],
             editor: vec![],
+            edit_on_inspect: None,
+            unreadable_draft: false,
             erasures: vec![],
             typed: vec![],
             sent_clicks: 0,
@@ -82,6 +87,9 @@ impl WindowDelivery for MockWindow {
     }
     fn inspect(&mut self, _: &str, open_group: bool) -> delivery::Result<Composer> {
         self.inspections.push(open_group);
+        if self.edit_on_inspect == Some(self.inspections.len()) {
+            self.editor.extend("老师草稿".encode_utf16());
+        }
         if let Some((at, path, q)) = &self.withdraw_on_inspect
             && *at == self.inspections.len()
         {
@@ -95,6 +103,12 @@ impl WindowDelivery for MockWindow {
             blank: self.editor.is_empty(),
             enabled: !self.editor.is_empty(),
         }))
+    }
+    fn draft_digest(&self) -> Option<String> {
+        (!self.editor.is_empty()).then(|| format!("{:?}", self.editor))
+    }
+    fn draft_text_matches(&self, body: &str) -> bool {
+        !self.unreadable_draft && self.editor.iter().copied().eq(body.encode_utf16())
     }
     fn focus_editor(&mut self) -> delivery::Result<()> {
         if self.fail_on == Some("focus") {
@@ -168,6 +182,52 @@ fn seed_answered(
         )
         .unwrap();
     store.connection().last_insert_rowid()
+}
+
+#[test]
+fn fs_delivery_025_resume_only_unchanged_draft_after_interrupted_click() {
+    for case in ["unchanged", "changed", "late edit", "unreadable"] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let q = seed_answered(&store, "测试", "学生甲", "ANSWERED", "SENT", "合成讲解。");
+        let mut ui = MockWindow::new(2000.0);
+        ui.fail_on = Some("click_send");
+        delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None).unwrap_err();
+        assert_eq!(ui.typed.len(), 1);
+        assert!(!ui.editor.is_empty());
+        ui.fail_on = None;
+        ui.sent_clicks = 0;
+        ui.now += 5.0;
+        ui.recovered.extend([Some(false), Some(false), Some(true)]);
+        delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None).unwrap_err();
+        assert_eq!(ui.sent_clicks, 0);
+        if case == "changed" {
+            ui.editor.extend("老师草稿".encode_utf16());
+        }
+        let mut previous = ui.editor.clone();
+        if case == "late edit" {
+            ui.edit_on_inspect = Some(ui.inspections.len() + 2);
+            previous.extend("老师草稿".encode_utf16());
+        }
+        ui.unreadable_draft = case == "unreadable";
+        ui.now += 21.0;
+        let result = delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None);
+        if case != "unchanged" {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("COMPOSER_DRAFT_PRESERVED")
+            );
+            assert_eq!(ui.editor, previous);
+            assert_eq!(ui.sent_clicks, 0);
+        } else {
+            result.unwrap();
+            assert_eq!(ui.sent_clicks, 1);
+            assert!(store.get(&journal::pending_key(q)).unwrap().is_none());
+        }
+        assert_eq!(ui.typed.len(), 1);
+        assert!(ui.erasures.is_empty());
+    }
 }
 
 #[test]
@@ -626,6 +686,266 @@ fn fs_delivery_006_two_strike_absent_resends_and_mid_typing_withdrawal_aborts() 
         withdraw_note.contains("已跳过") && withdraw_note.contains("已停止提交"),
         "expected withdrawal event, got: {withdraw_note}"
     );
+}
+
+#[test]
+fn fs_delivery_022_answer_readback_requires_consecutive_absence_or_times_out() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let body = "这段合成讲解用于核对当前段是否确实出现在原群。";
+    let group = "合成回读群";
+    let ticket = seed_answered(&store, group, "学生甲", "SENDING", "SENT", body);
+    let key = journal::pending_key(ticket);
+    store
+        .put(
+            &key,
+            &json!({
+                "kind": "answer", "index": 0, "text": format!("＠学生甲 {body}"),
+                "phase": "submitting", "at": 2000.0, "before": {"version": 4}
+            }),
+        )
+        .unwrap();
+
+    for (now, note, expected_absent_at) in [
+        (2005.0, Some(false), Some(2005.0)),
+        (2025.0, None, None),
+        (2030.0, Some(false), Some(2030.0)),
+        (2049.0, Some(false), Some(2030.0)),
+    ] {
+        let mut ui = MockWindow::new(now);
+        ui.recovered.push_back(note);
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap_err();
+        assert_eq!(ui.sent_clicks, 0, "observation at {now}");
+        let pending = store.get(&key).unwrap().unwrap();
+        assert_eq!(pending["absent_at"].as_f64(), expected_absent_at);
+    }
+
+    let mut ui = MockWindow::new(2050.0);
+    ui.recovered.extend([Some(false), Some(true)]);
+    delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+    assert_eq!(ui.sent_clicks, 1);
+    assert!(store.get(&key).unwrap().is_none());
+
+    for (kind, group, expected_clicks, expected_ack) in [
+        ("answer", "合成超时讲解群", 1, "SENT"),
+        ("ack", "合成超时回执群", 0, "FAILED"),
+    ] {
+        let ack = if kind == "ack" { "DUE" } else { "SENT" };
+        let ticket = seed_answered(&store, group, "学生甲", "ANSWERED", ack, body);
+        let key = journal::pending_key(ticket);
+        let text = if kind == "ack" {
+            format!("＠学生甲 {}", cfg().ack_text)
+        } else {
+            format!("＠学生甲 {body}")
+        };
+        store
+            .put(
+                &key,
+                &json!({
+                    "kind": kind, "index": 0, "text": text, "phase": "submitting",
+                    "at": 2000.0, "before": {"version": 4}
+                }),
+            )
+            .unwrap();
+
+        let mut waiting = MockWindow::new(2599.0);
+        waiting.find.after_anchor = true;
+        delivery::send_due(store.connection_mut(), &mut waiting, group, &cfg(), None).unwrap_err();
+        assert_eq!(waiting.sent_clicks, 0);
+        assert!(store.get(&key).unwrap().is_some());
+
+        let mut expired = MockWindow::new(2600.0);
+        expired.find.after_anchor = true;
+        expired.recovered.extend([None, Some(true)]);
+        delivery::send_due(store.connection_mut(), &mut expired, group, &cfg(), None).unwrap();
+        assert_eq!(expired.sent_clicks, expected_clicks, "{kind}");
+        assert!(store.get(&key).unwrap().is_none());
+        assert_eq!(
+            ledger::recent(store.connection(), group, 5).unwrap().len(),
+            expected_clicks
+        );
+        let (ack, segments): (String, i64) = store
+            .connection()
+            .query_row(
+                "SELECT ack_state,sent_segments FROM questions WHERE id=?",
+                [ticket],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ack, expected_ack);
+        assert_eq!(usize::try_from(segments).unwrap(), expected_clicks);
+    }
+}
+
+#[test]
+fn fs_delivery_023_superseded_readback_preserves_live_checkpoint() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let ticket = seed_answered(&store, "合成回读群", "学生甲", "READY", "DUE", "");
+    let key = journal::pending_key(ticket);
+    let captured = json!({
+        "kind": "ack", "index": 0, "text": "旧的合成确认", "phase": "submitting", "at": 2000.0
+    });
+
+    // The workbench can withdraw an intent while the window examines its old boundary.
+    let (observed, now) = (Some(false), 2005.0);
+    assert_eq!(
+        journal::settle(
+            store.connection_mut(),
+            ticket,
+            &captured,
+            observed,
+            false,
+            now
+        )
+        .unwrap(),
+        Recovery::Superseded
+    );
+    assert!(store.get(&key).unwrap().is_none());
+
+    // While that same read is in flight the live journal can instead hold a different intent.
+    let replacement = json!({
+        "kind": "ack", "index": 0, "text": "新的合成确认", "phase": "submitting", "at": 2030.0
+    });
+    store.put(&key, &replacement).unwrap();
+    let mut previously_absent = captured.clone();
+    previously_absent["absent_at"] = json!(2005.0);
+    for (snapshot, observed, now, reader_recorded) in [
+        (&captured, Some(false), 2035.0, false),
+        (&previously_absent, Some(false), 2035.0, false),
+        (&previously_absent, None, 2035.0, false),
+        (&captured, None, 2600.0, false),
+        (&captured, None, 2035.0, true),
+    ] {
+        assert_eq!(
+            journal::settle(
+                store.connection_mut(),
+                ticket,
+                snapshot,
+                observed,
+                reader_recorded,
+                now
+            )
+            .unwrap(),
+            Recovery::Superseded
+        );
+        assert_eq!(store.get(&key).unwrap().as_ref(), Some(&replacement));
+    }
+    let ack: String = store
+        .connection()
+        .query_row(
+            "SELECT ack_state FROM questions WHERE id=?",
+            [ticket],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ack, "DUE");
+}
+
+#[test]
+fn fs_delivery_024_answer_reader_watermark_excludes_prior_identical_segment() {
+    use chrono::{Local, SecondsFormat, TimeZone};
+
+    let group = "合成回读群";
+    let body = "这段相同的合成讲解用于验证发送器区分先后两条消息。";
+    let at = 1_800_000_000_i64;
+    let stamp = |epoch| {
+        Local
+            .timestamp_opt(epoch, 0)
+            .single()
+            .unwrap()
+            .to_rfc3339_opts(SecondsFormat::Secs, false)
+    };
+    let read_message = |store: &Store, epoch| {
+        store
+            .connection()
+            .execute(
+                "INSERT INTO messages(group_name,side,kind,text,role,seen_at)
+                 VALUES(?,'right','text',?,'self',?)",
+                params![group, body, stamp(epoch)],
+            )
+            .unwrap();
+        store.connection().last_insert_rowid()
+    };
+
+    for (legacy, newly_seen, expected) in [
+        (false, false, false),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let ticket = seed_answered(&store, group, "学生甲", "SENDING", "SENT", body);
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET answer_messages=?,sent_segments=2 WHERE id=?",
+                params![
+                    json!(["＠学生甲 开始讲解。", body, body]).to_string(),
+                    ticket
+                ],
+            )
+            .unwrap();
+        store
+            .put(&journal::confirmed_key(ticket), &json!(2))
+            .unwrap();
+        let previous = read_message(&store, at - 2);
+        let tx = store.connection_mut().transaction().unwrap();
+        ledger::append_at(
+            &tx,
+            &Receipt {
+                group,
+                text: body,
+                question_id: Some(ticket),
+                index: Some(1),
+                kind: "answer",
+            },
+            &stamp(at - 2),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let mut sending = MockWindow::new(at as f64);
+        sending.iso = stamp(at);
+        sending.fail_on = Some("click_send");
+        let err = delivery::send_due(store.connection_mut(), &mut sending, group, &cfg(), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("crash right after click_send"));
+        let key = journal::pending_key(ticket);
+        let mut pending = store.get(&key).unwrap().unwrap();
+        assert_eq!(pending["reader_after_id"], previous);
+        if legacy {
+            pending.as_object_mut().unwrap().remove("reader_after_id");
+            store.put(&key, &pending).unwrap();
+        }
+        if newly_seen {
+            assert!(read_message(&store, at + 1) > previous);
+        }
+
+        let mut recovering = MockWindow::new((at + 3) as f64);
+        recovering.iso = stamp(at + 3);
+        recovering.recovered.push_back(None);
+        let result =
+            delivery::send_due(store.connection_mut(), &mut recovering, group, &cfg(), None);
+        assert_eq!(
+            result.is_ok(),
+            expected,
+            "legacy={legacy}, newly_seen={newly_seen}"
+        );
+        assert_eq!(recovering.sent_clicks, 0);
+        assert_eq!(store.get(&key).unwrap().is_none(), expected);
+        assert_eq!(
+            ledger::recent(store.connection(), group, 10).unwrap().len(),
+            if expected { 2 } else { 1 }
+        );
+
+        if legacy {
+            // Older journals still accept a receipt verified against the chat boundary.
+            let mut visible = MockWindow::new((at + 4) as f64);
+            visible.iso = stamp(at + 4);
+            visible.recovered.push_back(Some(true));
+            delivery::send_due(store.connection_mut(), &mut visible, group, &cfg(), None).unwrap();
+            assert_eq!(visible.sent_clicks, 0);
+            assert!(store.get(&key).unwrap().is_none());
+        }
+    }
 }
 
 const ACK_BODY: &str = "\u{6536}\u{5230}";

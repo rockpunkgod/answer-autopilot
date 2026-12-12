@@ -52,6 +52,7 @@ fn run(db: &mut Connection, v: &Value) -> Result<Value, Box<dyn std::error::Erro
                     text: s("text"),
                     before: &v["before"],
                     posted: v["posted"] == true,
+                    retry_draft: v["retry_draft"].as_str(),
                     freeze: frozen.as_deref(),
                     epoch: v["epoch"].as_f64().ok_or("epoch")?,
                     iso: s("at")
@@ -62,7 +63,7 @@ fn run(db: &mut Connection, v: &Value) -> Result<Value, Box<dyn std::error::Erro
             let stage = if s("op") == "typed" {
                 j::Advance::Typed
             } else {
-                j::Advance::Submitting
+                j::Advance::Submitting(v["draft_digest"].as_str().map(str::to_owned))
             };
             match j::advance(db, v["q"].as_i64().ok_or("q")?, &v["pending"], stage)? {
                 j::AdvanceResult::Updated(pending) => pending,
@@ -88,8 +89,6 @@ fn run(db: &mut Connection, v: &Value) -> Result<Value, Box<dyn std::error::Erro
                 &v["pending"],
                 v["observed"].as_bool(),
                 v["reader"] == true,
-                v["after_anchor"] == true,
-                v["teacher"] == true,
                 v["epoch"].as_f64().ok_or("epoch")?
             )?
         )),

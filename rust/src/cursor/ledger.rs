@@ -14,16 +14,17 @@ pub(crate) fn decode(text: &str) -> Result<Value> {
 
 pub(crate) fn kv(db: &Connection, key: &str) -> Result<Option<Value>> {
     let raw: Option<String> = db
-        .query_row("SELECT value FROM kv WHERE key=?", [key], |r| r.get(0))
+        .prepare_cached("SELECT value FROM kv WHERE key=?")?
+        .query_row([key], |r| r.get(0))
         .optional()?;
     raw.as_deref().map(decode).transpose()
 }
 
 pub(crate) fn put(db: &Transaction<'_>, key: &str, value: &Value) -> Result<()> {
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![key, value.to_string()],
-    )?;
+    )?
+    .execute(params![key, value.to_string()])?;
     Ok(())
 }
 

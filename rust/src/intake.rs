@@ -6,7 +6,9 @@ use crate::{
     store::rows,
 };
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension, Result, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Result, Transaction, TransactionBehavior, params, types::ValueRef,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -34,14 +36,12 @@ pub struct StudentMessage<'a> {
 
 fn event(tx: &Transaction<'_>, at: &str, group: &str, id: i64, message: &str) -> Result<()> {
     let clipped: String = message.chars().take(2000).collect();
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO events(at,level,text,question_id,group_name) VALUES(?,'INFO',?,?,?)",
-        params![at, clipped, id, group],
-    )?;
-    tx.execute(
-        "DELETE FROM events WHERE id < (SELECT MAX(id)-5000 FROM events)",
-        [],
-    )?;
+    )?
+    .execute(params![at, clipped, id, group])?;
+    tx.prepare_cached("DELETE FROM events WHERE id < (SELECT MAX(id)-5000 FROM events)")?
+        .execute([])?;
     Ok(())
 }
 
@@ -50,7 +50,8 @@ pub fn recollect(tx: &Transaction<'_>, id:i64, status:&str, group:&str, student:
         tx.execute("UPDATE questions SET status='COLLECTING',kind=NULL,targets=NULL,reason=NULL,answer=NULL,plan=NULL,summary=NULL,check_note=NULL,search_result=NULL,intent_result=NULL,context_plan=NULL,sent_segments=0,context_searched=0,attempts=0,next_try_at=0,last_error=NULL WHERE id=?",[id])?;
         event(tx,at,group,id,&format!("{group}：{student} 又补充了消息，并进同一道题重新作答"))?;
     }
-    tx.execute("UPDATE questions SET updated_at=? WHERE id=?",params![now,id])?;
+    tx.prepare_cached("UPDATE questions SET updated_at=? WHERE id=?")?
+        .execute(params![now, id])?;
     Ok(())
 }
 
@@ -73,12 +74,14 @@ pub fn attach(
     let open = if let Some(id) = adjacent {
         Some((id, String::from("COLLECTING")))
     } else {
-        tx.query_row(
+        tx.prepare_cached(
             "SELECT id,status FROM questions q WHERE group_name=?1 AND student=?2 AND (
            status IN ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED')
            OR (status='IGNORED' AND reason=?3 AND updated_at BETWEEN ?4 AND ?5 AND
              NOT EXISTS (SELECT 1 FROM questions later WHERE later.group_name=?1 AND later.student=?2 AND later.id>q.id)))
          ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(
             params![group, student, UNRESOLVED_REMINDER, now - 86400., now],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
         )
@@ -140,7 +143,11 @@ pub fn attach(
         }
     }
     if !(msg.kind == "text" && bare_ack(msg.text)) {
-        let sending=tx.query_row("SELECT id FROM questions WHERE group_name=? AND student=? AND status='SENDING' ORDER BY id DESC LIMIT 1",params![group,student],|r|r.get::<_,i64>(0)).optional()?;
+        let sending = tx.prepare_cached(
+            "SELECT id FROM questions WHERE group_name=? AND student=? AND status='SENDING' ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(params![group, student], |r| r.get::<_, i64>(0))
+        .optional()?;
         if let Some(id) = sending
             && kv(tx, &format!("incomplete:{id}"))?
                 .as_ref()
@@ -166,7 +173,10 @@ pub fn attach(
 }
 
 fn new_ticket(tx: &Transaction<'_>, group: &str, student: &str, now: f64, at: &str) -> Result<i64> {
-    tx.execute("INSERT INTO questions(group_name,student,status,created_at,updated_at) VALUES(?,?,'COLLECTING',?,?)",params![group,student,at,now])?;
+    tx.prepare_cached(
+        "INSERT INTO questions(group_name,student,status,created_at,updated_at) VALUES(?,?,'COLLECTING',?,?)",
+    )?
+    .execute(params![group, student, at, now])?;
     let id = tx.last_insert_rowid();
     event(tx, at, group, id, &format!("{group}：{student} 发来新消息"))?;
     Ok(id)
@@ -201,20 +211,32 @@ pub(crate) fn record_student_in_batch(
     // A repeated row must not restart collection or enqueue another review.
     tx.execute_batch("SAVEPOINT attach_student")?;
     let qid = attach(&tx, msg, local_intent, now, at)?;
-    let previous = rows(
-        &tx,
-        "SELECT text,image_path FROM messages WHERE question_id=? AND group_name=? AND sender=? AND role='student' AND kind=? AND seen_at=?",
-        params![qid, msg.group, msg.sender, msg.kind, at],
-    )?;
-    let duplicate = previous.iter().any(|p| match msg.kind {
-        "text" => p["text"]
-            .as_str()
-            .is_some_and(|s| s.trim() == msg.text.trim()),
-        "image" => msg
-            .image_path
-            .is_some_and(|path| !path.is_empty() && p["image_path"] == path),
-        _ => false,
-    });
+    let duplicate = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT text,image_path FROM messages WHERE question_id=? AND group_name=? AND sender=? AND role='student' AND kind=? AND seen_at=?",
+        )?;
+        let matches = stmt.query_map(params![qid, msg.group, msg.sender, msg.kind, at], |row| {
+            let text_field = |index: usize| match row.get_ref(index)? {
+                ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => Ok(None),
+                _ => row.get::<_, Option<String>>(index),
+            };
+            let text = text_field(0)?;
+            let image_path = text_field(1)?;
+            Ok(match msg.kind {
+                "text" => text.is_some_and(|text| text.trim() == msg.text.trim()),
+                "image" => msg.image_path.is_some_and(|path| {
+                    !path.is_empty() && image_path.as_deref() == Some(path)
+                }),
+                _ => false,
+            })
+        })?;
+        // As before, read the whole result so any malformed row is reported.
+        let mut duplicate = false;
+        for matched in matches {
+            duplicate |= matched?;
+        }
+        duplicate
+    };
     if duplicate {
         tx.execute_batch("ROLLBACK TO attach_student")?;
     }
@@ -256,7 +278,9 @@ pub(crate) fn report_duplicates(
 }
 
 pub(crate) fn record_part(tx: &Transaction<'_>, msg: &StudentMessage<'_>, qid: i64, at: &str) -> Result<i64> {
-    tx.execute("INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,image_path,role,question_id,seen_at,quote) VALUES(?,'left',?,?,?,?,?,'student',?,?,?)",
-        params![msg.group,msg.sender,msg.kind,msg.fingerprint,msg.text,msg.image_path,qid,at,msg.quoted_json])?;
+    tx.prepare_cached(
+        "INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,image_path,role,question_id,seen_at,quote) VALUES(?,'left',?,?,?,?,?,'student',?,?,?)",
+    )?
+    .execute(params![msg.group, msg.sender, msg.kind, msg.fingerprint, msg.text, msg.image_path, qid, at, msg.quoted_json])?;
     Ok(tx.last_insert_rowid())
 }

@@ -83,7 +83,16 @@ pub(super) fn action(app: &mut Workbench, body: &Value, rt: &Runtime) -> Result<
             return Ok(result);
         }
         "retry" => {
-            tx.execute("UPDATE questions SET status=CASE WHEN answer IS NOT NULL THEN 'ANSWERED' WHEN kind IS NOT NULL THEN 'CLASSIFIED' ELSE 'READY' END, attempts=0,next_try_at=0,last_error=NULL,updated_at=? WHERE id=?",params![now,q])?;
+            // A click may already be awaiting readback. Retry only removes backoff
+            // for an active sender so its receipt can still advance this revision.
+            if row["status"] == "SENDING" {
+                tx.execute(
+                    "UPDATE questions SET attempts=0,next_try_at=0,last_error=NULL WHERE id=?",
+                    [q],
+                )?;
+            } else {
+                tx.execute("UPDATE questions SET status=CASE WHEN answer IS NOT NULL THEN 'ANSWERED' WHEN kind IS NOT NULL THEN 'CLASSIFIED' ELSE 'READY' END, attempts=0,next_try_at=0,last_error=NULL,updated_at=? WHERE id=?",params![now,q])?;
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO kv(key,value) VALUES(?,?)",
                 params![format!("deadline_from:{q}"), json!(now).to_string()],

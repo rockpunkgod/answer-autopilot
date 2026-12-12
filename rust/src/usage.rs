@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 const COUNTERS: [&str; 5] = ["prompt", "hit", "miss", "output", "reasoning"];
@@ -68,12 +69,34 @@ fn integer(value: &Value) -> Option<Value> {
     }
 }
 
+// Share only the open append handle across a burst of calls from one job.
+// No receipt bytes are buffered. Reopen after a gap, rotation or truncation.
+struct MonthlyWriter {
+    path: PathBuf,
+    file: File,
+    created: Option<SystemTime>,
+    len: u64,
+    opened: Instant,
+}
+
+impl MonthlyWriter {
+    fn current(&self, path: &std::path::Path) -> bool {
+        self.path == path
+            && self.opened.elapsed().as_secs() == 0
+            && self.created.is_some()
+            && path.metadata().is_ok_and(|m| {
+                m.len() == self.len && m.created().ok() == self.created
+            })
+    }
+}
+
 /// Clone a ticket-specific handle into nested jobs. A service-level handle
 /// records null ticket IDs, including after a ticket's workers have finished.
 #[derive(Clone)]
 pub struct Usage {
     data_dir: PathBuf,
     question_id: Option<i64>,
+    writer: Arc<Mutex<Option<MonthlyWriter>>>,
 }
 
 impl Usage {
@@ -81,6 +104,7 @@ impl Usage {
         Self {
             data_dir: data_dir.into(),
             question_id: None,
+            writer: Arc::default(),
         }
     }
 
@@ -88,6 +112,7 @@ impl Usage {
         Self {
             data_dir: self.data_dir.clone(),
             question_id: Some(question_id),
+            writer: self.writer.clone(),
         }
     }
 
@@ -122,12 +147,31 @@ impl Usage {
         };
         bytes.extend_from_slice(if cfg!(windows) { b"\r\n" } else { b"\n" });
         let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.data_dir.join(month))
-        {
-            let _ = file.write_all(&bytes);
+        let path = self.data_dir.join(month);
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !writer.as_ref().is_some_and(|w| w.current(&path)) {
+            *writer = None;
+            let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+                return;
+            };
+            let Ok(info) = file.metadata() else {
+                let _ = file.write_all(&bytes);
+                return;
+            };
+            *writer = Some(MonthlyWriter {
+                path,
+                file,
+                created: info.created().ok(),
+                len: info.len(),
+                opened: Instant::now(),
+            });
+        }
+        if let Some(w) = writer.as_mut() {
+            if w.file.write_all(&bytes).is_ok() {
+                w.len += bytes.len() as u64;
+            } else {
+                *writer = None;
+            }
         }
     }
 
@@ -178,24 +222,34 @@ impl Usage {
     }
 
     pub fn lines_at(&self, since: f64, now: f64) -> Vec<Value> {
+        let mut rows = Vec::new();
+        self.for_each_recent(since, now, |row| rows.push(row));
+        rows
+    }
+
+    fn for_each_recent(&self, since: f64, now: f64, mut visit: impl FnMut(Value)) {
         let mut months: Vec<_> = [since, now].into_iter().filter_map(month_file).collect();
         months.sort();
         months.dedup();
-        let mut rows = Vec::new();
+        let mut line = String::new();
         for month in months {
             let Ok(file) = File::open(self.data_dir.join(month)) else {
                 continue;
             };
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(file);
+            loop {
+                line.clear();
+                if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                    break;
+                }
                 if let Ok(row) = serde_json::from_str::<Value>(&line)
                     && row.is_object()
                     && row["at"].as_f64().unwrap_or(0.0) >= since
                 {
-                    rows.push(row);
+                    visit(row);
                 }
             }
         }
-        rows
     }
 
     pub fn summary(&self, hours: f64) -> Value {
@@ -204,7 +258,7 @@ impl Usage {
 
     pub fn summary_at(&self, hours: f64, now: f64) -> Value {
         let mut result = json!({});
-        for row in self.lines_at(now - hours * 3600.0, now) {
+        self.for_each_recent(now - hours * 3600.0, now, |row| {
             let provider = row["provider"].as_str().unwrap_or("");
             let purpose = row["purpose"]
                 .as_str()
@@ -217,7 +271,7 @@ impl Usage {
                     slot[key] = (slot[key].as_i64().unwrap_or(0) + n).into();
                 }
             }
-        }
+        });
         result
     }
 }

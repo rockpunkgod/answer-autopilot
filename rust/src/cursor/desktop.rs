@@ -221,6 +221,42 @@ impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
             enabled: state.enabled,
         })
     }
+    fn draft_digest(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let (frame, view) = self.desktop.current.as_ref()?;
+        if !view.composer.enabled || view.composer.blank {
+            return None;
+        }
+        let pixels = &frame.pixels;
+        let r = view.layout.composer;
+        let mut hash = Sha256::new();
+        hash.update((r.right - r.left).to_le_bytes());
+        hash.update((r.bottom - r.top).to_le_bytes());
+        for y in r.top..r.bottom {
+            let start = (y as usize * pixels.width + r.left as usize) * 3;
+            hash.update(pixels.rgb.get(start..start + (r.right - r.left) as usize * 3)?);
+        }
+        Some(format!("{:x}", hash.finalize()))
+    }
+    fn draft_text_matches(&self, body: &str) -> bool {
+        let Some((frame, view)) = self.desktop.current.as_ref() else {
+            return false;
+        };
+        // A scrolled draft can have the same visible tail as another message.
+        // Require a full reading between the toolbar and the send button.
+        let mut r = view.layout.composer;
+        let scale = (f64::from(view.layout.chat.top) / 100.0).clamp(1.0, 3.0);
+        r.top += (34.0 * scale).round() as i32;
+        r.bottom -= (38.0 * scale).round() as i32;
+        let Ok(image) = super::chat::frame_crop(&frame.pixels, r) else {
+            return false;
+        };
+        let Ok(mut ocr) = self.desktop.ocr.lock() else { return false };
+        let Ok(rows) = ocr.rows(&image, false, false) else { return false };
+        let visible = rows.into_iter().map(|(_, text, _)| text).collect::<String>();
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        !visible.is_empty() && compact(&visible) == compact(body)
+    }
     fn focus_editor(&mut self) -> Result<()> {
         self.desktop.focus_editor()
     }

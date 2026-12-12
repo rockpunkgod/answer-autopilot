@@ -209,6 +209,7 @@ fn requested_plan(binding: &Value, planned: &Value) -> Value {
             .collect::<Vec<_>>()
             .into();
     }
+    deduplicate_reading_tasks(&mut tasks);
     let kind = tasks.first().map_or(kind, |t| s(&t["type"]));
     let missing = truthy(&binding["requires_passage"]) && truthy(&binding["terms_without_source"]);
     json!({"needs_answer":true,"type":kind,"targets":targets,"tasks":tasks,
@@ -225,14 +226,23 @@ fn prior_tasks(q: &Value, tasks: &mut [Value]) -> Result<(), String> {
         if plan.is_object() {
             plan = plan["tasks"].take()
         }
-        previous.extend(
-            items(&plan)
+        let context: Value = serde_json::from_str(s(&h["context_plan"])).unwrap_or_default();
+        let catalog_ids = items(&context["catalog_ids"]);
+        for task in items(&plan).iter().filter(|t| is_objective(s(&t["type"]))) {
+            let page_ids: HashSet<_> = items(&task["images"])
                 .iter()
-                .filter(|t| is_objective(s(&t["type"])))
-                .cloned(),
-        );
+                .filter_map(|n| {
+                    let index = usize::try_from(n.as_u64()?.checked_sub(1)?).ok()?;
+                    catalog_ids.get(index)?.as_i64()
+                })
+                .collect();
+            previous.push((task.clone(), page_ids));
+        }
         if !truthy(&plan) && is_objective(s(&h["kind"])) {
-            previous.push(json!({"type":h["kind"],"targets":field(&h["targets"],"")}))
+            previous.push((
+                json!({"type":h["kind"],"targets":field(&h["targets"],"")}),
+                HashSet::new(),
+            ));
         }
     }
     for task in tasks {
@@ -240,8 +250,17 @@ fn prior_tasks(q: &Value, tasks: &mut [Value]) -> Result<(), String> {
         if ns.is_empty() || is_writing(s(&task["type"])) {
             continue;
         }
-        for old in &previous {
-            if ns.is_subset(&named(&field(&old["targets"], ""))?) {
+        let has_images = !items(&task["images"]).is_empty();
+        let page_ids: HashSet<_> = crate::brain::turns::selected(q, task)
+            .into_iter()
+            .filter_map(|p| p["id"].as_i64())
+            .collect();
+        // Numbers repeat across papers. Compare the message IDs because image
+        // numbers are local to each plan's catalogue.
+        for (old, old_page_ids) in &previous {
+            if (!has_images || !page_ids.is_disjoint(old_page_ids))
+                && ns.is_subset(&named(&field(&old["targets"], ""))?)
+            {
                 task["type"] = old["type"].clone();
                 break;
             }
@@ -249,6 +268,21 @@ fn prior_tasks(q: &Value, tasks: &mut [Value]) -> Result<(), String> {
     }
     Ok(())
 }
+
+fn deduplicate_reading_tasks(tasks: &mut Vec<Value>) {
+    let mut seen = Vec::new();
+    tasks.retain(|task| {
+        if task["type"] != "阅读理解" {
+            return true;
+        }
+        if seen.contains(task) {
+            return false;
+        }
+        seen.push(task.clone());
+        true
+    });
+}
+
 fn exclude_quoted(tasks: Vec<Value>, text: &str, quoted: &str) -> Result<Vec<Value>, String> {
     static POINT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new("这里|这个空|这句|这题|那里|上面|刚才|你说").unwrap());
@@ -757,6 +791,8 @@ impl Planner<'_> {
             sources = associate(&selected(&tasks));
             v["coverage"] = json!([]);
         }
+        // A repeated entry for one page must not satisfy the requested count.
+        deduplicate_reading_tasks(&mut tasks);
         let mut recovered_margin = false;
         if !batch(scope)
             && !pointed
@@ -863,5 +899,84 @@ mod requested_plan_tests {
         assert_eq!(plan["tasks"][0]["targets"], "retain");
         assert_eq!(plan["tasks"][1]["type"], "读后续写");
         assert_eq!(plan["tasks"][1]["targets"], "remain");
+    }
+}
+
+#[cfg(test)]
+mod task_scope_tests {
+    use super::*;
+
+    #[test]
+    fn fs_ticket_069_only_identical_reading_tasks_are_deduplicated() {
+        let first = json!({"type":"阅读理解", "material":"B篇", "targets":"25",
+            "images":[1], "focus":"比较选项", "request_ids":[80]});
+        let mut other_image = first.clone();
+        other_image["images"] = json!([2]);
+        let mut other_focus = first.clone();
+        other_focus["focus"] = "讲定位方法".into();
+        let mut other_request = first.clone();
+        other_request["request_ids"] = json!([81]);
+        let mut other_passage = first.clone();
+        other_passage["material"] = "C篇".into();
+        let essay = json!({"type":"应用文", "targets":"全部", "images":[3]});
+        let cloze = json!({"type":"完形填空", "targets":"25", "images":[1]});
+        let mut tasks = vec![
+            first.clone(),
+            other_image.clone(),
+            first.clone(),
+            other_focus.clone(),
+            other_request.clone(),
+            other_passage.clone(),
+            essay.clone(),
+            essay.clone(),
+            cloze.clone(),
+            cloze.clone(),
+        ];
+        deduplicate_reading_tasks(&mut tasks);
+        assert_eq!(
+            tasks,
+            vec![
+                first,
+                other_image,
+                other_focus,
+                other_request,
+                other_passage,
+                essay.clone(),
+                essay,
+                cloze.clone(),
+                cloze,
+            ]
+        );
+    }
+
+    #[test]
+    fn fs_ticket_070_text_followup_inherits_kind_from_the_same_photo() {
+        let q = json!({
+            "parts":[{"kind":"text","text":"第25题为什么？"}],
+            "image_catalog":[
+                {"image_number":1,"id":100},
+                {"image_number":2,"id":200},
+                {"image_number":3,"id":300}
+            ],
+            "history":[
+                {"plan":json!([{"type":"阅读理解","targets":"25","images":[2]}]).to_string(),
+                 "context_plan":json!({"catalog_ids":[99,100]}).to_string()},
+                {"plan":json!([{"type":"完形填空","targets":"25","images":[1]}]).to_string(),
+                 "context_plan":json!({"catalog_ids":[200]}).to_string()},
+                {"kind":"七选五","targets":"25"}
+            ]
+        });
+        let mut tasks = [
+            json!({"type":"其他英语问题","targets":"25","images":[1]}),
+            json!({"type":"其他英语问题","targets":"25","images":[2]}),
+            json!({"type":"阅读理解","targets":"25","images":[3]}),
+            json!({"type":"其他英语问题","targets":"25","images":[]}),
+            json!({"type":"应用文","targets":"25","images":[1]})
+        ];
+        prior_tasks(&q, &mut tasks).unwrap();
+        assert_eq!(
+            tasks.iter().map(|t| s(&t["type"])).collect::<Vec<_>>(),
+            ["阅读理解", "完形填空", "阅读理解", "七选五", "应用文"]
+        );
     }
 }

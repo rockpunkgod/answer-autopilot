@@ -54,7 +54,11 @@ pub fn schedule(
         LEFT JOIN kv review ON review.key='review:' || q.id LEFT JOIN kv retry ON retry.key='delivery_retry:' || q.id
         LEFT JOIN kv restart ON restart.key='deadline_from:' || q.id
         WHERE q.group_name IN ({marks}) AND ({OUTSTANDING}) ORDER BY (q.status='SENDING') DESC,q.id");
-    let mut st = db.prepare(&sql)?;
+    let mut st = db.prepare_cached(&sql)?;
+    let status_col = st.column_index("status")?;
+    let group_col = st.column_index("group_name")?;
+    let ack_state_col = st.column_index("ack_state")?;
+    let ack_at_col = st.column_index("ack_at")?;
     let names = st
         .column_names()
         .into_iter()
@@ -65,8 +69,10 @@ pub fn schedule(
     let mut sending = HashSet::new();
     while let Some(row) = rows.next()? {
         // An answer part-way sent holds its group even while it is under review.
-        if row.get::<_, String>("status")? == "SENDING" {
-            sending.insert(row.get::<_, String>("group_name")?);
+        let status: String = row.get(status_col)?;
+        let group: String = row.get(group_col)?;
+        if status == "SENDING" {
+            sending.insert(group.clone());
         }
         if let Some(raw) = row.get::<_, Option<String>>(fields)?
             && !raw.is_empty()
@@ -74,33 +80,12 @@ pub fn schedule(
         {
             continue;
         }
-        let mut obj = Map::new();
-        for (idx, k) in names[..fields].iter().enumerate() {
-            let value = match row.get_ref(idx)? {
-                ValueRef::Null => Value::Null,
-                ValueRef::Integer(n) => n.into(),
-                ValueRef::Real(n) => n.into(),
-                ValueRef::Text(_) => row.get::<_, String>(idx)?.into(),
-                ValueRef::Blob(_) => {
-                    return Err(rusqlite::Error::InvalidColumnType(
-                        idx,
-                        k.to_owned(),
-                        rusqlite::types::Type::Blob,
-                    ));
-                }
-            };
-            obj.insert(k.clone(), value);
-        }
-        let group = obj["group_name"]
-            .as_str()
-            .ok_or(rusqlite::Error::InvalidQuery)?
-            .to_owned();
-        let kind = if obj["ack_state"] == "DUE" && obj["status"] != "SENDING" {
+        let kind = if status != "SENDING" && row.get_ref(ack_state_col)? == ValueRef::Text(b"DUE") {
             "ack"
         } else {
             "answer"
         };
-        if obj["status"] != "SENDING" && kind == "answer" && sending.contains(&group) {
+        if status != "SENDING" && kind == "answer" && sending.contains(&group) {
             continue;
         }
         let mut due_at = saved["not_before"]
@@ -113,8 +98,8 @@ pub fn schedule(
             due_at = due_at.max(decode(&raw)?["retry_at"].as_f64().unwrap_or(0.0));
         }
         if kind == "answer"
-            && obj["status"] == "ANSWERED"
-            && let Some(ack) = obj["ack_at"].as_f64().filter(|t| *t != 0.0)
+            && status == "ANSWERED"
+            && let Some(ack) = row.get::<_, f64>(ack_at_col).ok().filter(|t| *t != 0.0)
         {
             due_at = due_at.max(ack + delay);
         }
@@ -125,6 +110,24 @@ pub fn schedule(
             .min(due_at);
         due.insert(group.clone(), earliest.into());
         if due_at <= now && !ready.contains_key(&group) {
+            // Only the first eligible job in each group needs its full text and plan.
+            let mut obj = Map::with_capacity(fields);
+            for (idx, k) in names[..fields].iter().enumerate() {
+                let value = match row.get_ref(idx)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(n) => n.into(),
+                    ValueRef::Real(n) => n.into(),
+                    ValueRef::Text(_) => row.get::<_, String>(idx)?.into(),
+                    ValueRef::Blob(_) => {
+                        return Err(rusqlite::Error::InvalidColumnType(
+                            idx,
+                            k.to_owned(),
+                            rusqlite::types::Type::Blob,
+                        ));
+                    }
+                };
+                obj.insert(k.clone(), value);
+            }
             // Both deadlines run from the ticket's start, or from a regeneration restart.
             let restart = match row.get::<_, Option<String>>(fields + 2)? {
                 Some(raw) if !raw.is_empty() => decode(&raw)?.as_f64().unwrap_or(0.0),
@@ -182,7 +185,7 @@ pub fn next_job(
     let ready = jobs(&tx, groups, now, delay, false)?;
     let mut s = state(&tx)?;
     let outstanding: HashSet<String> = tx
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT DISTINCT group_name FROM questions WHERE {OUTSTANDING}"
         ))?
         .query_map([], |r| r.get(0))?
