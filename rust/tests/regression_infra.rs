@@ -19,6 +19,71 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, fs, io};
 
+#[test]
+fn fs_infra_026_instance_locks_follow_the_physical_home_and_role() {
+    use answer_autopilot::service::single_instance;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("data home");
+    let other = root.path().join("other");
+    let alias = root.path().join("alias");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&other).unwrap();
+    let resolved = fs::canonicalize(&home).unwrap();
+    #[cfg(windows)]
+    {
+        use std::{os::windows::process::CommandExt, process::Command};
+        let status = Command::new("cmd")
+            .current_dir(root.path())
+            .env("AA_TEST_TARGET", &home)
+            .args(["/D", "/C"])
+            .raw_arg(r#"mklink /J alias "%AA_TEST_TARGET%""#)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "mklink /J failed: {status:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    assert_eq!(fs::canonicalize(&alias).unwrap(), resolved);
+
+    let service = single_instance("service", &home).unwrap().unwrap();
+    let worker = single_instance("worker", &alias).unwrap().unwrap();
+    for role in ["service", "worker"] {
+        for path in [&home, &resolved, &alias] {
+            assert!(single_instance(role, path).unwrap().is_none());
+        }
+        assert!(single_instance(role, &other).unwrap().is_some());
+        #[cfg(windows)]
+        {
+            // A pre-upgrade ops launch already used this canonical key.
+            use sha1::{Digest, Sha1};
+            use windows_sys::Win32::{
+                Foundation::CloseHandle,
+                System::Threading::{MUTEX_MODIFY_STATE, OpenMutexW},
+            };
+            let hash = format!(
+                "{:x}",
+                Sha1::digest(resolved.to_string_lossy().to_lowercase().as_bytes())
+            );
+            let key: Vec<_> = format!("Local\\AnswerAutopilot-{role}-{}\0", &hash[..12])
+                .encode_utf16()
+                .collect();
+            // SAFETY: key is NUL terminated and the successful open owns one handle.
+            let handle = unsafe { OpenMutexW(MUTEX_MODIFY_STATE, 0, key.as_ptr()) };
+            assert!(!handle.is_null(), "ops mutex is missing for {role}");
+            assert_ne!(unsafe { CloseHandle(handle) }, 0);
+        }
+    }
+    drop(service);
+    assert!(single_instance("service", &resolved).unwrap().is_some());
+    assert!(single_instance("worker", &home).unwrap().is_none());
+    drop(worker);
+    assert!(single_instance("worker", &resolved).unwrap().is_some());
+    #[cfg(windows)]
+    fs::remove_dir(&alias).unwrap();
+    assert!(home.is_dir());
+}
+
 /// AA-107. Exercise a real Windows junction, across volumes when the build
 /// directory and the OS temp directory are on different drives.
 #[cfg(all(windows, feature = "native-ocr"))]

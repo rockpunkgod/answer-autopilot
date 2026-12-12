@@ -135,4 +135,14 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8770/api/pause -Body '{"paused":
 | `COMPOSER_DRAFT_PRESERVED` / `MESSAGE_STILL_IN_COMPOSER` | `rust/src/cursor/delivery.rs` | 查 `delivery_pending:{id}` 与原群回读记录，避免覆盖人工草稿 |
 | `搜题结果不可信` / `搜题服务不可用` | `rust/src/worker/search_native/`、`service/keeper.rs` | 查 `zyb-search-check.json`、`search-service.log` 及进程是否误带代理变量 |
 | `工作进程意外退出` / 心跳超时 | `rust/src/service/supervisor.rs` | 查 `autopilot.log` 退出前日志与 `events` 表 |
+| 主服务异常退出或自动接管 | `rust/src/service/standby.rs` | 查 `autopilot.log` 的 standby 记录、旧 PID、exit 和新工作台 PID，再核对心跳及发送账本 |
+| 工作台访问中断 | `rust/src/service/listener.rs` | 查 local listener failed/restored，区分工作台重绑和答疑进程退出 |
 | `已读位置` / `可能漏收` | `rust/src/cursor/reader.rs`、`read_anchor.rs` | 对照群内原消息与工作台工单，必要时在群管理页执行“校准已读位置” |
+
+### 1.1.40 起的无人值守恢复
+
+通过 `/api/overview` 的 `service.pid` 确认当前主服务。接管后的主服务保留启动时的 `--standby` 命令行，按 PID 和父子关系区分。正常运行有一个主服务、一个受管工作进程和一个阻塞等候的备用进程。备用退出只补备用。工作进程孤立时自行退出，恢复后按原发送账本及回读规则续办，暂停状态和群设置保持原值。
+
+需要停机时使用工作台停止服务或标准运维命令。仅结束主服务进程会触发接管。确认升级及回滚通过数据目录的 `service-update.lock` 互斥，持有文件锁期间备用不接管。该文件可以保留在磁盘上，是否持锁以操作系统为准。正常更新失败仍由 ops 自动回滚。常规回退保留最新数据库。
+
+如果整组应用进程一起被终止，当前会话内没有剩余进程可以接管。重新打开已安装程序，核对主服务、工作进程新心跳和发送账本。未添加计划任务，未更改登录启动设置。历史故障的原因仍需凭原始退出证据确认。

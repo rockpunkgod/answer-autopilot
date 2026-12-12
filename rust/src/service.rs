@@ -4,6 +4,7 @@ pub(crate) mod health;
 mod host;
 mod integrations;
 pub mod keeper;
+mod listener;
 pub mod log;
 pub mod mail;
 mod phone;
@@ -12,6 +13,7 @@ pub mod question_review;
 #[cfg(windows)]
 pub mod screen;
 pub use integrations::{Production, bundle_dir};
+mod standby;
 mod supervisor;
 
 use crate::{
@@ -74,6 +76,10 @@ impl Drop for InstanceGuard {
 pub struct InstanceGuard(std::fs::File);
 
 pub fn single_instance(role: &str, home: &Path) -> Result<Option<InstanceGuard>, String> {
+    // ops passes a canonical Windows path, while shortcuts and explicit homes
+    // can reach the same database through a regular path or a junction. All
+    // entry points create home before claiming the service or worker lock.
+    let home = home.canonicalize().map_err(|e| e.to_string())?;
     let path = home.components().collect::<std::path::PathBuf>();
     let hash = format!(
         "{:x}",
@@ -126,7 +132,13 @@ fn service_alive(client: &reqwest::blocking::Client, port: u16) -> bool {
     client
         .get(format!("http://127.0.0.1:{port}/api/overview"))
         .send()
-        .is_ok_and(|r| r.status().as_u16() == 200)
+        .is_ok_and(|r| r.status().as_u16() == 200 && r.bytes().is_ok_and(|b| is_overview(&b)))
+}
+fn is_overview(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| {
+        v["service"]["pid"].as_u64().is_some_and(|pid| pid > 0)
+            && v["service"]["worker_alive"].is_boolean()
+    })
 }
 pub fn open(home: &Path, executable: &Path, background: bool) -> Result<i32, String> {
     std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
@@ -138,12 +150,18 @@ pub fn open(home: &Path, executable: &Path, background: bool) -> Result<i32, Str
         .build()
         .map_err(|e| e.to_string())?;
     if !service_alive(&client, port) {
-        supervisor::command(executable, home, "service", true)
+        let mut launched = supervisor::command(executable, home, "service", true)
             .spawn()
             .map_err(|e| e.to_string())?;
-        for _ in 0..60 {
-            if service_alive(&client, port) {
-                break;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !service_alive(&client, port) {
+            if let Some(status) = launched.try_wait().map_err(|e| e.to_string())?
+                && !status.success()
+            {
+                return Err(format!("后台服务未能启动（{status}）"));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("等待后台服务启动超时".into());
             }
             thread::sleep(Duration::from_millis(500));
         }
@@ -284,26 +302,77 @@ pub fn run_with_phone_bind(
     integrations: Arc<dyn Integrations>,
     phone_bind: std::net::Ipv4Addr,
 ) -> Result<i32, String> {
+    serve(home, executable, bundle, integrations, phone_bind, None)
+}
+
+/// The standby is another copy of this application with a private pipe.
+/// It cannot take over before the original service releases its instance.
+pub fn run_standby(
+    home: &Path,
+    executable: &Path,
+    bundle: &Path,
+    integrations: Arc<dyn Integrations>,
+    phone_bind: std::net::Ipv4Addr,
+) -> Result<i32, String> {
+    let Some(recovery) = standby::wait(home).map_err(|e| e.to_string())? else {
+        return Ok(0);
+    };
+    serve(home, executable, bundle, integrations, phone_bind, Some(recovery))
+}
+
+fn serve(
+    home: &Path,
+    executable: &Path,
+    bundle: &Path,
+    integrations: Arc<dyn Integrations>,
+    phone_bind: std::net::Ipv4Addr,
+    recovery: Option<standby::Recovery>,
+) -> Result<i32, String> {
     std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    // A normal desktop launch cannot race an update. The ops launcher
+    // already owns this lock for its replacement (or rollback) process.
+    let startup = if recovery.is_none() && std::env::var_os("AA_OPS_LAUNCH").is_none() {
+        Some(standby::recovery_lock(home).map_err(|e| e.to_string())?
+            .ok_or("服务正在更新或恢复")?)
+    } else {
+        None
+    };
+    // Acquire locks in the same order as takeover. A competing manual
+    // launch must not claim the service mutex and then lose the update lock.
     let Some(_guard) = single_instance("service", home)? else {
         return Ok(0);
     };
+    let control = Arc::new(Control::default());
+    let log = Arc::new(log::Log::new(home));
+    let delay = if let Some(r) = &recovery {
+        thread::sleep(Duration::from_secs(u64::from(r.delay)));
+        (r.delay * 2).min(60)
+    } else {
+        2
+    };
     let settings = Settings::load(home);
     let port = port(&settings)?;
+    let ensure_standby = || {
+        control.standby.lock().unwrap().ensure(executable, home, delay, &log);
+    };
+    // A cold start must first prove it can serve. During a takeover,
+    // preserve retries even if the port or database is briefly unavailable.
+    if recovery.is_some() {
+        ensure_standby();
+    }
     let mut listener = None;
     for i in 0..30 {
         match Server::http(("127.0.0.1", port)) {
             Ok(s) => {
-                listener = Some(Arc::new(s));
+                listener = Some(s);
                 break;
             }
             Err(_) if i == 29 => return Ok(1),
             Err(_) => thread::sleep(Duration::from_secs(2)),
         }
     }
-    let server = listener.ok_or("工作台监听失败")?;
+    let server = Arc::new(Mutex::new(Some(listener.ok_or("工作台监听失败")?)));
     let shared = Arc::new(Shared::default());
-    let control = Arc::new(Control::default());
     let started = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
     // Each request worker owns its SQLite connections; a slow provider or desktop call leaves the UI available.
     let mut sessions = Vec::new();
@@ -320,8 +389,7 @@ pub fn run_with_phone_bind(
     let db = rusqlite::Connection::open(home.join("autopilot.db")).map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
-    let log = Arc::new(log::Log::new(home));
-    let supervisor = supervisor::start(executable, home, &control, Arc::clone(&log))?;
+    let mut supervisor = supervisor::start(executable, home, &control, Arc::clone(&log))?;
     let mut threads = Vec::new();
     let served = (|| {
         threads.extend(integrations.start(&settings, Arc::clone(&control))?);
@@ -340,10 +408,17 @@ pub fn run_with_phone_bind(
             "MainThread",
             &format!("service: UI on http://127.0.0.1:{port}/"),
         );
+        if let Some(r) = &recovery {
+            let message = format!("{}，备用进程已接管", r.reason);
+            log.write("WARNING", "standby", &message);
+            let _ = supervisor::event(&db, "WARNING", &message);
+        }
         supervisor::event(&db, "INFO", "后台服务已启动").map_err(|e| e.to_string())?;
+        ensure_standby();
         for mut session in sessions {
             let signal = Arc::clone(&control);
             let server = Arc::clone(&server);
+            let log = Arc::clone(&log);
             let shared = Arc::clone(&shared);
             let mut host = integrations.host();
             let exe = executable.to_owned();
@@ -351,27 +426,40 @@ pub fn run_with_phone_bind(
                 .name("workbench-http".into())
                 .spawn(move || {
                     while !signal.stopping() {
-                        match server.recv_timeout(Duration::from_millis(200)) {
-                            Ok(Some(request)) => session.respond(
+                        if let Some(request) = listener::receive(
+                            &server,
+                            &signal,
+                            &log,
+                            |s| s.recv_timeout(Duration::from_millis(200)),
+                            || Server::http(("127.0.0.1", port)).ok(),
+                        ) {
+                            session.respond(
                                 request,
                                 &shared,
                                 &signal,
                                 &exe,
                                 host.as_mut(),
                                 false,
-                            ),
-                            Ok(None) => {}
-                            Err(_) => {
-                                signal.stop();
-                                break;
-                            }
+                            );
                         }
                     }
                 })
                 .map_err(|e| e.to_string())?;
             threads.push(t);
         }
-        while !control.wait_for_stop(Duration::from_secs(60)) {}
+        drop(startup);
+        drop(recovery);
+        while !control.wait_for_stop(Duration::from_secs(5)) {
+            ensure_standby();
+            if supervisor.is_finished() {
+                control.supervisor_lost();
+                log.write("ERROR", "supervisor", "supervisor exited, restarting");
+                if let Ok(next) = supervisor::start(executable, home, &control, Arc::clone(&log)) {
+                    let _ = std::mem::replace(&mut supervisor, next).join();
+                    let _ = supervisor::event(&db, "ERROR", "工作进程看护线程已恢复");
+                }
+            }
+        }
         Ok::<_, String>(())
     })();
     control.stop();
@@ -381,4 +469,17 @@ pub fn run_with_phone_bind(
     }
     supervisor::event(&db, "INFO", "后台服务已停止").map_err(|e| e.to_string())?;
     served.map(|_| 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_infra_031_launch_requires_a_workbench_response() {
+        assert!(!is_overview(b"<html>OK</html>"));
+        assert!(!is_overview(br#"{"service":{}}"#));
+        assert!(!is_overview(br#"{"service":{"pid":0,"worker_alive":true}}"#));
+        assert!(is_overview(br#"{"service":{"pid":123,"worker_alive":false}}"#));
+    }
 }

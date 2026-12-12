@@ -2417,6 +2417,78 @@
       "historical_ref": "AA-108，关联 FS-VISION-GAP-001"
     },
     {
+      "case_id": "FS-INFRA-025",
+      "domain": "infrastructure",
+      "title": "本机监听失败时关闭旧端口并重试，保留答疑",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::listener::tests::fs_infra_025_local_listener_rebind_keeps_worker_running",
+      "historical_ref": "AA-109，关联 FS-INFRA-GAP-003，原始终止原因待查"
+    },
+    {
+      "case_id": "FS-INFRA-026",
+      "domain": "infrastructure",
+      "title": "同一目录的普通路径、规范路径和目录联接共用角色锁",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_026_instance_locks_follow_the_physical_home_and_role",
+      "historical_ref": "AA-109，关联 FS-INFRA-GAP-003，原始终止原因待查"
+    },
+    {
+      "case_id": "FS-INFRA-027",
+      "domain": "infrastructure",
+      "title": "受管工作进程在主服务消失时退出并释放占用",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::supervisor::tests::fs_infra_027_supervised_worker_exits_on_pipe_close",
+      "historical_ref": "AA-109，关联 FS-INFRA-GAP-003，原始终止原因待查"
+    },
+    {
+      "case_id": "FS-INFRA-028",
+      "domain": "infrastructure",
+      "title": "备用进程区分主动停止和主服务异常，维护期间不得接管",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::standby::tests::fs_infra_028_standby_distinguishes_explicit_stop_and_maintenance_from_owner_loss",
+      "historical_ref": "AA-109，关联 FS-INFRA-GAP-003，原始终止原因待查"
+    },
+    {
+      "case_id": "FS-INFRA-029",
+      "domain": "infrastructure",
+      "title": "工作进程必须写出新心跳才能通过启动健康检查",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::supervisor::tests::fs_infra_029_health_requires_worker_heartbeat_after_spawn",
+      "historical_ref": "AA-109，关联 FS-INFRA-GAP-003，原始终止原因待查"
+    },
+    {
+      "case_id": "FS-INFRA-030",
+      "domain": "infrastructure",
+      "title": "手机监听接收错误后释放旧监听并重新核对配置",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::phone::tests::fs_infra_030_remote_listener_reopens_only_when_wanted_after_failure",
+      "historical_ref": "AA-109，关联 FS-INFRA-GAP-003，原始终止原因待查"
+    },
+    {
+      "case_id": "FS-INFRA-031",
+      "domain": "infrastructure",
+      "title": "启动时其他程序的 HTTP 200 响应不能冒充工作台",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::tests::fs_infra_031_launch_requires_a_workbench_response",
+      "historical_ref": "AA-109，关联 FS-INFRA-GAP-003，原始终止原因待查"
+    },
+    {
+      "case_id": "FS-INFRA-032",
+      "domain": "infrastructure",
+      "title": "工作进程看护线程退出后清除过期健康状态，允许重新启动看护",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::supervisor::tests::fs_infra_032_lost_supervisor_clears_health_until_next_heartbeat",
+      "historical_ref": "AA-109，看护退出后不能沿用旧工作进程的存活状态"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

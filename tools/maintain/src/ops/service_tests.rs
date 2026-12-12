@@ -44,6 +44,47 @@ fn setup_update(root: &Path, port: u16) -> Result<Update> {
     })
 }
 #[test]
+fn confirmed_update_and_rollback_share_the_service_lock() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut a = setup_update(root.path(), 0)?;
+    let path = a.home.join("service-update.lock");
+    let mut rollback = recovery::Rollback {
+        backup_dir: root.path().join("missing"),
+        home: a.home.clone(),
+        install_dir: a.install_dir.clone(),
+        port: 0,
+        restore_db: None,
+        disaster_restore_auth: None,
+        acknowledge_irreversible_external_sends: false,
+        confirm_rollback: false,
+    };
+    a.confirm_deploy = false;
+    assert_eq!(update(&a)?.1["dry_run"], true);
+    let missing_source = recovery::rollback(&rollback).unwrap_err().to_string();
+    assert!(missing_source.contains("回滚源缺少正式清单"));
+    assert!(!path.exists());
+
+    let held = deployment_guard(&a.home, true)?.unwrap();
+    assert!(path.is_file());
+    assert_eq!(update(&a)?.1["dry_run"], true);
+    a.confirm_deploy = true;
+    rollback.confirm_rollback = true;
+    for err in [
+        update(&a).unwrap_err(),
+        recovery::rollback(&rollback).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("服务更新或回滚正在进行"), "{err}");
+    }
+    assert!(!a.backup_root.exists());
+    drop(held);
+    assert_eq!(
+        recovery::rollback(&rollback).unwrap_err().to_string(),
+        missing_source
+    );
+    assert!(deployment_guard(&a.home, true)?.is_some());
+    Ok(())
+}
+#[test]
 fn handoff_compares_receipt_contents_groups_and_configuration_to_backup() -> Result<()> {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
@@ -97,7 +138,8 @@ fn late_work_resumes_original_worker_without_stopping_it() -> Result<()> {
     let root = tempfile::tempdir()?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let a = setup_update(root.path(), listener.local_addr()?.port())?;
-    let db = a.home.join("autopilot.db");
+    let home = a.home.clone();
+    let db = home.join("autopilot.db");
     listener.set_nonblocking(true)?;
     let server = thread::spawn(move || -> Result<Vec<String>> {
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -141,6 +183,11 @@ fn late_work_resumes_original_worker_without_stopping_it() -> Result<()> {
             let mut body = vec![0; size];
             input.read_exact(&mut body)?;
             let doc = if path == "/api/pause" {
+                // Both the initial pause and error recovery must still be fenced.
+                assert!(matches!(
+                    fs::File::open(home.join("service-update.lock"))?.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
                 paused = serde_json::from_slice::<Value>(&body)?["paused"] == true;
                 if paused {
                     rusqlite::Connection::open(&db)?.execute_batch(
@@ -196,6 +243,7 @@ fn invalid_new_binary_is_quarantined_and_old_install_is_restored() -> Result<()>
     let a = setup_update(root.path(), listener.local_addr()?.port())?;
     drop(listener);
     let result = update(&a)?;
+    assert!(deployment_guard(&a.home, true)?.is_some());
     assert_eq!(result.0, 1);
     assert_eq!(result.1["rolled_back"], true);
     assert_eq!(fs::read(a.install_dir.join("AnswerAutopilot.exe"))?, b"v1");

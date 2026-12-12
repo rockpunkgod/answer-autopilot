@@ -318,6 +318,7 @@ fn manifest(dir: &Path) -> Result<Value> {
     }
 }
 pub(super) fn rollback(a: &Rollback) -> Result<Value> {
+    let _deployment = service::deployment_guard(&a.home, a.confirm_rollback)?;
     let src = package::backup_install(&a.backup_dir);
     let cur = manifest(&a.install_dir)?;
     let target = package::rollback_identity(&src)?;

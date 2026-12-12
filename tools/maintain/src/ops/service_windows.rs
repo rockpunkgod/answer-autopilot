@@ -67,6 +67,7 @@ fn environment(home: &Path) -> Vec<u16> {
             let k = k.to_string_lossy();
             ![
                 "answer_autopilot_home",
+                "aa_ops_launch",
                 "http_proxy",
                 "https_proxy",
                 "all_proxy",
@@ -77,6 +78,7 @@ fn environment(home: &Path) -> Vec<u16> {
         })
         .collect();
     vars.push(("ANSWER_AUTOPILOT_HOME".into(), home.as_os_str().into()));
+    vars.push(("AA_OPS_LAUNCH".into(), "1".into()));
     vars.sort_by_cached_key(|(k, _)| k.to_string_lossy().to_uppercase());
     let mut block = vec![];
     for (k, v) in vars {

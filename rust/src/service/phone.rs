@@ -22,6 +22,11 @@ struct Listener {
     closed: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
 }
+impl Listener {
+    fn needs_reset(&self, wanted: bool, port: u16) -> bool {
+        !wanted || self.port != port || self.closed.load(Ordering::Acquire)
+    }
+}
 impl Drop for Listener {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
@@ -73,16 +78,18 @@ pub(super) fn start(
                     .and_then(|n| u16::try_from(n).ok())
                     .unwrap_or(0);
                 let wanted = truthy(&cfg.values["remote_enabled"]) && port != 0;
-                if active.as_ref().is_some_and(|s| !wanted || s.port != port) {
+                if let Some(current) = &active
+                    && current.needs_reset(wanted, port)
+                {
+                    let notice = if !wanted {
+                        ("INFO", "手机访问已关闭")
+                    } else if current.port != port {
+                        ("INFO", "手机访问端口已更换")
+                    } else {
+                        ("WARN", "手机访问监听中断，正在恢复")
+                    };
                     drop(active.take());
-                    record(
-                        "INFO",
-                        if wanted {
-                            "手机访问端口已更换"
-                        } else {
-                            "手机访问已关闭"
-                        },
-                    );
+                    record(notice.0, notice.1);
                 }
                 if !wanted || active.is_some() {
                     continue;
@@ -136,7 +143,10 @@ pub(super) fn start(
                                                 true,
                                             ),
                                             Ok(None) => {}
-                                            Err(_) => break,
+                                            Err(_) => {
+                                                closed.store(true, Ordering::Release);
+                                                break;
+                                            }
                                         }
                                     }
                                 })
@@ -166,4 +176,25 @@ pub(super) fn start(
             }
         })
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_infra_030_remote_listener_reopens_only_when_wanted_after_failure() {
+        let active = Listener {
+            port: 8771,
+            closed: Arc::new(AtomicBool::new(false)),
+            workers: Vec::new(),
+        };
+        assert!(!active.needs_reset(true, 8771));
+        assert!(active.needs_reset(false, 8771));
+        assert!(active.needs_reset(true, 8772));
+        let receiver = active.closed.clone();
+        receiver.store(true, Ordering::Release);
+        assert!(active.needs_reset(true, 8771));
+        assert!(active.needs_reset(false, 8771));
+    }
 }

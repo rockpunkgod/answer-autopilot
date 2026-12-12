@@ -18,10 +18,45 @@ struct State {
 
 #[derive(Default)]
 pub struct Control {
+    pub(super) standby: Mutex<super::standby::Standby>,
     inner: Mutex<State>,
     wake: Condvar,
 }
 impl Control {
+    /// Only the supervised worker calls this. The service owns the write end
+    /// of stdin for this generation, so even abrupt service exit wakes us.
+    pub fn watch_supervisor() -> Result<(), String> {
+        let input = std::io::stdin();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::INVALID_HANDLE_VALUE,
+                Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+            };
+            // A hidden process need not have a console. Check the redirected
+            // handle explicitly instead of treating a missing stdin as a pipe.
+            let raw = input.as_raw_handle();
+            if raw.is_null()
+                || raw == INVALID_HANDLE_VALUE
+                // SAFETY: input keeps the borrowed standard handle alive.
+                || unsafe { GetFileType(raw) } != FILE_TYPE_PIPE
+            {
+                return Err("工作进程缺少后台服务的监控管道".into());
+            }
+        }
+        thread::Builder::new()
+            .name("supervisor-pipe".into())
+            .spawn(move || {
+                // EOF or a permanent read error means our supervisor is gone.
+                // Exit only this worker, releasing its own instance lock.
+                let _ = std::io::copy(&mut input.lock(), &mut std::io::sink());
+                std::process::exit(0);
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     pub fn stopping(&self) -> bool {
         self.inner.lock().unwrap().stop
     }
@@ -41,6 +76,13 @@ impl Control {
             .0
             .stop
     }
+    pub(super) fn supervisor_lost(&self) {
+        let mut state = self.inner.lock().unwrap();
+        if state.child_alive {
+            state.restarts = state.restarts.saturating_add(1);
+            state.child_alive = false;
+        }
+    }
     pub(crate) fn worker(&self) -> (bool, u32) {
         let s = self.inner.lock().unwrap();
         (s.child_alive, s.restarts)
@@ -59,6 +101,7 @@ pub(crate) fn command(executable: &Path, home: &Path, verb: &str, own_group: boo
     let mut cmd = Command::new(executable);
     cmd.arg(verb)
         .env("ANSWER_AUTOPILOT_HOME", home)
+        .env_remove("AA_OPS_LAUNCH")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -98,6 +141,16 @@ fn kill_owned(child: &mut Child) {
         let _ = child.wait();
     }
 }
+fn heartbeat_stamp(home: &Path) -> Option<SystemTime> {
+    std::fs::metadata(home.join("heartbeat"))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+fn fresh_heartbeat(before: Option<SystemTime>, after: Option<SystemTime>) -> bool {
+    after.is_some() && after != before
+}
+
 pub(crate) fn start(
     executable: &Path,
     home: &Path,
@@ -122,7 +175,14 @@ pub(crate) fn start(
             while !control.stopping() {
                 let since = Instant::now();
                 log.write("INFO", "supervisor", "service: starting worker");
-                let mut child = match command(&executable, &home, "run", false).spawn() {
+                // Retain Child::stdin while polling with try_wait. Closing it
+                // is the lifetime signal for this run, not a service CLI flag.
+                let initial = heartbeat_stamp(&home);
+                let mut child = match command(&executable, &home, "run", false)
+                    .arg("--supervised")
+                    .stdin(Stdio::piped())
+                    .spawn()
+                {
                     Ok(c) => c,
                     Err(e) => {
                         log.write(
@@ -135,7 +195,7 @@ pub(crate) fn start(
                         continue;
                     }
                 };
-                control.inner.lock().unwrap().child_alive = true;
+                let mut ready = false;
                 let trouble = loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {
@@ -153,7 +213,18 @@ pub(crate) fn start(
                             break Some(format!("工作进程状态读取失败，已自动重启：{e}"));
                         }
                     }
-                    let requested = control.wait_for_restart(Duration::from_secs(5));
+                    // A process handle alone can belong to a worker still opening
+                    // SQLite or about to lose the worker mutex. Require its first tick.
+                    if !ready && fresh_heartbeat(initial, heartbeat_stamp(&home)) {
+                        ready = true;
+                        control.inner.lock().unwrap().child_alive = true;
+                    }
+                    let interval = if ready || since.elapsed() > Duration::from_secs(30) {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(200)
+                    };
+                    let requested = control.wait_for_restart(interval);
                     if control.stopping() {
                         kill_owned(&mut child);
                         control.inner.lock().unwrap().child_alive = false;
@@ -165,10 +236,9 @@ pub(crate) fn start(
                         backoff = 0;
                         break None;
                     }
-                    let age = std::fs::metadata(home.join("heartbeat"))
-                        .and_then(|m| m.modified())
+                    let age = heartbeat_stamp(&home)
                         .map(|t| SystemTime::now().duration_since(t).unwrap_or_default())
-                        .unwrap_or_else(|_| since.elapsed());
+                        .unwrap_or_else(|| since.elapsed());
                     if since.elapsed().as_secs_f64() > 120. && age.as_secs_f64() > 600. {
                         log.write(
                             "ERROR",
@@ -224,4 +294,86 @@ pub(crate) fn start(
             }
         })
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, fs, io::Write};
+
+    #[test]
+    fn fs_infra_032_lost_supervisor_clears_health_until_next_heartbeat() {
+        let control = Control::default();
+        control.inner.lock().unwrap().child_alive = true;
+        control.supervisor_lost();
+        control.supervisor_lost();
+        assert_eq!(control.worker(), (false, 1));
+        assert!(!control.stopping());
+    }
+
+    #[test]
+    fn fs_infra_029_health_requires_worker_heartbeat_after_spawn() {
+        let old = SystemTime::now();
+        assert!(!fresh_heartbeat(None, None));
+        assert!(!fresh_heartbeat(Some(old), None));
+        assert!(!fresh_heartbeat(Some(old), Some(old)));
+        assert!(fresh_heartbeat(None, Some(old)));
+        assert!(fresh_heartbeat(
+            Some(old),
+            Some(old + Duration::from_secs(1))
+        ));
+    }
+
+    #[test]
+    fn fs_infra_027_supervised_worker_exits_on_pipe_close() {
+        const TEST: &str =
+            "service::supervisor::tests::fs_infra_027_supervised_worker_exits_on_pipe_close";
+        const PROBE: &str = "AA_TEST_SUPERVISOR_PIPE";
+        if env::var(PROBE).as_deref() == Ok("child") && env::args().any(|a| a == TEST) {
+            // No service, model, database or real worker is started here.
+            Control::watch_supervisor().unwrap();
+            let home = env::var_os("ANSWER_AUTOPILOT_HOME").unwrap();
+            fs::File::create_new(Path::new(&home).join("ready")).unwrap();
+            thread::sleep(Duration::from_secs(30));
+            panic!("child did not exit after its supervisor disappeared");
+        }
+        struct Probe(Child);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                kill_owned(&mut self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        // Use the production hidden-console flags and an isolated child test.
+        let mut probe = Probe(
+            command(&env::current_exe().unwrap(), dir.path(), "--exact", false)
+                .arg(TEST)
+                .env(PROBE, "child")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let child = &mut probe.0;
+        let start = Instant::now();
+        while !ready.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "child failed to start");
+            assert!(start.elapsed() < Duration::from_secs(10), "startup timeout");
+            thread::sleep(Duration::from_millis(20));
+        }
+        child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(child.try_wait().unwrap().is_none(), "live supervisor lost");
+        drop(child.stdin.take());
+        let closed = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "unexpected child status: {status}");
+                break;
+            }
+            assert!(closed.elapsed() < Duration::from_secs(5), "orphan worker");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

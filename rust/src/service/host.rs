@@ -251,11 +251,27 @@ impl Host for SystemHost<'_> {
                 Ok(json!({"ok":true}))
             }
             HostOperation::StopService => {
+                self.control
+                    .standby
+                    .lock()
+                    .unwrap()
+                    .disarm()
+                    .map_err(fail)?;
+                super::log::Log::new(&s.home).write(
+                    "INFO",
+                    "standby",
+                    "explicit service stop requested",
+                );
                 let c = Arc::clone(self.control);
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(500));
-                    c.stop();
-                });
+                if thread::Builder::new()
+                    .spawn(move || {
+                        thread::sleep(Duration::from_millis(500));
+                        c.stop();
+                    })
+                    .is_err()
+                {
+                    self.control.stop();
+                }
                 Ok(json!({"ok":true}))
             }
             _ => self.upstream.execute(op, s, db, body),

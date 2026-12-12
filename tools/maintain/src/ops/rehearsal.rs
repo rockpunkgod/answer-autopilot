@@ -234,7 +234,9 @@ mod tests {
             acknowledge_irreversible_external_sends: false,
             confirm_rollback: true,
         };
-        ensure!(recovery::rollback(&args).is_err());
+        fs::create_dir(&args.home)?;
+        let err = recovery::rollback(&args).unwrap_err();
+        ensure!(err.to_string().contains("回滚源缺少正式清单"), "{err}");
         assert_eq!(fs::read(install.join("existing.txt"))?, b"retain");
         let source = r.join("fixture.rs");
         fs::write(

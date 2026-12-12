@@ -73,6 +73,15 @@ fn run() -> Result<i32, String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     match env::args().nth(1).as_deref() {
         Some("open" | "--background") => service::open(&home, &exe, true),
+        Some("service") if env::args().nth(2).as_deref() == Some("--standby") => {
+            service::run_standby(
+                &home,
+                &exe,
+                &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../helpdesk/autopilot"),
+                Arc::new(Offline),
+                std::net::Ipv4Addr::LOCALHOST,
+            )
+        }
         Some("service") => service::run_with_phone_bind(
             &home,
             &exe,
@@ -80,7 +89,12 @@ fn run() -> Result<i32, String> {
             Arc::new(Offline),
             std::net::Ipv4Addr::LOCALHOST,
         ),
-        Some("run") => work(&home),
+        Some("run") => {
+            if env::args().nth(2).as_deref() == Some("--supervised") {
+                Control::watch_supervisor()?;
+            }
+            work(&home)
+        }
         _ => Err("expected open --background, service, or run".into()),
     }
 }

@@ -32,7 +32,8 @@ flowchart LR
 
 ## 2. 进程与运行目录契约
 
-- **双进程单实例**：`AnswerAutopilot.exe service`（Web 工作台默认 `127.0.0.1:8770` + Supervisor 看护 + Keeper 外部服务看护 + 邮件通知 + 可选 LAN 8771）监督 `AnswerAutopilot.exe run`（窗口调度 + 线程池模型流水线）。两者通过基于数据目录路径 SHA-1 的命名互斥锁（`service::single_instance`）保证单实例。
+- **主服务、工作进程与备用进程**　工作台主服务负责 Web、Supervisor、Keeper、邮件与可选手机访问。Supervisor 通过专用管道管理一个 `run --supervised`，以本轮写入的心跳确认启动。主服务与工作进程按数据目录的规范路径和角色分别互斥。工作台或手机监听失败只重建相应监听。
+- **异常接管**　主服务另启动一个同会话的 `service --standby`。等待期间阻塞读专用管道，不轮询数据库。主动停止先通知备用退出。异常断管时备用进程尝试取得维护锁及服务互斥，再接管主服务、复用原工作进程恢复流程并建立新的备用进程。原受管工作进程因管道关闭退出。接管退避从 2 秒倍增，最多 60 秒，稳定 5 分钟后重置。主服务每 5 秒检查备用进程是否需要补建。无额外 Windows 计划任务或系统服务。
 - **程序目录与数据目录分离**：
   - 安装目录：`%LOCALAPPDATA%\Programs\AnswerAutopilot\`（含 `AnswerAutopilot.exe`、`BUILD.txt`、`opencv_world4130.dll` 及 `_internal/` 只读资源与 ONNX 模型）。
   - 数据目录：优先 `ANSWER_AUTOPILOT_HOME`，默认 `%LOCALAPPDATA%\AnswerAutopilot\`（含 `config.json`、`autopilot.db`、`*.key`、`usage-YYYY-MM.jsonl`、`autopilot.log`、`heartbeat`、`thumbs/`、`paper-bank.db`）。

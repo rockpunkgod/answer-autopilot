@@ -54,6 +54,10 @@ fn show(value: &Value) -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(all(windows, feature = "native-ocr"))]
+    if args == ["run", "--supervised"] {
+        answer_autopilot::service::Control::watch_supervisor()?;
+    }
     let help: Value = serde_json::from_str(include_str!("../resources/cli.json"))?;
     if let Some(position) = args.iter().position(|s| s == "--help" || s == "-h") {
         let topic = if position == 0 { "" } else { &args[0] };
@@ -117,6 +121,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             if code!=0{std::process::exit(code)}
             Ok(())
         }
+        Some("service") if args == ["service", "--standby"] => {
+            use answer_autopilot::service;
+            let exe = env::current_exe()?;
+            let code = service::run_standby(&home, &exe, &service::bundle_dir(&exe),
+                std::sync::Arc::new(service::Production), Ipv4Addr::UNSPECIFIED)?;
+            if code != 0 { std::process::exit(code); }
+            Ok(())
+        }
         Some("service") if args.len()==1 => {
             use answer_autopilot::service;
             let exe=env::current_exe()?;
@@ -125,7 +137,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         #[cfg(all(windows, feature="native-ocr"))]
-        Some("run") if args.len() == 1 || args == ["run", "--quiet"] => {
+        Some("run") if args.len() == 1 || args == ["run", "--quiet"] || args == ["run", "--supervised"] => {
             use answer_autopilot::{cursor::kernel, service, worker::{pool::Pool, routed}};
             let Some(_guard) = service::single_instance("worker", &home)? else {
                 return Ok(());

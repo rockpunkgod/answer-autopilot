@@ -151,6 +151,7 @@ fn launch(exe: &Path, home: &Path, install: &Path) -> Result<ServiceProcess> {
     cmd.arg("service")
         .current_dir(install)
         .env("ANSWER_AUTOPILOT_HOME", home.canonicalize()?)
+        .env("AA_OPS_LAUNCH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -176,6 +177,25 @@ pub(super) fn health(home: &Path, port: u16) -> Result<(i32, Value)> {
         if ok { 0 } else { 1 },
         json!({"healthy":ok,"http_error":err,"worker_alive":if v.is_object(){v["service"]["worker_alive"].clone()}else{json!(false)},"heartbeat_age":v["service"]["heartbeat_age"],"database":db}),
     ))
+}
+// Keep the file in place. The open handle fences service recovery for the
+// whole operation, including any automatic rollback after an update failure.
+pub(super) fn deployment_guard(home: &Path, confirmed: bool) -> Result<Option<fs::File>> {
+    if !confirmed {
+        return Ok(None);
+    }
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join("service-update.lock"))
+        .context("无法打开服务更新锁 service-update.lock")?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => bail!("服务更新或回滚正在进行，请稍后重试"),
+        Err(e) => Err(e).context("无法获取服务更新锁 service-update.lock"),
+    }
 }
 pub(super) fn update(a: &Update) -> Result<(i32, Value)> {
     update_with_pause_timeout(a, Duration::from_secs(30))
@@ -219,6 +239,8 @@ pub(super) fn update_with_pause_timeout(
             json!({"dry_run":true,"message":"未传 --confirm-deploy，仅完成校验与预检，未改动生产实例","preflight":pre}),
         ));
     }
+    // Invalid packages and blocked preflights must not suppress a takeover.
+    let _deployment = deployment_guard(&a.home, true)?;
     let rollback = sibling(&a.install_dir, "rollback")?;
     let failed = sibling(&a.install_dir, "failed")?;
     ensure!(
