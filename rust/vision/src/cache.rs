@@ -1,8 +1,9 @@
 use crate::photos::{aspect, distance, load, signature};
 use chrono::{DateTime, Datelike, Local, TimeDelta};
 use image::RgbImage;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -142,6 +143,25 @@ fn sharper(
 #[derive(Default)]
 pub struct OriginalMatcher {
     signatures: Mutex<HashMap<(PathBuf, SystemTime), Option<Arc<Sample>>>>,
+    aligned: Mutex<VecDeque<Aligned>>,
+}
+
+// A verified high-resolution page must survive another cache download
+// between reading the frame and retaining the original for this ticket.
+struct Aligned {
+    digest: [u8; 32],
+    root: PathBuf,
+    file: PathBuf,
+    modified: SystemTime,
+    checked: DateTime<Local>,
+}
+
+fn tile_key(thumb: &RgbImage) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(thumb.width().to_le_bytes())
+        .chain_update(thumb.as_raw())
+        .finalize()
+        .into()
 }
 
 impl OriginalMatcher {
@@ -177,9 +197,23 @@ impl OriginalMatcher {
         now: DateTime<Local>,
         hours: i64,
     ) -> Option<PathBuf> {
+        let cutoff: SystemTime = (now - TimeDelta::hours(hours)).into();
+        {
+            let mut pins = self.aligned.lock().unwrap_or_else(|e| e.into_inner());
+            pins.retain(|p| (0..180).contains(&(now - p.checked).num_seconds()));
+            if !pins.is_empty() {
+                let key = tile_key(thumb);
+                if let Some(p) = pins
+                    .iter()
+                    .find(|p| p.root == root && p.digest == key && p.modified >= cutoff)
+                    && fs::metadata(&p.file).and_then(|m| m.modified()).ok() == Some(p.modified)
+                {
+                    return Some(p.file.clone());
+                }
+            }
+        }
         let target = signature(thumb, (24, 32));
         let ratio = aspect(thumb);
-        let cutoff: SystemTime = (now - TimeDelta::hours(hours)).into();
         self.signatures
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -248,8 +282,7 @@ impl OriginalMatcher {
                 };
                 if (sample.edge, meta.len()) > (best.edge, best.size)
                     && (sample.ratio - ratio).abs() <= 0.08 * ratio
-                    && f64::from(distance(&sample.coarse, &target))
-                        <= (nearest + 0.12).min(0.45)
+                    && f64::from(distance(&sample.coarse, &target)) <= (nearest + 0.12).min(0.45)
                     && distance(&fine, &sample.fine) <= family_limit
                 {
                     best.path = path;
@@ -271,11 +304,57 @@ impl OriginalMatcher {
         let Some(path) = self.find_original(thumb, root, now, hours) else {
             return false;
         };
-        let Ok(original) = load(&path) else {
+        let Ok(stamp) = fs::metadata(&path).and_then(|m| m.modified()) else {
             return false;
         };
-        (aspect(&original) / aspect(thumb) - 1.0).abs() <= 0.08
-            && distance(&signature(&original, (80, 80)), &signature(thumb, (80, 80))) <= 0.30
+        // The search already decoded this original and indexed both signatures.
+        let Some(original) = self.sample(&path, stamp) else {
+            return false;
+        };
+        let ratio_error = (original.ratio / aspect(thumb) - 1.0).abs();
+        if ratio_error > 0.08 {
+            return false;
+        }
+        let fine = distance(&original.fine, &signature(thumb, (80, 80)));
+        if fine <= 0.30 {
+            return true;
+        }
+        // A rounded preview can include a one-pixel edge. Retry only the same
+        // high-resolution candidate, with close geometry and a strong coarse
+        // match. Both signatures must improve, under the original fine limit.
+        let (w, h) = thumb.dimensions();
+        if w.min(h) < 80 || original.edge < SMALL_EDGE || ratio_error > 0.01 || fine > 0.40 {
+            return false;
+        }
+        let coarse = distance(&original.coarse, &signature(thumb, (24, 32)));
+        let aligned = coarse <= 0.16
+            && [
+                (0, 1, w, h - 1),
+                (0, 0, w, h - 1),
+                (1, 0, w - 1, h),
+                (0, 0, w - 1, h),
+            ]
+            .into_iter()
+            .any(|(x, y, width, height)| {
+                let aligned = image::imageops::crop_imm(thumb, x, y, width, height).to_image();
+                distance(&original.coarse, &signature(&aligned, (24, 32))) < coarse
+                    && distance(&original.fine, &signature(&aligned, (80, 80)))
+                        <= 0.30_f32.min(fine - FINE_MARGIN)
+            });
+        if aligned {
+            let mut pins = self.aligned.lock().unwrap_or_else(|e| e.into_inner());
+            let digest = tile_key(thumb);
+            pins.retain(|p| p.root != root || p.digest != digest);
+            pins.push_front(Aligned {
+                digest,
+                root: root.to_owned(),
+                file: path,
+                modified: stamp,
+                checked: now,
+            });
+            pins.truncate(16);
+        }
+        aligned
     }
 }
 
@@ -302,6 +381,74 @@ mod tests {
                 [248; 3]
             })
         })
+    }
+
+    #[test]
+    fn fs_vision_042_one_pixel_photo_border_keeps_the_matching_printed_page() {
+        let root = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let dir = root
+            .path()
+            .join("test/Cache/Image")
+            .join(now.format("%Y-%m").to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let page = |gap| {
+            RgbImage::from_fn(900, 1436, |x, y| {
+                let row = y / gap;
+                let ink = y > 56
+                    && y < 1386
+                    && y % gap < gap / 3
+                    && x > 32 + (row % 5) * 5
+                    && x < 850 - (row % 4) * 50
+                    && (x + row * 7) % 19 < 11;
+                Rgb(if ink { [45; 3] } else { [250; 3] })
+            })
+        };
+        let original = page(31);
+        let preview = RgbImage::from_raw(
+            128,
+            204,
+            crate::photos::resize_pixels(original.as_raw(), 900, 1436, 3, 128, 204),
+        )
+        .unwrap();
+        let mut thumb = RgbImage::from_pixel(128, 205, Rgb([247; 3]));
+        image::imageops::replace(&mut thumb, &preview, 0, 1);
+        let raw = distance(
+            &signature(&thumb, (80, 80)),
+            &signature(&original, (80, 80)),
+        );
+        assert!(raw > 0.30, "unaligned distance {raw}");
+        let matcher = OriginalMatcher::default();
+        page(24).save(dir.join("other.png")).unwrap();
+        assert!(!matcher.matches_cached_photo(&thumb, root.path(), now, 72));
+        let expected = dir.join("second.png");
+        original.save(&expected).unwrap();
+        assert_eq!(
+            matcher.find_original(&thumb, root.path(), now, 72),
+            Some(expected.clone())
+        );
+        assert!(matcher.matches_cached_photo(&thumb, root.path(), now, 72));
+        let late = dir.join("late.png");
+        thumb.save(&late).unwrap();
+        assert_eq!(
+            OriginalMatcher::default().find_original(&thumb, root.path(), now, 72),
+            Some(late.clone())
+        );
+        assert_eq!(
+            matcher.find_original(&thumb, root.path(), now, 72),
+            Some(expected)
+        );
+        assert_eq!(
+            matcher.find_original(&thumb, root.path(), now + TimeDelta::minutes(4), 72),
+            Some(late)
+        );
+        let mut wrong = thumb.clone();
+        for (x, y, p) in wrong.enumerate_pixels_mut() {
+            if y > 75 && y < 120 && x < 95 {
+                *p = Rgb([30; 3]);
+            }
+        }
+        assert!(!matcher.matches_cached_photo(&wrong, root.path(), now, 72));
     }
 
     #[test]
@@ -370,7 +517,11 @@ mod tests {
         );
         fs::remove_file(tiny).unwrap();
         let compact = dir.join("compact.jpg");
-        fs::write(&compact, jpeg_bytes(&thumbnail(&page, 780), 84, true).unwrap()).unwrap();
+        fs::write(
+            &compact,
+            jpeg_bytes(&thumbnail(&page, 780), 84, true).unwrap(),
+        )
+        .unwrap();
         screenshot(1).save(&other).unwrap();
         assert_eq!(find(), Some(compact));
     }

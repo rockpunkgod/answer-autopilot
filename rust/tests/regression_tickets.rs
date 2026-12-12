@@ -8,6 +8,90 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[test]
+fn fs_read_059_compound_document_card_uses_the_full_filename() {
+    use answer_autopilot::cursor::documents;
+    use std::{fs, io::Write};
+
+    let root = tempfile::tempdir().unwrap();
+    let now = chrono::Local::now();
+    let seen = now.timestamp() as f64;
+    let dir = root
+        .path()
+        .join("account/Cache/File")
+        .join(now.format("%Y-%m").to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let mut doc = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    doc.start_file(
+        "word/document.xml",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    doc.write_all(
+        br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:r><w:t>1. The birds </w:t><w:t>___ (fly).</w:t></w:r></w:p>
+            <w:p><w:r><w:t>2. We ___ (sing).</w:t></w:r></w:p></w:body></w:document>"#,
+    )
+    .unwrap();
+    let bytes = doc.finish().unwrap().into_inner();
+    let label = format!("{}B", bytes.len());
+    let card = documents::card(&format!("W 练习.doc.docx\n{label}")).unwrap();
+    assert_eq!(card["name"], "练习.doc.docx");
+    assert_eq!(
+        card["spellings"],
+        json!(["练习.doc.docx", "W 练习.doc.docx"])
+    );
+
+    // Shorter names must not satisfy this card, even at the same size.
+    fs::write(dir.join("练习.doc"), vec![0; bytes.len()]).unwrap();
+    fs::write(dir.join("练习.docx"), vec![0; bytes.len()]).unwrap();
+    assert!(documents::find(root.path(), &card, seen).is_none());
+    let pending = documents::message_text(&card, root.path(), seen);
+    let (name, size) = documents::unresolved(&pending).unwrap();
+    let retry = documents::card(&format!("{name}\n{size}")).unwrap();
+    fs::write(dir.join("练习.doc(1).docx"), bytes).unwrap();
+    let expected =
+        "（学生发来的文件《练习.doc.docx》的全文）\n1. The birds ___ (fly).\n2. We ___ (sing).";
+    for info in [card, retry] {
+        let text = documents::message_text(&info, root.path(), seen);
+        assert_eq!(text, expected);
+        let q = json!({"id":2,"student":"学生甲","image_catalog":[],"parts":[
+            {"id":8,"kind":"text","role":"student","text":text},
+            {"id":9,"kind":"text","role":"student","text":"@助教老师"}
+        ]});
+        let material = answer_autopilot::materials::material(&q, None, &json!({})).unwrap();
+        assert!(material.contains(expected));
+        let words = turns::current_words(&q, &json!({}), &[], false, 1);
+        assert!(words.contains(expected));
+    }
+}
+
+#[test]
+fn fs_read_060_document_card_never_substitutes_an_inner_extension() {
+    use answer_autopilot::cursor::documents::card;
+
+    for name in [
+        "初稿.PDF.修订版.DocX",
+        "练习.doc.docx",
+        "练习.DOC.DOCX",
+        "练习.docx.doc",
+        "复习.txt.pdf",
+        "提纲.md",
+        "旧版.doc",
+    ] {
+        let info = card(&format!("{name}\n37.8 KB")).unwrap();
+        assert_eq!(info["name"], name);
+        assert_eq!(info["label"], "37.8KB");
+    }
+    assert_eq!(card("例题.docx W\n1K").unwrap()["name"], "例题.docx");
+    for trailer in ["tmp", "bak", "copy"] {
+        assert!(card(&format!("练习.doc.docx {trailer}\n37.8K")).is_none());
+    }
+    assert!(card("练习.doc.docx.bak\n37.8K").is_none());
+    assert!(card("练习.docx\n附件.pdf\n1K").is_none());
+    assert!(card("练习.docx\n1K\n2K").is_none());
+}
+
 #[cfg(feature = "native-ocr")]
 #[test]
 fn fs_ticket_067_auto_remaining_batch() {

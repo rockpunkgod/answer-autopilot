@@ -11,6 +11,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 const MISSING: &str = "程序没拿到文件内容";
+const EXTENSIONS: &str = "docx?|pdf|txt|rtf|wps|xlsx?|pptx?|md";
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
@@ -194,12 +195,39 @@ pub fn unresolved(text: &str) -> Option<(String, String)> {
     Some((m[1].into(), m[2].into()))
 }
 
+/// Through v6 the first extension ended the name, even in a.doc.docx.
+/// Return only a read-boundary key, never a spelling usable for file lookup.
+#[cfg(all(windows, feature = "native-ocr"))]
+pub(super) fn previous_card_fingerprint(text: &str) -> Option<String> {
+    static FIRST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?i)^([^/\\:*?"<>|\[\]\n]{{1,120}}?\.(?:{EXTENSIONS}))(?:[^a-z]|$)"#
+        ))
+        .unwrap()
+    });
+    let old = parse_card(text, &FIRST)?;
+    Some(super::fingerprint::text_key(&format!(
+        "{}\n{}",
+        s(&old, "name"),
+        s(&old, "label")
+    )))
+}
+
 pub fn card(text: &str) -> Option<Value> {
+    // A Word/Excel icon can be a separate OCR token on the filename line.
+    // Require the final extension so neither a.doc.docx nor a.pdf.tmp aliases a shorter file.
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?i)^([^/\\:*?"<>|\[\]\n]{{1,120}}\.(?:{EXTENSIONS}))(?:\s+(?:W|X|P|PDF|TXT))?$"#
+        ))
+        .unwrap()
+    });
+    parse_card(text, &NAME)
+}
+
+fn parse_card(text: &str, filename: &Regex) -> Option<Value> {
     static SIZE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^(\d+(?:\.\d+)?)\s*([KMG]B?|B|字节)$").unwrap());
-    static NAME: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
-        fancy_regex::Regex::new(r#"(?i)^\s*([^/\\:*?"<>|\[\]\n]{1,120}?\.(?:docx|pdf|txt|doc|rtf|wps|xlsx|xls|pptx|ppt|md))(?![A-Za-z])"#).unwrap()
-    });
     static ICON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]{1,4}\s+").unwrap());
     let cleaned = text.replace("[表情]", "");
     let lines: Vec<_> = cleaned
@@ -215,7 +243,7 @@ pub fn card(text: &str) -> Option<Value> {
     for line in lines {
         if let Some(m) = SIZE.captures(line) {
             sizes.push(m);
-        } else if let Ok(Some(m)) = NAME.captures(line) {
+        } else if let Some(m) = filename.captures(line) {
             names.push(m[1].trim().to_string());
         }
     }

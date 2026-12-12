@@ -12,6 +12,218 @@ mod blank_nickname;
 mod photo_echo;
 
 #[test]
+fn fs_read_061_v6_document_boundary_does_not_reopen_or_skip_a_file() {
+    use answer_autopilot::cursor::{read_anchor, state};
+    use serde_json::Value;
+
+    let background = [245, 247, 250];
+    let layout = Layout {
+        chat: Rect {
+            left: 0,
+            top: 0,
+            right: 760,
+            bottom: 350,
+        },
+        header: Rect::default(),
+        sidebar: Rect::default(),
+        composer: Rect::default(),
+        background,
+    };
+    let mut frame = RgbImage::from_pixel(760, 350, Rgb(background));
+    for (top, bottom) in [(16, 56), (76, 156), (176, 256), (276, 316)] {
+        for y in top..bottom {
+            for x in 18..270 {
+                frame.put_pixel(x, y, Rgb([226; 3]));
+            }
+        }
+    }
+    let parse = |previous, first: &str, second: &str| {
+        let rows = [
+            ([28, 22, 154, 45], "请看这份练习".into(), 0.99),
+            ([30, 86, 205, 108], first.to_string(), 0.99),
+            ([30, 117, 105, 140], "37.8K".into(), 0.99),
+            ([30, 186, 205, 208], second.to_string(), 0.99),
+            ([30, 217, 105, 240], "37.8K".into(), 0.99),
+            ([28, 282, 154, 305], "请讲第二题".into(), 0.99),
+        ];
+        parse_rows(&frame, &layout, &rows, &mut |_| None, None, previous)
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| {
+                let mut record = m.record();
+                record["sender"] = "合成同学".into();
+                record
+            })
+            .collect::<Vec<_>>()
+    };
+    let legacy = parse(0, "练习.doc", "练习.doc");
+    assert_eq!(legacy.len(), 4);
+    let tail = [legacy[1].clone(), legacy[0].clone()];
+    let boundary = |view: &[Value]| {
+        read_anchor::history_anchor(
+            view,
+            Some(&tail),
+            &tail,
+            "2026-11-01T12:00:00+09:00",
+            "",
+            false,
+        )
+        .0
+    };
+    let upgraded = parse(6, "练习.doc.docx", "另册.docx");
+    assert_eq!(boundary(&upgraded), Some(1));
+    assert_eq!(upgraded[1]["extra"]["file"]["name"], "练习.doc.docx");
+    assert_eq!(upgraded[1]["fingerprint"], "练习docdocx378k");
+    assert_eq!(upgraded[2]["extra"]["file"]["name"], "另册.docx");
+    assert!(
+        upgraded[2]["extra"]
+            .get("previous_text_fingerprint")
+            .is_none()
+    );
+    // A genuine .doc immediately before a new .doc.docx is still the boundary.
+    let two = parse(6, "练习.doc", "练习.doc.docx");
+    assert_eq!(boundary(&two), Some(1));
+    // If v6 saw both cards, it saved the same short key twice.
+    let both = [legacy[2].clone(), legacy[1].clone(), legacy[0].clone()];
+    assert_eq!(
+        read_anchor::history_anchor(
+            &two,
+            Some(&both),
+            &both,
+            "2026-11-01T12:00:00+09:00",
+            "",
+            false,
+        )
+        .0,
+        Some(2)
+    );
+    let repeated = [legacy[1].clone(), legacy[0].clone(), upgraded[1].clone()];
+    let time = serde_json::json!({"side":"center","kind":"text","text":"12:00","seen_at":"2026-11-01T12:00:00+09:00"});
+    let mut spaced = both.to_vec();
+    spaced.insert(1, time.clone());
+    let mut spaced_view = two.clone();
+    spaced_view.insert(2, time);
+    assert_eq!(
+        read_anchor::history_anchor(
+            &spaced_view,
+            Some(&spaced),
+            &spaced,
+            "2026-11-01T12:01:00+09:00",
+            "",
+            false
+        )
+        .0,
+        Some(3)
+    );
+    assert_ne!(boundary(&repeated), Some(2));
+    let mut other = upgraded.clone();
+    other[1]["sender"] = "另一名学生".into();
+    other[1]["extra"]["sender_verified_overlap"] = true.into();
+    assert_eq!(boundary(&other), None);
+    let mut clipped = upgraded.clone();
+    clipped[1]["sender_cut"] = true.into();
+    assert_eq!(boundary(&clipped), None);
+    let rejected = parse(6, "练习.doc.docx.bak", "另册.docx");
+    assert!(rejected[1]["extra"].get("file").is_none());
+    assert_eq!(boundary(&rejected), Some(1));
+    let current = parse(0, "练习.doc.docx", "另册.docx");
+    assert!(current[1]["extra"].get("previous_observations").is_none());
+    assert!(
+        current[1]["extra"]
+            .get("previous_text_fingerprint")
+            .is_none()
+    );
+    assert_eq!(boundary(&current), None);
+    assert_eq!(state::PARSER_VERSION, 7);
+}
+
+#[test]
+fn fs_read_064_photo_upgraded_from_text_does_not_reopen_the_question() {
+    use answer_autopilot::cursor::read_anchor::history_anchor;
+    let background = [245, 247, 250];
+    let layout = Layout {
+        chat: Rect {
+            left: 0,
+            top: 0,
+            right: 620,
+            bottom: 354,
+        },
+        header: Rect::default(),
+        sidebar: Rect::default(),
+        composer: Rect::default(),
+        background,
+    };
+    let mut frame = RgbImage::from_pixel(620, 354, Rgb(background));
+    for (start, end) in [(12, 52), (72, 277), (300, 340)] {
+        for y in start..end {
+            for x in 20..148 {
+                frame.put_pixel(x, y, Rgb(if y == 128 { [45; 3] } else { [218; 3] }));
+            }
+        }
+    }
+    let rows = [
+        ([25, 19, 128, 47], "再看下一篇".into(), 0.99),
+        (
+            [26, 113, 137, 134],
+            "What is the main idea of this passage".into(),
+            0.99,
+        ),
+        ([30, 308, 139, 333], "还有这道题".into(), 0.99),
+    ];
+    let read = |previous, matched| {
+        parse_rows(
+            &frame,
+            &layout,
+            &rows,
+            &mut |_| None,
+            Some(&mut |im| matched && im.dimensions() == (128, 205)),
+            previous,
+        )
+        .unwrap()
+        .messages
+        .iter()
+        .map(|m| {
+            let mut r = m.record();
+            r["sender"] = "合成同学".into();
+            r
+        })
+        .collect::<Vec<_>>()
+    };
+    let old = read(0, false);
+    let mut view = read(6, true);
+    assert_eq!(old[1]["kind"], "text");
+    assert_eq!(view[1]["kind"], "image");
+    assert_eq!(view[1]["text"], "");
+    assert_eq!(
+        view[1]["extra"]["previous_text_fingerprint"],
+        old[1]["fingerprint"]
+    );
+    let tail = [old[1].clone(), old[0].clone()];
+    let find = |v: &[serde_json::Value]| {
+        history_anchor(
+            v,
+            Some(&tail),
+            &tail,
+            "2026-11-01T12:01:00+09:00",
+            "",
+            false,
+        )
+        .0
+    };
+    assert_eq!(find(&view), Some(1));
+    // Two different pages may have identical OCR headings. Only the first
+    // one can be the single saved text bubble.
+    let mut next_page = view[1].clone();
+    next_page["fingerprint"] = "1".repeat(256).into();
+    let repeated = [view[1].clone(), view[0].clone(), next_page];
+    assert_ne!(find(&repeated), Some(2));
+    view[1]["sender"] = "另一名同学".into();
+    assert_eq!(find(&view), None);
+    assert_eq!(find(&read(0, true)), None);
+}
+
+#[test]
 fn fs_read_007_pinned_notice_is_not_a_chat_bubble() {
     let background = [245, 247, 250];
     let layout = Layout {
@@ -189,7 +401,7 @@ fn v4_cache_matched_strip_preserves_only_its_former_text_boundary() {
     use answer_autopilot::cursor::{read_anchor, state::PARSER_VERSION};
     use serde_json::json;
 
-    assert_eq!(PARSER_VERSION, 6);
+    assert_eq!(PARSER_VERSION, 7);
     let background = [245, 247, 250];
     let layout = Layout {
         chat: Rect {

@@ -2489,6 +2489,72 @@
       "historical_ref": "AA-109，看护退出后不能沿用旧工作进程的存活状态"
     },
     {
+      "case_id": "FS-READ-059",
+      "domain": "reading",
+      "title": "双扩展名文档按完整名称找件，缓存稍后到达可重取，不误用同大小短名文件",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_read_059_compound_document_card_uses_the_full_filename",
+      "historical_ref": "AA-110，第 720 单。使用合成 Word 正文和两个同大小的干扰文件"
+    },
+    {
+      "case_id": "FS-READ-060",
+      "domain": "reading",
+      "title": "文件卡片以最后的扩展名为准，保留图标与大小识别，未知后缀不匹配内层文件名",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_read_060_document_card_never_substitutes_an_inner_extension",
+      "historical_ref": "AA-110，合成多点文件名、混合大小写、图标和无效卡片"
+    },
+    {
+      "case_id": "FS-READ-061",
+      "domain": "reading",
+      "title": "升级后能定位旧文件卡读位，保留紧随的同大小新文件",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_chat",
+      "test_name": "fs_read_061_v6_document_boundary_does_not_reopen_or_skip_a_file",
+      "historical_ref": "AA-110，合成文件卡跨版本已读位置迁移，旧短名不参与当前文件匹配"
+    },
+    {
+      "case_id": "FS-READ-062",
+      "domain": "reading",
+      "title": "跨午夜的次日星期标签改成时分时，完整相邻两条定位首组，保留后面的同文新提问",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_062_midnight_weekday_relabel_keeps_the_first_matching_boundary",
+      "historical_ref": "AA-111，第 723 至 725 单。合成跨日标签、时间冲突、不同发送人、截断和同文再发"
+    },
+    {
+      "case_id": "FS-READ-063",
+      "domain": "reading",
+      "title": "恢复旧气泡不引用后来发送的段落或仅凭称呼覆盖收到",
+      "reproducible_offline": true,
+      "suite": "regression_reading",
+      "test_name": "fs_read_063_future_answers_cannot_replace_earlier_acknowledgements",
+      "historical_ref": "AA-111，合成完整回执、早期残段、跨时区的先后发送记录"
+    },
+    {
+      "case_id": "FS-VISION-042",
+      "domain": "vision_text",
+      "title": "缩略图边缘相差一个像素时复核同一原图，排除另一页及内容变化",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "cache::tests::fs_vision_042_one_pixel_photo_border_keeps_the_matching_printed_page",
+      "historical_ref": "AA-112，第 723 单第二页。合成密集行、单像素边缘和错页缓存"
+    },
+    {
+      "case_id": "FS-READ-064",
+      "domain": "reading",
+      "title": "升级时旧文字气泡还原为照片，保留真正的新问题且不跨学生继承读位",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_chat",
+      "test_name": "fs_read_064_photo_upgraded_from_text_does_not_reopen_the_question",
+      "historical_ref": "AA-112，合成照片气泡及旧版文字指纹"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

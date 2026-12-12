@@ -155,7 +155,7 @@ fn fs_read_051_label_identity_and_old_anchor() {
     );
     let old: Vec<_> = rows[..2].iter().rev().map(ChatMessage::record).collect();
     finish(&mut rows, 5, Some((&path, "练习组"))).unwrap();
-    assert_eq!(state::PARSER_VERSION, 6);
+    assert_eq!(state::PARSER_VERSION, 7);
     assert_eq!(
         rows.iter().map(|m| m.sender.as_str()).collect::<Vec<_>>(),
         ["乙", "乙", "丙"]

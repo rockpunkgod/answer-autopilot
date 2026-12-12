@@ -1111,6 +1111,154 @@ fn fs_read_035_long_reply_read_with_lost_lines_still_marks_the_read_position() {
 }
 
 #[test]
+fn fs_read_062_midnight_weekday_relabel_keeps_the_first_matching_boundary() {
+    use answer_autopilot::cursor::{
+        fingerprint::text_key,
+        read_anchor::{Changes, history_anchor},
+        reader_data::first_boundary,
+    };
+    use serde_json::Value;
+
+    let then = "2026-11-07T23:58:34+09:00";
+    let now = "2026-11-08T00:16:13+09:00";
+    let row = |side: &str, text: &str| {
+        json!({"side":side,"kind":"text","sender":if side=="left" {"学生甲"} else {""},
+            "fingerprint":text_key(text),"text":text,"seen_at":then})
+    };
+    let clock = |label: &str| row("center", label);
+    let a = row("right", "这里需要先判断从句是否缺少成分");
+    let b = row("left", "老师我还有一个问题这里为什么不能用另一个词");
+    let tail = [b.clone(), clock("星期日 0:04"), a.clone(), clock("23:33")];
+    let view = [
+        clock("昨天23:33"),
+        a.clone(),
+        clock("0:04"),
+        b.clone(),
+        a.clone(),
+        b.clone(),
+        row("left", "我还想问下一题"),
+    ];
+    let hit =
+        |v: &[Value], t: &[Value], at: &str| history_anchor(v, Some(t), t, at, "收到", true).0;
+    assert_eq!(
+        minute("星期日 0:04", then).unwrap().0.to_string(),
+        "2026-11-01"
+    );
+    assert_eq!(hit(&view, &tail, now), Some(3));
+    assert_eq!(
+        history_anchor(&view, None, &tail, now, "收到", false).0,
+        Some(3)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        first_boundary(
+            &view,
+            &tail,
+            &Settings::load(dir.path()),
+            now,
+            &mut Changes::default()
+        ),
+        4
+    );
+    // Both labels can have changed. Messages after the first pair must survive.
+    let mut double = tail.clone();
+    double[3] = clock("星期天0:01");
+    let mut after = view.clone();
+    after[0] = clock("00:01");
+    assert_eq!(hit(&after, &double, now), Some(3));
+    let ack = row("right", "＠学生甲 收到");
+    assert_eq!(
+        hit(
+            &[b.clone(), clock("0:01"), ack.clone()],
+            &[ack, clock("星期日0:01"), b.clone()],
+            now
+        ),
+        Some(2)
+    );
+
+    // Do not make a single bubble, a recent observation of last week's conversation,
+    // or two identical short replies into a new timestamp match.
+    let page = &view[..4];
+    let mut reversed = page.to_vec();
+    reversed[0] = clock("0:09");
+    assert_eq!(hit(&reversed, &tail[..3], now), None);
+    let mut clipped = tail.clone();
+    clipped[1]["cut"] = true.into();
+    assert_eq!(hit(page, &clipped, now), None);
+    assert_eq!(hit(&page[2..], &tail[..2], now), None);
+    assert_eq!(
+        history_anchor(&page[2..], None, &tail[..2], now, "收到", false).0,
+        None
+    );
+    assert_eq!(hit(page, &tail, "2026-11-15T00:09:12+09:00"), None);
+    assert_eq!(hit(page, &tail, "2026-11-08T10:00:00+09:00"), None);
+    let mut too_early = tail.clone();
+    for r in &mut too_early {
+        r["seen_at"] = "2026-11-07T23:40:00+09:00".into();
+    }
+    assert_eq!(hit(page, &too_early, now), None);
+    for (i, replacement) in [
+        (0, clock("前天23:33")),
+        (2, clock("0:05")),
+        (2, clock("星期日0:04")),
+        (1, row("right", "这里需要先判断从句是否缺少成份")),
+    ] {
+        let mut wrong = page.to_vec();
+        wrong[i] = replacement;
+        assert_eq!(hit(&wrong, &tail, now), None);
+    }
+    for (i, key, value) in [
+        (1, "cut", json!(true)),
+        (2, "cut", json!(true)),
+        (3, "sender_cut", json!(true)),
+        (3, "sender", json!("学生乙")),
+    ] {
+        let mut wrong = page.to_vec();
+        wrong[i][key] = value;
+        assert_eq!(hit(&wrong, &tail, now), None);
+    }
+    let same = row("left", "谢谢");
+    assert_eq!(
+        history_anchor(
+            &[
+                row("right", "上一题"),
+                same.clone(),
+                clock("0:04"),
+                same.clone()
+            ],
+            None,
+            &[same.clone(), clock("星期日0:04"), same],
+            now,
+            "收到",
+            false
+        )
+        .0,
+        None
+    );
+}
+
+#[test]
+fn fs_read_063_future_answers_cannot_replace_earlier_acknowledgements() {
+    use answer_autopilot::cursor::{fingerprint::text_key, read_anchor::with_sent_text};
+    let row = |body: &str| {
+        json!({"kind":"text","side":"right","text":"",
+        "fingerprint":text_key(body),"seen_at":"2026-11-08T00:09:12+09:00"})
+    };
+    let ack = row("＠合成练习学生 收到");
+    let part = row("＠合成练习学生 先找出");
+    let paragraph = "＠合成练习学生 先找出主句的谓语，然后确定从句的范围。";
+    let future = json!({"kind":"answer","at":"2026-11-08T00:27:51+09:00","text":paragraph});
+    let earlier = json!({"kind":"answer","at":"2026-11-07T15:08:59Z","text":paragraph});
+    let saved = [ack.clone(), part.clone()];
+    assert_eq!(with_sent_text(&saved, std::slice::from_ref(&future)), saved);
+    let future_short =
+        json!({"kind":"answer","at":"2026-11-08T00:30:00+09:00","text":"＠合成练习学生 先找出"});
+    let restored = with_sent_text(&saved, &[earlier, future, future_short]);
+    assert_eq!(restored[0], ack);
+    assert_eq!(restored[1]["text"], paragraph);
+}
+
+#[test]
 fn fs_read_038_reply_stored_from_a_cut_bubble_is_matched_by_the_text_we_sent() {
     use answer_autopilot::cursor::{
         fingerprint::text_key,

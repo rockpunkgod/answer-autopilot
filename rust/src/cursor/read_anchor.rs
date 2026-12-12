@@ -4,9 +4,10 @@ use super::{
         ack_name_variant, name_similarity, norm_name, plain, read_address_variant,
         read_own_lines_alone, read_own_lines_variant, read_sender_variant, text_key,
     },
+    ledger::event_timestamp_value,
     receipts::same,
 };
-use chrono::{Datelike, NaiveDate, TimeDelta};
+use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, Timelike};
 use regex::Regex;
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::LazyLock};
@@ -142,7 +143,38 @@ fn recall_slots_match(
 }
 type Score = (bool, usize, bool);
 type Candidate = (Score, std::cmp::Reverse<usize>, usize);
+// A client a few minutes ahead can render tomorrow's weekday before the
+// local clock rolls over. Keep minute() and delivery time evidence strict.
+fn midnight_label(old: &Value, new: &Value, before: Clock, after: Clock, at: &str) -> bool {
+    if old["cut"] == true
+        || new["cut"] == true
+        || before.1 != 0
+        || after.1 != 0
+        || before.2 != after.2
+        || after.0.signed_duration_since(before.0) != TimeDelta::days(7)
+        || !s(old, "text").trim_start().starts_with("星期")
+        || !s(new, "text")
+            .trim_start()
+            .starts_with(|c: char| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let (Ok(seen), Ok(now)) = (
+        DateTime::parse_from_rfc3339(s(old, "seen_at")),
+        DateTime::parse_from_rfc3339(at),
+    ) else {
+        return false;
+    };
+    seen.date_naive().succ_opt() == Some(after.0)
+        && now.date_naive() == after.0
+        && now.hour() == 0
+        && 24 * 60 + after.2 <= seen.hour() * 60 + seen.minute() + 10
+}
+
 struct Search<'a> {
+    view: &'a [&'a Value],
+    history: &'a [&'a Value],
+    at: &'a str,
     current: Vec<(usize, &'a Value)>,
     stamps: Vec<Option<Clock>>,
     stored_clocks: Vec<Option<Clock>>,
@@ -151,6 +183,65 @@ struct Search<'a> {
     contextual_only: bool,
 }
 impl Search<'_> {
+    fn midnight_pair(
+        &self,
+        end: usize,
+        stored: &[(usize, &Value)],
+        before: Clock,
+        after: Clock,
+    ) -> bool {
+        let [.., (prev, a), (last, b)] = stored else {
+            return false;
+        };
+        let (index, y) = self.current[end];
+        if end == 0
+            || *last != prev + 2
+            || index != self.current[end - 1].0 + 2
+            || !midnight_label(
+                self.history[last - 1],
+                self.view[index - 1],
+                before,
+                after,
+                self.at,
+            )
+        {
+            return false;
+        }
+        let (prior, x) = self.current[end - 1];
+        let exact = |r: &Value, m: &Value| {
+            r["cut"] != true
+                && m["cut"] != true
+                && r["side"] == m["side"]
+                && r["kind"] == m["kind"]
+                && !s(r, "fingerprint").is_empty()
+                && r["fingerprint"] == m["fingerprint"]
+                && (m["side"] == "right" || clean(m) && clean(r) && m["sender"] == r["sender"])
+        };
+        if !exact(a, x)
+            || !exact(b, y)
+            || a["side"] == b["side"] && a["fingerprint"] == b["fingerprint"]
+        {
+            return false;
+        }
+        // An earlier clock, if visible in both copies, must agree too.
+        let previous = |stamps: &[Option<Clock>], i: usize| {
+            (0..=i).rev().find_map(|p| stamps[p].map(|t| (p, t)))
+        };
+        match (
+            previous(&self.stored_clocks, *prev),
+            previous(&self.stamps, prior),
+        ) {
+            (Some((j, old)), Some((i, new))) => {
+                new <= after
+                    && (old == new
+                        || midnight_label(self.history[j - 1], self.view[i - 1], old, new, self.at))
+            }
+            (None, Some((_, new))) => new <= after,
+            (Some((_, old)), None) => old.0 < after.0 && (old.0 != before.0 || old <= before),
+            (None, None) => true,
+        }
+    }
+
     fn variant_at(&self, end: usize, stored: &[(usize, &Value)], pos: usize) -> bool {
         let (index, m) = self.current[end];
         let (j, r) = stored[pos];
@@ -167,15 +258,21 @@ impl Search<'_> {
         same(self.current[end].1, stored[pos].1) || self.variant_at(end, stored, pos)
     }
 
-    fn find(&self, stored: &[(usize, &Value)]) -> Option<Candidate> {
+    fn find(&self, stored: &[(usize, &Value)], original: bool) -> Option<Candidate> {
         let &(j, last) = stored.last()?;
         let last_clock = self.stored_clocks[j];
         let mut best = None;
         for (end, &(index, m)) in self.current.iter().enumerate() {
             let clock = self.stamps[index];
-            if last_clock.is_some() && clock.is_some() && clock != last_clock {
-                continue;
-            }
+            let midnight = match (last_clock, clock) {
+                (Some(old), Some(new)) if old != new => {
+                    if !original || !self.midnight_pair(end, stored, old, new) {
+                        continue;
+                    }
+                    true
+                }
+                _ => false,
+            };
             let ordinary = same(m, last);
             if !ordinary && !self.variant_at(end, stored, stored.len() - 1) {
                 let preceding = stored.len().checked_sub(2).map(|k| stored[k].1);
@@ -202,11 +299,12 @@ impl Search<'_> {
                     continue;
                 }
             }
-            let timed = last_clock.is_some()
-                && clock == last_clock
-                && plain(s(m, "fingerprint")) == plain(s(last, "fingerprint"))
-                && (m["side"] == "right"
-                    || clean(m) && norm_name(s(m, "sender")) == norm_name(s(last, "sender")));
+            let timed = midnight
+                || last_clock.is_some()
+                    && clock == last_clock
+                    && plain(s(m, "fingerprint")) == plain(s(last, "fingerprint"))
+                    && (m["side"] == "right"
+                        || clean(m) && norm_name(s(m, "sender")) == norm_name(s(last, "sender")));
             let mut run = 1;
             while run <= end
                 && run < stored.len()
@@ -298,6 +396,9 @@ fn sequence(
         return None;
     }
     let q = Search {
+        view,
+        history: &history,
+        at,
         current: view
             .iter()
             .copied()
@@ -310,7 +411,7 @@ fn sequence(
         allow_single: single,
         contextual_only: context,
     };
-    let mut hit = q.find(&stored);
+    let mut hit = q.find(&stored, true);
     if hit.is_none() {
         let mut collapsed = vec![];
         for &(i, v) in &stored {
@@ -324,7 +425,7 @@ fn sequence(
             collapsed.push((i, v));
         }
         if collapsed.len() != stored.len() {
-            hit = q.find(&collapsed);
+            hit = q.find(&collapsed, false);
         }
     }
     if hit.is_none() {
@@ -355,7 +456,7 @@ fn sequence(
                     .enumerate()
                     .filter_map(|(i, v)| (!dropped.contains(&i)).then_some(*v))
                     .collect::<Vec<_>>();
-                if let Some(found) = q.find(&rest) {
+                if let Some(found) = q.find(&rest, false) {
                     let slots: Vec<_> = dropped.iter().map(|&i| stored[i].0).collect();
                     if !recall_slots_match(&history, view, rest.last()?.0, found.2, &slots) {
                         continue;
@@ -383,7 +484,7 @@ fn sequence(
             {
                 break;
             }
-            if let Some(found) = q.find(&stored[..stored.len() - n]) {
+            if let Some(found) = q.find(&stored[..stored.len() - n], false) {
                 hit = Some(found);
                 reload = &stored[stored.len() - n..];
                 break;
@@ -429,6 +530,57 @@ fn sequence(
     }
     Some((score, anchor))
 }
+// Use the final sender after scroll overlap verification. A real short name
+// already in view takes precedence over a later card with the same v6 key.
+fn old_text_observation(m: &Value, earlier: &[Value], tail: &[Value]) -> Option<Value> {
+    let key = m["extra"]["previous_text_fingerprint"].as_str()?;
+    if m["cut"] == true
+        || m["extra"].get("previous_observations").is_some()
+        || m["side"] == "left" && !clean(m)
+    {
+        return None;
+    }
+    let sender_matches = |row: &Value| {
+        row["cut"] != true
+            && row["side"] == m["side"]
+            && (m["side"] == "right"
+                || clean(row) && norm_name(s(row, "sender")) == norm_name(s(m, "sender")))
+    };
+    let matches =
+        |row: &Value| row["kind"] == "text" && row["fingerprint"] == key && sender_matches(row);
+    if !tail.iter().any(matches) {
+        return None;
+    }
+    // v6 could have read both the short and the compound file. Only use
+    // another occurrence if the saved run actually contains that many.
+    let previous = |row: &Value| {
+        matches(row) || row["extra"]["previous_text_fingerprint"] == key && sender_matches(row)
+    };
+    let preceding = earlier.iter().filter(|row| previous(row)).count();
+    let bubble = |r: &&Value| r["side"] != "center";
+    if preceding > 0
+        && (earlier
+            .iter()
+            .rev()
+            .filter(bubble)
+            .take_while(|row| previous(row))
+            .count()
+            != preceding
+            || tail
+                .iter()
+                .filter(bubble)
+                .take_while(|row| matches(row))
+                .count()
+                <= preceding)
+    {
+        return None;
+    }
+    let mut old = m.clone();
+    old["kind"] = "text".into();
+    old["fingerprint"] = key.into();
+    Some(old)
+}
+
 pub fn anchor(
     view: &[Value],
     tail: &[Value],
@@ -441,10 +593,10 @@ pub fn anchor(
     // Resolve v5 spellings against this saved tail only. The frame carries the
     // digest of the former OCR reading, never another plaintext sender alias.
     let mut migrated;
-    let view = if view
-        .iter()
-        .any(|m| m["extra"]["previous_observations"][0]["sender_key"].is_string())
-    {
+    let view = if view.iter().any(|m| {
+        m["extra"]["previous_observations"][0]["sender_key"].is_string()
+            || m["extra"]["previous_text_fingerprint"].is_string()
+    }) {
         let names: std::collections::BTreeMap<_, _> = tail
             .iter()
             .filter(|r| r["side"] == "left")
@@ -454,7 +606,10 @@ pub fn anchor(
             .map(|name| (super::fingerprint::visual_sender(name.as_bytes()), name))
             .collect();
         migrated = view.to_vec();
-        for m in &mut migrated {
+        for (i, m) in migrated.iter_mut().enumerate() {
+            if let Some(old) = old_text_observation(m, &view[..i], tail) {
+                m["extra"]["previous_observations"] = Value::Array(vec![old]);
+            }
             if let Some(key) = m["extra"]["previous_observations"][0]["sender_key"].as_str()
                 && let Some(name) = names.get(key)
             {
@@ -530,26 +685,54 @@ pub fn with_sent_text(rows: &[Value], sent: &[Value]) -> Vec<Value> {
         .map(|r| {
             let part = plain(s(r, "fingerprint"));
             let n = part.chars().count();
+            // An answer sent later can neither explain a fragment seen
+            // earlier nor establish that it was a complete short message.
+            let eligible = |entry: &Value| {
+                !matches!((event_timestamp_value(&entry["at"]), event_timestamp_value(&r["seen_at"])),
+                    (Some(when), Some(seen)) if when > seen)
+            };
             if r["side"] != "right"
                 || r["kind"] != "text"
                 || n < 6
                 || keys
                     .iter()
-                    .any(|(_, k)| k.contains(&part) && n * 100 >= k.chars().count() * 92)
+                    .any(|(e, k)| k.contains(&part) && n * 100 >= k.chars().count() * 92 && eligible(e))
             {
                 return r.clone();
             }
             // A line cut through at the edge of the screen leaves a few stray characters.
-            let chars = part.chars().collect::<Vec<_>>();
-            let owns = |k: &str| {
-                (0..=4).filter(|cut| n >= cut + 6).any(|cut| {
-                    k.ends_with(&chars[cut..].iter().collect::<String>())
-                        || k.starts_with(&chars[..n - cut].iter().collect::<String>())
+            let parts = part
+                .char_indices()
+                .map(|(i, _)| i)
+                .zip(std::iter::once(part.len()).chain(part.char_indices().rev().map(|(i, _)| i)))
+                .take((n - 5).min(5))
+                .map(|(start, end)| (&part[start..], &part[..end]))
+                .collect::<Vec<_>>();
+            let owns = |entry: &Value, k: &str| {
+                if !parts
+                    .iter()
+                    .any(|(suffix, prefix)| k.ends_with(suffix) || k.starts_with(prefix))
+                {
+                    return false;
+                }
+                if !eligible(entry) {
+                    return false;
+                }
+                // The address alone is shared by the acknowledgement and
+                // every first paragraph to this student.
+                let address = s(entry, "text")
+                    .trim_start()
+                    .strip_prefix(['＠', '@'])
+                    .and_then(|t| t.split_whitespace().next())
+                    .map(|name| text_key(name).len())
+                    .unwrap_or_default();
+                parts.iter().any(|(suffix, prefix)| {
+                    k.ends_with(suffix) || prefix.len() > address && k.starts_with(prefix)
                 })
             };
             let mut owners = keys
                 .iter()
-                .filter(|(e, k)| e["kind"] == "answer" && owns(k));
+                .filter(|(e, k)| e["kind"] == "answer" && owns(e, k));
             match (owners.next(), owners.next()) {
                 (Some((entry, _)), None) => {
                     let mut copy = r.clone();

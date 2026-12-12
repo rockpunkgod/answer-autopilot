@@ -132,8 +132,7 @@ pub(super) fn parse_group(
             }
         }
     }
-    sender_labels::finish(&mut parsed.messages, previous_cursor, group)?;
-    Ok(parsed)
+    finish(parsed, previous_cursor, group)
 }
 
 static UNREAD: LazyLock<Regex> =
@@ -198,8 +197,32 @@ pub fn parse_rows(
     photo: Option<&mut PhotoCheck<'_>>,
     previous_cursor: u8,
 ) -> Result<ParsedChat> {
-    let mut parsed = frame_rows(crop, layout, raw, name_ocr, photo, previous_cursor)?;
-    sender_labels::finish(&mut parsed.messages, previous_cursor, None)?;
+    let parsed = frame_rows(crop, layout, raw, name_ocr, photo, previous_cursor)?;
+    finish(parsed, previous_cursor, None)
+}
+
+fn finish(
+    mut parsed: ParsedChat,
+    previous: u8,
+    group: Option<(&std::path::Path, &str)>,
+) -> Result<ParsedChat> {
+    // V6 already used the current sender labels.
+    let previous_labels = if previous == 6 { 0 } else { previous };
+    sender_labels::finish(&mut parsed.messages, previous_labels, group)?;
+    if matches!(previous, 1..=6) {
+        for m in &mut parsed.messages {
+            if !m.cut
+                && m.kind == "text"
+                && m.text.contains('.')
+                && m.text.contains('\n')
+                && let Some(old) = super::documents::previous_card_fingerprint(&m.text)
+                && old != m.fingerprint
+            {
+                // The sender can still change when adjacent pages are stitched.
+                m.extra["previous_text_fingerprint"] = old.into();
+            }
+        }
+    }
     Ok(parsed)
 }
 
@@ -306,7 +329,10 @@ fn parse_content_rows(
         .collect();
     let pill = region::pill(crop, &diff, raw)?;
     let mut previous = None;
-    if previous_cursor == 1 && (!paper.is_empty() || !pill.is_empty()) {
+    let migrate_photos = matches!(previous_cursor, 5 | 6) && photo.is_some();
+    if previous_cursor == 1 && (!paper.is_empty() || !pill.is_empty())
+        || migrate_photos && (!paper.is_empty() || !other.is_empty())
+    {
         previous = Some(bands::read(
             crop,
             layout,
@@ -369,6 +395,20 @@ fn parse_content_rows(
     }
     if let Some(old) = previous {
         for m in &mut messages {
+            if migrate_photos {
+                // A text-like preview may now match its original. Retain its old
+                // OCR key only as read-position evidence, never as student text.
+                if m.side == "left" && m.kind == "image" && !m.cut {
+                    let mut prior = old.iter().filter(|o| {
+                        !o.cut && o.side == m.side && o.kind == "text"
+                            && !o.fingerprint.is_empty() && within_tile(m.bounds, o.bounds)
+                    });
+                    if let (Some(row), None) = (prior.next(), prior.next()) {
+                        m.extra["previous_text_fingerprint"] = json!(row.fingerprint);
+                    }
+                }
+                continue;
+            }
             if previous_cursor == 4 {
                 if m.kind != "image" || m.side != "left" {
                     continue;
