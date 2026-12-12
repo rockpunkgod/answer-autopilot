@@ -3,6 +3,9 @@ mod diagnostics;
 mod history_crop;
 pub(crate) mod reactions;
 mod repaint;
+#[cfg(test)]
+pub(super) use repaint::RETRY as REPAINT_RETRY;
+pub(super) const PAGE_GAP: &str = "CHAT_PAGE_DISCONTINUITY";
 mod shift;
 mod tall;
 use super::{
@@ -703,7 +706,7 @@ impl NativeNavigation {
                 return Ok(Some(page));
             }
             self.observe_shift(g, &base, &page, notches);
-            unsettled = Some("CHAT_PAGE_DISCONTINUITY");
+            unsettled = Some(PAGE_GAP);
         }
         if let Some(s) = unsettled {
             self.record_failure(d, g, "viewport_changed", None);

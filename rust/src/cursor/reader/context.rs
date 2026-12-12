@@ -6,6 +6,67 @@ fn key(q: &Value) -> String {
     format!("context_attempts:{}", q["id"])
 }
 
+fn previous(db: &Connection, q: &Value) -> Result<Value> {
+    Ok(ledger::kv(db, &key(q))?
+        .filter(|v| v.is_object() && v["revision"] == q["updated_at"])
+        .unwrap_or_default())
+}
+
+pub(super) struct Step {
+    pub turn: usize,
+    pub notches: i32,
+    end_of_turn: bool,
+}
+
+impl Step {
+    // Search one full turn past the first photo, including every substep
+    // of a split turn. The result slice accumulates all earlier photos.
+    pub fn done(&self, after: &mut bool, found: &[Bubble]) -> bool {
+        if !self.end_of_turn || !found.iter().any(|m| m.kind == "image") {
+            return false;
+        }
+        std::mem::replace(after, true)
+    }
+}
+
+// Split just the interrupted turn. Replacing all fifteen turns with single
+// notches would make a previously visible fourth-page attachment unreachable.
+pub(super) fn steps(db: &Connection, q: &Value) -> Result<Vec<Step>> {
+    let prior = previous(db, q)?;
+    let split = prior["split"].as_u64();
+    let gap = db
+        .query_row(
+            "SELECT last_error FROM groups WHERE name=?",
+            [s(q, "group_name")],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let step = match prior["step"].as_i64() {
+        Some(5) => 5,
+        Some(1) => 1,
+        _ if gap.as_deref() == Some(history::GAP) => 1,
+        _ => 5,
+    };
+    let mut plan = Vec::with_capacity(20);
+    plan.push(Step {
+        turn: 0,
+        notches: 0,
+        end_of_turn: true,
+    });
+    for turn in 1..=15 {
+        let count = if Some(turn as u64) == split { step } else { 1 };
+        for part in 1..=count {
+            plan.push(Step {
+                turn,
+                notches: step / count,
+                end_of_turn: part == count,
+            });
+        }
+    }
+    Ok(plan)
+}
+
 // This conditional write is the first change in a short transaction. OCR,
 // scrolling and thumbnail IO must not hold the database writer lock.
 fn advance(db: &Connection, q: &Value, retry: Option<f64>, replace_plan: bool) -> Result<bool> {
@@ -97,29 +158,32 @@ pub(super) fn complete(
     Ok(true)
 }
 
+pub(super) enum Failure {
+    Unavailable,
+    Disconnected(usize, i32),
+    Material,
+}
+
+// Only actual searches consume a try. An unconfirmed window, title or
+// bottom of the chat cannot establish that material was missing.
 pub(super) fn failed(db: &mut Connection, q: &Value, e: &Error, when: f64) -> Result<()> {
+    record_failure(db, q, e, when, Failure::Unavailable)
+}
+
+pub(super) fn record_failure(
+    db: &mut Connection,
+    q: &Value,
+    e: &Error,
+    when: f64,
+    reason: Failure,
+) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let key = key(q);
-    let old = ledger::kv(&tx, &key)?
-        .filter(|v| v.is_object() && v["revision"] == q["updated_at"])
-        .unwrap_or_default();
-    // An unavailable client never yielded a searchable page. Do not ask the
-    // student to repeat the question after two consecutive failed captures.
-    let unavailable = match e {
-        Error::Viewport(_) => true,
-        Error::Navigation(code) => matches!(
-            code.as_str(),
-            "WECOM_NOT_RUNNING"
-                | "WECOM_NOT_RESPONDING"
-                | "WECOM_REPAINT_FAILED"
-                | "WECOM_WINDOW_TOO_SMALL"
-                | "CAPTURE_PIXELS_UNAVAILABLE"
-                | "CAPTURE_BLANK"
-                | "PRINTWINDOW_FAILED"
-                | "CHAT_SCROLL_UNAVAILABLE"
-        ),
-        Error::Database(_) => true,
-        _ => false,
+    let old = previous(&tx, q)?;
+    let unavailable = matches!(reason, Failure::Unavailable);
+    let (split, step) = match reason {
+        Failure::Disconnected(index, step) => (Some(index as u64), Some(step as i64)),
+        _ => (old["split"].as_u64(), old["step"].as_i64()),
     };
     let misses = old["misses"].as_u64().unwrap_or(0) + u64::from(!unavailable);
     let waits = if unavailable {
@@ -136,7 +200,7 @@ pub(super) fn failed(db: &mut Connection, q: &Value, e: &Error, when: f64) -> Re
         put(
             &tx,
             &key,
-            &json!({"revision":q["updated_at"], "misses":misses, "waits":waits}),
+            &json!({"revision":q["updated_at"], "misses":misses, "waits":waits, "split":split, "step":step}),
         )?;
     } else {
         tx.execute("DELETE FROM kv WHERE key=?", [key])?;
@@ -170,6 +234,15 @@ mod tests {
                VALUES(1,'fixture','甲','NEEDS_CONTEXT','SENT',123,'plan','context');"
         ).unwrap();
         (dir, store, st)
+    }
+
+    fn sizes(db: &Connection, q: &Value) -> Vec<i32> {
+        steps(db, q)
+            .unwrap()
+            .iter()
+            .skip(1)
+            .map(|s| s.notches)
+            .collect()
     }
 
     fn row(db: &Connection) -> Value {
@@ -350,7 +423,10 @@ mod tests {
         )
         .unwrap();
         for (time, e) in [
-            (150., Error::Viewport("画面重绘后仍损坏".into())),
+            (
+                150.,
+                Error::Viewport(crate::cursor::navigation::REPAINT_RETRY.into()),
+            ),
             (160., Error::Viewport("WECOM_REPAINT_FAILED".into())),
             (180., Error::Viewport("CHAT_SCROLL_UNAVAILABLE".into())),
             (220., Error::Navigation("WECOM_REPAINT_FAILED".into())),
@@ -361,17 +437,129 @@ mod tests {
             assert_eq!(current["context_searched"], 0);
         }
         let genuine = Error::Navigation("history lookup failed".into());
-        failed(db, &row(db), &genuine, 280.).unwrap();
+        record_failure(db, &row(db), &genuine, 280., Failure::Material).unwrap();
         db.execute(
             "UPDATE questions SET updated_at=124,next_try_at=0 WHERE id=1",
             [],
         )
         .unwrap();
-        failed(db, &row(db), &genuine, 290.).unwrap();
+        record_failure(db, &row(db), &genuine, 290., Failure::Material).unwrap();
         assert_eq!(row(db)["status"], "NEEDS_CONTEXT");
-        failed(db, &row(db), &genuine, 300.).unwrap();
+        record_failure(db, &row(db), &genuine, 300., Failure::Material).unwrap();
         assert_eq!(row(db)["status"], "READY");
         assert_eq!(row(db)["context_searched"], 1);
         assert_eq!(row(db)["ack_state"], "SENT");
+    }
+
+    #[test]
+    fn fs_read_097_disconnected_history_retries_with_shorter_step_then_finishes() {
+        let (_dir, mut store, _) = fixture();
+        let db = store.connection_mut();
+        let first = row(db);
+        assert_eq!(sizes(db, &first), [5; 15]);
+        let gap = Error::Viewport("CHAT_PAGE_DISCONTINUITY".into());
+        record_failure(db, &first, &gap, 100., Failure::Disconnected(1, 5)).unwrap();
+        let second = row(db);
+        assert_eq!(second["status"], "NEEDS_CONTEXT");
+        assert_eq!(second["next_try_at"], 110.);
+        assert_eq!(sizes(db, &second)[..5], [1; 5]);
+        let mut revised = second.clone();
+        revised["updated_at"] = json!(124.);
+        assert_eq!(sizes(db, &revised), [5; 15]);
+        record_failure(db, &second, &gap, 110., Failure::Disconnected(1, 5)).unwrap();
+        let done = row(db);
+        assert_eq!(done["status"], "READY");
+        assert_eq!(done["ack_state"], "SENT");
+        assert_eq!(done["context_searched"], 1);
+        assert!(ledger::kv(db, &key(&first)).unwrap().is_none());
+    }
+
+    #[test]
+    fn fs_read_098_context_preserves_search_budget_before_title_and_bottom_confirmation() {
+        let (_dir, mut store, _) = fixture();
+        let db = store.connection_mut();
+        for (time, error) in [
+            (
+                100.,
+                Error::Viewport("打开空白会话页后目标群标题未确认".into()),
+            ),
+            (
+                110.,
+                Error::Viewport("最新位置未确认，保留已读位置等待重试".into()),
+            ),
+            (130., Error::Navigation("会话名称无法确认".into())),
+            (170., Error::Navigation("搜索框内没有确认目标群名".into())),
+        ] {
+            failed(db, &row(db), &error, time).unwrap();
+            let current = row(db);
+            assert_eq!(current["status"], "NEEDS_CONTEXT");
+            assert_eq!(current["context_searched"], 0);
+            assert_eq!(previous(db, &current).unwrap()["misses"], 0);
+        }
+    }
+
+    #[test]
+    fn fs_read_099_context_retries_the_broken_turn_without_losing_prior_reach() {
+        let (_dir, mut store, _) = fixture();
+        let db = store.connection_mut();
+        let first = row(db);
+        let gap = Error::Viewport(crate::cursor::navigation::PAGE_GAP.into());
+        record_failure(db, &first, &gap, 100., Failure::Disconnected(5, 5)).unwrap();
+        let interrupted = row(db);
+        db.execute(
+            "UPDATE groups SET last_error=? WHERE name=?",
+            params![history::GAP, GROUP],
+        )
+        .unwrap();
+        failed(
+            db,
+            &interrupted,
+            &Error::Navigation("WECOM_NOT_RUNNING".into()),
+            110.,
+        )
+        .unwrap();
+        let retry = row(db);
+        let plan = sizes(db, &retry);
+        assert_eq!(plan[..4], [5; 4]);
+        assert_eq!(plan[4..9], [1; 5]);
+        assert_eq!(plan[9..], [5; 10]);
+        let mut offsets = vec![];
+        let mut offset = 0;
+        for step in &plan {
+            offset += step;
+            offsets.push(offset);
+        }
+        assert!(offsets.contains(&20));
+        assert_eq!(offset, 75);
+        assert_eq!(previous(db, &retry).unwrap()["misses"], 1);
+        assert_eq!(retry["ack_state"], "SENT");
+    }
+
+    #[test]
+    fn fs_read_100_context_reads_second_photo_before_ending_split_turn() {
+        let (_dir, mut store, _) = fixture();
+        let db = store.connection_mut();
+        let gap = Error::Viewport(crate::cursor::navigation::PAGE_GAP.into());
+        record_failure(db, &row(db), &gap, 100., Failure::Disconnected(5, 5)).unwrap();
+        let photos = found();
+        for (first, second, expected) in [(20, 23, 25), (21, 30, 30), (0, 5, 5)] {
+            let mut after = false;
+            let mut seen = Vec::new();
+            let mut at = 0;
+            for step in steps(db, &row(db)).unwrap() {
+                at += step.notches;
+                if at == first {
+                    seen.push(photos[0].clone());
+                }
+                if at == second {
+                    seen.push(photos[1].clone());
+                }
+                if step.done(&mut after, &seen) {
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), 2);
+            assert_eq!(at, expected);
+        }
     }
 }

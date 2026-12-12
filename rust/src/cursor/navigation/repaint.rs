@@ -201,7 +201,7 @@ pub(super) fn damaged(image: &RgbImage, bg: [u8; 3]) -> bool {
     })
 }
 
-const RETRY: &str = "聊天画面右侧未绘制完整，保留读位等待重绘";
+pub(in crate::cursor) const RETRY: &str = "聊天画面右侧未绘制完整，保留读位等待重绘";
 
 impl super::NativeNavigation {
     pub(super) fn capture_page(

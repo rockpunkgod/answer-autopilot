@@ -470,35 +470,29 @@ impl Reader {
         let mut found: Vec<Bubble> = vec![];
         let mut after = false;
         let mut scrolled = false;
-        let step = if db
-            .query_row("SELECT last_error FROM groups WHERE name=?", [g], |r| {
-                r.get::<_, Option<String>>(0)
-            })
-            .optional()?
-            .flatten()
-            .as_deref()
-            == Some(history::GAP)
-        {
-            1
-        } else {
-            5
-        };
-        for i in 0..=15 {
+        let steps = context::steps(db, q)?;
+        for (i, step) in steps.into_iter().enumerate() {
             cancelled(stop)?;
             if i > 0 {
                 scrolled = true;
-                let Some(p) = nav.older_for_read(d, g, &mut page, step)? else {
-                    break;
+                page = match nav.older_for_read(d, g, &mut page, step.notches) {
+                    Ok(Some(older)) => older,
+                    Ok(None) => break,
+                    Err(e) if matches!(&e, Error::Viewport(s) if s == super::navigation::PAGE_GAP) => {
+                        cancelled(stop)?;
+                        context::record_failure(
+                            db, q, &e, epoch(),
+                            context::Failure::Disconnected(step.turn, step.notches),
+                        )?;
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
                 };
-                page = p;
             }
             let messages = wrap(nav.page_messages(d, g, &page, 0)?, i);
             found = context_page(db, g, student, &since, &mut scanned, messages)?;
-            if found.iter().any(|m| m.kind == "image") {
-                if after {
-                    break;
-                }
-                after = true
+            if step.done(&mut after, &found) {
+                break;
             }
         }
         if scrolled {
@@ -514,14 +508,21 @@ impl Reader {
             evidence: None,
             model: None,
         };
-        context::complete(
+        match context::complete(
             db,
             q,
             &found,
             &mut mt,
             Path::new(st.values["wecom_cache_root"].as_str().unwrap_or_default()),
             stop,
-        )
+        ) {
+            Err(e @ (Error::Navigation(_) | Error::Input(_))) => {
+                cancelled(stop)?;
+                context::record_failure(db, q, &e, epoch(), context::Failure::Material)?;
+                Ok(false)
+            }
+            other => other,
+        }
     }
 }
 

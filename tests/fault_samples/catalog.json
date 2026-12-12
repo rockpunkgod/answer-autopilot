@@ -3026,6 +3026,46 @@
       "historical_ref": "AA-141 模拟新增第一行已写入，第二行失败而尚未保存读位的中断。"
     },
     {
+      "case_id": "FS-READ-097",
+      "domain": "reading",
+      "title": "补查历史断开时缩小步幅再试，连续两次失败结束查找，切换工单版本重置",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::context::tests::fs_read_097_disconnected_history_retries_with_shorter_step_then_finishes",
+      "historical_ref": "AA-143 相邻页没有完整重叠时，不能和企微缺窗一样永久退避。"
+    },
+    {
+      "case_id": "FS-READ-098",
+      "domain": "reading",
+      "title": "目标会话或底部尚未确认时保留原工单的查找机会",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::context::tests::fs_read_098_context_preserves_search_budget_before_title_and_bottom_confirmation",
+      "historical_ref": "AA-143 打开会话和确认底部的失败不能视作已查找题面。"
+    },
+    {
+      "case_id": "FS-READ-099",
+      "domain": "reading",
+      "title": "断页后只缩小该次翻页的步幅，保留首次完整查找范围和临时中断前的位置",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::context::tests::fs_read_099_context_retries_the_broken_turn_without_losing_prior_reach",
+      "historical_ref": "AA-143 连续小步回翻会让此前已到达的题图超出搜索范围。"
+    },
+    {
+      "case_id": "FS-READ-100",
+      "domain": "reading",
+      "title": "第一张图出现后完整检查下一轮，断页拆分后仍可找到第二张图",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::context::tests::fs_read_100_context_reads_second_photo_before_ending_split_turn",
+      "historical_ref": "AA-143 在拆分轮次的首个小步提前结束会漏掉后面的图片。"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",
