@@ -2396,7 +2396,9 @@ mod paging {
             }
         }
         for mode in ["shadow", "active", "legacy"] {
-            for case in ["clock", "partial", "growing", "repeated", "stale", "retried"] {
+            for case in [
+                "clock", "partial", "growing", "repeated", "stale", "retried",
+            ] {
                 let seen = if matches!(case, "stale" | "partial" | "clock") {
                     "2026-01-01T08:00:00+09:00"
                 } else {
