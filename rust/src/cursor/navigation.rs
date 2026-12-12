@@ -11,7 +11,6 @@ use super::{
     delivery::{Error, Result},
     desktop::{DesktopWindow, Navigation, read_view},
     fingerprint::norm_name,
-    ledger,
     receipts::{self, ChatPage, Pages},
     sidebar,
     wecom::Frame,
@@ -20,7 +19,7 @@ use answer_vision::{cache::OriginalMatcher, detector::PageOcr};
 use chrono::Local;
 use image::RgbImage;
 use rusqlite::{Connection, OptionalExtension};
-use serde_json::{Value, json};
+use serde_json::Value;
 pub use shift::content_shift;
 pub(crate) use shift::history_content_shift;
 use std::{
@@ -234,24 +233,11 @@ impl NativeNavigation {
             label_group: self.db_path.as_ref().map(|p| (p.clone(), group.to_owned())),
         })
     }
-    fn remember_count(&self, g: &str, count: u32) -> Result<()> {
-        if let Some(path) = &self.db_path {
-            let mut db = Connection::open(path)?;
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let key = format!("unread:{g}");
-            let mut old = ledger::kv(&tx, &key)?.unwrap_or_else(|| json!({}));
-            let n = old["count"]
-                .as_u64()
-                .unwrap_or_default()
-                .max(u64::from(count));
-            old["count"] = json!(n);
-            old["opened"] = json!(true);
-            ledger::put(&tx, &key, &old)?;
-            tx.commit()?;
-        }
-        Ok(())
-    }
     pub fn select_group(&mut self, d: &mut DesktopWindow, g: &str) -> Result<()> {
+        let path = self.db_path.clone();
+        super::reader::select_with_pending(path.as_deref(), g, || self.select_for_read(d, g))
+    }
+    pub(super) fn select_for_read(&mut self, d: &mut DesktopWindow, g: &str) -> Result<()> {
         let mut frame = grab(d)?;
         let mut v = match view(d, &frame) {
             Ok(v) => v,
@@ -307,18 +293,23 @@ impl NativeNavigation {
                     }
                     frame = result;
                 }
-                if let Some(Some(n)) = counts.get(g) {
-                    if *n > 0 {
-                        self.remember_count(g, *n)?;
+                let mut select = || {
+                    click(d, &frame, choices[0])?;
+                    wait(600);
+                    let opened = grab(d)?;
+                    if !controls::title_matches(&view(d, &opened)?.title, g, &d.groups) {
+                        return Err(viewport("打开空白会话页后目标群标题未确认"));
                     }
+                    Ok(())
+                };
+                if let (Some(path), Some(&Some(count))) = (&self.db_path, counts.get(g))
+                    && count > 0
+                {
+                    let mut db = Connection::open(path)?;
+                    super::reader::select_unread(&mut db, g, Some(count), select)?;
+                    return Ok(());
                 }
-                click(d, &frame, choices[0])?;
-                wait(600);
-                let opened = grab(d)?;
-                if !controls::title_matches(&view(d, &opened)?.title, g, &d.groups) {
-                    return Err(viewport("打开空白会话页后目标群标题未确认"));
-                }
-                return Ok(());
+                return select();
             }
             Err(e) => return Err(e),
         };
@@ -532,8 +523,8 @@ impl NativeNavigation {
                     stable = true;
                 }
                 f = next;
-                if timeouts >= 2 && active {
-                    return Err(viewport("CHAT_SCROLL_UNAVAILABLE"));
+                if timeouts >= 2 {
+                    require_wheel(active || intake, sent)?;
                 }
                 if stable && sent || timeouts >= 2 {
                     break;
@@ -664,6 +655,11 @@ impl NativeNavigation {
             if base.same(&page) {
                 continue;
             }
+            if repainted.is_some() && !sent && !measured_motion(&base, &page) {
+                // A changed pixel can be an animation. Keep sampling until
+                // movement is measurable, or retry with the same read position.
+                continue;
+            }
             if !active {
                 let shift = self.observe_shift(g, &base, &page, notches);
                 let back = if shift == Some(-1) && notches > 1 {
@@ -682,7 +678,8 @@ impl NativeNavigation {
                     0
                 };
                 if back > 0 {
-                    self.scroll(d, &page, -back)?;
+                    let corrected = self.scroll(d, &page, -back)?;
+                    require_wheel(repainted.is_some(), corrected)?;
                     wait(400);
                     page = self.capture_page(d, g, repainted.as_mut())?;
                     self.observe_shift(g, &base, &page, notches - back);
@@ -712,12 +709,24 @@ impl NativeNavigation {
             self.record_failure(d, g, "viewport_changed", None);
             return Err(viewport(s));
         }
-        if active && !sent {
-            return Err(viewport("CHAT_SCROLL_UNAVAILABLE"));
-        }
+        require_wheel(active || repainted.is_some(), sent)?;
         Ok(None)
     }
 }
+
+fn measured_motion(old: &Screen, new: &Screen) -> bool {
+    old.frame.window == new.frame.window
+        && history_content_shift(&old.bitmap, old.layout.chat, &new.bitmap, new.layout.chat)
+            .is_some_and(|shift| shift > 0)
+}
+
+fn require_wheel(required: bool, sent: bool) -> Result<()> {
+    if required && !sent {
+        return Err(viewport("CHAT_SCROLL_UNAVAILABLE"));
+    }
+    Ok(())
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct BottomEvidence {
     pub confirmed: bool,

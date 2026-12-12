@@ -1688,6 +1688,9 @@ mod paging {
                 rusqlite::params![errors, GROUP],
             )
             .unwrap();
+            if errors > 0 {
+                prior_searches(db, errors);
+            }
         })
     }
     /// Leaves the count of unconfirmed reads as a round of them would: when the first and the
@@ -1769,6 +1772,13 @@ mod paging {
         (format!("{outcome}{alert}"), asked, reads)
     }
     pub const GROUP: &str = "fixture-group";
+    fn prior_searches(db: &rusqlite::Connection, n: u64) {
+        use answer_autopilot::cursor::{delivery::Error, reader::record_read};
+        for i in 0..n {
+            let miss = Error::Navigation("正在重新定位已读消息（合成回查）".into());
+            record_read(db, GROUP, Some(&miss), 1000. + i as f64 * 10., "fixture").unwrap();
+        }
+    }
     /// A group read before, with the stored rows (oldest first) and the paragraphs we sent.
     fn fixture(stored: &[(&str, &str)], sent: &[&str], seen: &str) -> (tempfile::TempDir, Store) {
         use answer_autopilot::cursor::ledger::{Receipt, append_at};
@@ -1815,8 +1825,21 @@ mod paging {
         expected: usize,
     ) -> std::result::Result<(String, usize), (answer_autopilot::cursor::delivery::Error, usize)>
     {
+        attempt_with_history(dir, store, latest, confirmed, later, expected, 20)
+    }
+
+    fn attempt_with_history(
+        dir: &tempfile::TempDir,
+        store: &mut Store,
+        latest: Vec<ChatMessage>,
+        confirmed: bool,
+        later: i64,
+        expected: usize,
+        available: usize,
+    ) -> std::result::Result<(String, usize), (answer_autopilot::cursor::delivery::Error, usize)>
+    {
         let latest = wrap(latest, 0);
-        let older = (1..=20)
+        let older = (1..=available)
             .map(|i| {
                 wrap(
                     vec![message("left", "合成学生", &format!("更早的第{i}条消息"))],
@@ -2156,6 +2179,7 @@ mod paging {
                     result.is_err() || result.unwrap().0.is_empty(),
                     "must not reingest 甲"
                 );
+                prior_searches(db, 2);
                 let retries = json!({"initialized":1,"error_count":2});
                 for extra in [false, true] {
                     let mut visible = changed.clone();
@@ -2462,6 +2486,9 @@ mod paging {
                     },
                     0,
                 );
+                if case == "retried" {
+                    prior_searches(db, 2);
+                }
                 let state = json!({"initialized":1,"error_count":if case=="retried"{2}else{0}});
                 let request = Request {
                     st: &st,
@@ -2822,6 +2849,70 @@ mod paging {
             assert!(err.to_string().contains("最新位置未确认"));
             assert_eq!(pages, 0);
             assert_eq!(captures().len(), 4);
+        }
+    }
+
+    #[test]
+    fn fs_read_090_client_outage_is_not_an_exhausted_anchor_search() {
+        use answer_autopilot::cursor::{delivery::Error, reader::record_read};
+
+        let start = utc("2026-01-01T00:50:00+09:00").timestamp() as f64;
+        for reason in [
+            "WECOM_NOT_RUNNING",
+            "WECOM_NOT_RESPONDING",
+            "CAPTURE_PIXELS_UNAVAILABLE",
+        ] {
+            let (dir, mut store) = fixture(&[("right", STORED)], &[], "2026-01-01T00:42:00+09:00");
+            let db = store.connection();
+            for previous in [1100., 1090., 1070., 1030., 950., 790., 490., 190.] {
+                record_read(
+                    db,
+                    GROUP,
+                    Some(&Error::Navigation(reason.into())),
+                    start - previous,
+                    "fixture",
+                )
+                .unwrap();
+            }
+            let latest = || vec![message("right", "", "合成群里画面暂未同步的新消息")];
+            for (later, asked, delay) in [(0, 15, 10.), (10, 30, 20.)] {
+                let (err, actual) =
+                    attempt_with_history(&dir, &mut store, latest(), true, later, 0, 125)
+                        .expect_err("a client outage never looked for the anchor");
+                assert!(err.to_string().contains("正在重新定位已读消息"));
+                assert_eq!(actual, asked, "{reason}");
+                let now = start + later as f64;
+                let db = store.connection();
+                record_read(db, GROUP, Some(&err), now, "fixture").unwrap();
+                let retry: f64 = db
+                    .query_row("SELECT retry_at FROM groups WHERE name=?", [GROUP], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(retry, now + delay, "{reason}");
+                if later == 0 {
+                    record_read(
+                        db,
+                        GROUP,
+                        Some(&Error::Viewport("暂时无法确认窗口".into())),
+                        now,
+                        "fixture",
+                    )
+                    .unwrap();
+                }
+            }
+            // Only two actual unsuccessful searches allow the existing fallback.
+            let (outcome, pages) =
+                attempt_with_history(&dir, &mut store, latest(), true, 30, 0, 125).unwrap();
+            assert_eq!(pages, 120);
+            assert_eq!(outcome, "ok:1");
+            record_read(store.connection(), GROUP, None, start + 30., "fixture").unwrap();
+            assert!(
+                store
+                    .get(&format!("anchor_retries:{GROUP}"))
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 

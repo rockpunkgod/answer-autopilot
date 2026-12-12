@@ -2956,6 +2956,76 @@
       "historical_ref": "AA-140 视口错误不会清空上次普通失败计数，重启后只看普通计数会把同一个窗口错误提前十秒。"
     },
     {
+      "case_id": "FS-READ-090",
+      "domain": "reading",
+      "title": "离线和截图失败不消耗定位旧消息的次数，恢复后仍按 15、30 和配置上限查找",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_090_client_outage_is_not_an_exhausted_anchor_search",
+      "historical_ref": "AA-141 连续八次窗口错误后，旧版恢复首帧即使用最大预算并直接重建读位。覆盖中途视口失败和成功后归零。"
+    },
+    {
+      "case_id": "FS-READ-091",
+      "domain": "reading",
+      "title": "确认群标题后才记录本批已打开，旧批未收完时新角标按增长量累加",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::schedule::tests::fs_read_091_badges_advance_only_after_verified_selection",
+      "historical_ref": "AA-142 切群失败时重复角标虚增，已打开批次后新角标从一条涨到两条被少算。覆盖空会话、重新连接及旧版记录。"
+    },
+    {
+      "case_id": "FS-READ-092",
+      "domain": "reading",
+      "title": "补语境仅对原工单版本原子提交，人工接管、跳过、补发或第二张图失败均不留部分记录",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::context::tests::fs_read_092_context_batch_checks_revision_and_commits_all_or_none",
+      "historical_ref": "AA-143 另一连接在第二张图片准备期间改动工单。覆盖后续写库报错、缩略图、待判补发及重复执行。"
+    },
+    {
+      "case_id": "FS-READ-093",
+      "domain": "reading",
+      "title": "客户端缺窗不消耗补语境次数，退避时让出后续任务，恢复后保留收到状态",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::context::tests::fs_read_093_missing_window_defers_only_affected_context_without_spending_searches",
+      "historical_ref": "AA-143 企微不在时两次失败被当作已查完。真实查找失败仍按原有次数结束，重收后独立计数。"
+    },
+    {
+      "case_id": "FS-READ-094",
+      "domain": "reading",
+      "title": "收题或补语境滚轮超时且画面未动时保留读位，发送回读沿用原判据",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::repaint::tests::fs_read_094_intake_scroll_timeout_is_not_the_end_of_history",
+      "historical_ref": "AA-143 只有已发送滚轮且页面不动才能用作查完历史的证据。"
+    },
+    {
+      "case_id": "FS-READ-095",
+      "domain": "reading",
+      "title": "发送或查回执时切群也按已核对标题标记旧批，不更新其他群",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::schedule::tests::fs_read_095_navigation_preserves_batch_across_send_and_readback",
+      "historical_ref": "AA-142 有待收角标的群在读群之前先被发送任务打开，之后新批角标要保留。"
+    },
+    {
+      "case_id": "FS-READ-096",
+      "domain": "reading",
+      "title": "未保存新读位前真实消息尾部变化时，回查次数不得继承",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::schedule::tests::fs_read_096_search_budget_tracks_the_actual_message_tail",
+      "historical_ref": "AA-141 模拟新增第一行已写入，第二行失败而尚未保存读位的中断。"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

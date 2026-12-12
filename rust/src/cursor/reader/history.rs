@@ -5,6 +5,19 @@ use image::RgbImage;
 use rusqlite::OptionalExtension;
 pub(super) const GAP: &str = "补读未读数时两屏之间未能连上，保留读位并缩小步幅重试";
 pub(super) const UNCONFIRMED: &str = "最新位置未确认，保留已读位置";
+pub(super) const RELOCATING: &str = "正在重新定位已读消息";
+
+pub(super) fn search_key(group: &str) -> String {
+    format!("anchor_retries:{group}")
+}
+
+pub(super) fn missed_searches(db: &Connection, group: &str, last_id: i64) -> Result<u64> {
+    Ok(ledger::kv(db, &search_key(group))?
+        .filter(|v| v["last_id"].as_i64() == Some(last_id))
+        .and_then(|v| v["misses"].as_u64())
+        .unwrap_or_default()
+        .min(2))
+}
 pub(super) fn unconfirmed_budget(st: &Settings) -> f64 {
     let ack = st.values["ack_deadline_minutes"].as_f64().unwrap_or(15.);
     let settle = st.values["settle_seconds"].as_f64().unwrap_or(120.);
@@ -388,7 +401,14 @@ fn select_view(
         .as_f64()
         .unwrap_or_default();
     let initialized = truthy(&r.group_state["initialized"]);
-    let fail = r.group_state["error_count"].as_u64().unwrap_or(0);
+    // A failed window capture has not searched any pages. Only real misses
+    // at this saved read position advance the 15/30/configured page ladder.
+    let fail = if r.group_state["error_count"].as_u64().unwrap_or(0) > 0 {
+        let last_id = tail_all.first().and_then(|m| m["id"].as_i64()).unwrap_or(0);
+        missed_searches(db, g, last_id)?
+    } else {
+        0
+    };
     // The first screen is known to be at or past the stored messages: the bottom was confirmed,
     // or it shows a time label later than the newest stored one. Without that it may be old
     // history, so the search stays short and the read position is never rebuilt from it.
@@ -773,6 +793,6 @@ fn select_view(
     }
     record!("anchor_not_found", "retry", true);
     Err(Error::Navigation(format!(
-        "正在重新定位已读消息（已查找 {pages} 页），保留原读取位置并自动重试"
+        "{RELOCATING}（已查找 {pages} 页），保留原读取位置并自动重试"
     )))
 }

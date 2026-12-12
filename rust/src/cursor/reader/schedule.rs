@@ -67,7 +67,7 @@ impl ReadJob {
 }
 const MIN_READ_INTERVAL: f64 = 10.;
 
-fn retry_delay(count: u64) -> f64 {
+pub(super) fn retry_delay(count: u64) -> f64 {
     (10u64 << count.saturating_sub(1).min(5)).min(300) as f64
 }
 
@@ -183,8 +183,8 @@ pub fn record_read(
             params![at, g],
         )?;
         db.execute(
-            "DELETE FROM kv WHERE key IN (?,?)",
-            [key, history::unconfirmed_key(g)],
+            "DELETE FROM kv WHERE key IN (?,?,?)",
+            [key, history::unconfirmed_key(g), history::search_key(g)],
         )?;
         return Ok(());
     };
@@ -209,11 +209,22 @@ pub fn record_read(
         }
     } else {
         db.execute("DELETE FROM kv WHERE key=?", [key])?;
-        let count = db.query_row(
-            "SELECT COALESCE(error_count,0)+1 FROM groups WHERE name=?",
-            [g],
-            |row| row.get::<_, u64>(0),
-        )?;
+        let count = if msg.starts_with(history::RELOCATING) {
+            let last_id = reader_data::latest_on_screen(db, g)?;
+            let attempts = history::missed_searches(db, g, last_id)? + 1;
+            put(
+                db,
+                &history::search_key(g),
+                &json!({"last_id":last_id, "misses":attempts}),
+            )?;
+            attempts
+        } else {
+            db.query_row(
+                "SELECT COALESCE(error_count,0)+1 FROM groups WHERE name=?",
+                [g],
+                |row| row.get::<_, u64>(0),
+            )?
+        };
         let delay = retry_delay(count);
         db.execute(
             "UPDATE groups SET last_error=?,error_count=?,retry_at=? WHERE name=?",
@@ -285,12 +296,16 @@ impl Reader {
         let mut e = ledger::kv(&tx, &key)?.unwrap_or_else(|| json!({}));
         let before = e["count"].as_u64().unwrap_or(0);
         let opened = truthy(&e["opened"]);
-        let total = if opened {
-            before.saturating_add(count.into())
+        // An absolute badge can grow while a previous opened batch is
+        // still waiting for intake. Count only the growth of this batch.
+        let prior = if opened {
+            before.max(e["above"].as_u64().unwrap_or(0))
         } else {
-            before.max(count.into())
+            e["prior"].as_u64().unwrap_or(0).min(before)
         };
+        let total = before.max(prior.saturating_add(count.into()));
         if total != before || opened {
+            e["prior"] = prior.into();
             e["count"] = total.into();
             e["opened"] = false.into();
             e["at"] = when.into();
@@ -602,14 +617,37 @@ impl Reader {
             });
         }
         let context = self.scheduling.tasks.entry("context".into()).or_default();
-        if let Some(q) = rows(
+        context.wake = 0.;
+        context.note.clear();
+        let candidates = rows(
             db,
-            "SELECT * FROM questions WHERE status='NEEDS_CONTEXT' ORDER BY id",
+            "SELECT q.*, EXISTS(SELECT 1 FROM kv WHERE key='review:'||q.id) AS pending_review
+             FROM questions q WHERE status='NEEDS_CONTEXT' ORDER BY id",
             [],
-        )?
-        .into_iter()
-        .find(|q| enabled.contains(s(q, "group_name")))
-        {
+        )?;
+        let next = candidates.into_iter().find(|q| {
+            if !enabled.contains(s(q, "group_name")) {
+                return false;
+            }
+            if truthy(&q["pending_review"]) {
+                if context.note.is_empty() {
+                    context.note = format!("#{} 等待核对学生补发", q["id"]);
+                }
+                return false;
+            }
+            let due = q["next_try_at"].as_f64().unwrap_or(0.);
+            if due <= when {
+                return true;
+            }
+            if context.wake <= 0. || due < context.wake {
+                context.wake = due;
+                context.note = format!("#{} 等待重试补查聊天记录", q["id"]);
+            }
+            false
+        });
+        if let Some(q) = next {
+            context.note.clear();
+            context.wake = 0.;
             if context.ready_since <= 0. {
                 context.ready_since = when
             }
@@ -653,26 +691,14 @@ impl Reader {
         let task = self.scheduling.tasks.entry(job.name.clone()).or_default();
         let note = task.start(time);
         if job.kind == "context" {
-            let id = job.question["id"].as_i64();
-            if let Err(e) = self.fill_context(db, d, nav, st, &job.question, stop) {
-                cancelled(stop)?;
-                let key = format!("context_attempts:{}", job.question["id"]);
-                let n = ledger::kv(db, &key)?.and_then(|v| v.as_u64()).unwrap_or(0) + 1;
-                put(db, &key, &json!(n))?;
-                notice(
-                    db,
-                    g,
-                    id,
-                    &now(),
-                    "WARN",
-                    &format!("{g}：往前找题面失败（第 {n} 次）：{e}"),
-                )?;
-                if n >= 2 {
-                    db.execute("UPDATE questions SET status='READY',context_searched=1 WHERE id=? AND status='NEEDS_CONTEXT'",[id])?;
+            return match self.fill_context(db, d, nav, st, &job.question, stop) {
+                Ok(applied) => Ok(applied),
+                Err(e) => {
+                    cancelled(stop)?;
+                    context::failed(db, &job.question, &e, epoch())?;
+                    Ok(false)
                 }
-                return Ok(false);
-            }
-            return Ok(true);
+            };
         }
         if !note.is_empty() {
             notice(
@@ -842,6 +868,94 @@ mod tests {
         reader.scheduling.animation = ReactionView::from_read(GROUP, &read);
         reader.set_read_view(GROUP, None);
         assert!(reader.scheduling.animation.is_none());
+    }
+
+    #[test]
+    fn fs_read_091_badges_advance_only_after_verified_selection() {
+        let (_dir, mut store, _, _) = fixture();
+        let db = store.connection_mut();
+        let count = |db: &Connection| ledger::kv(db, "unread:fixture").unwrap().unwrap();
+        Reader::note_unread(db, GROUP, 3, START).unwrap();
+        for badge in [None, Some(3)] {
+            let failed = select_unread(db, GROUP, badge, || {
+                Err(Error::Navigation("WECOM_NOT_RUNNING".into()))
+            });
+            assert!(failed.is_err());
+            Reader::note_unread(db, GROUP, 3, START + 1.).unwrap();
+            assert_eq!(count(db)["count"], 3);
+            assert!(!truthy(&count(db)["opened"]));
+        }
+        let failed = select_unread(db, GROUP, Some(5), || {
+            Err(Error::Viewport("title mismatch".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(count(db)["count"], 5);
+        let selected = select_unread(db, GROUP, Some(5), || Ok(())).unwrap();
+        assert_eq!(selected["count"], 5);
+        assert!(truthy(&selected["opened"]));
+        for (i, n) in [1, 1, 2, 1, 2].into_iter().enumerate() {
+            Reader::note_unread(db, GROUP, n, START + 10. + i as f64).unwrap();
+            assert_eq!(count(db)["count"], if i < 2 { 6 } else { 7 });
+        }
+        // A second connection has only persisted state, like a fresh reader.
+        let mut fresh = Connection::open(db.path().unwrap()).unwrap();
+        Reader::note_unread(&mut fresh, GROUP, 4, START + 30.).unwrap();
+        assert_eq!(count(db)["count"], 9);
+        put(db, "unread:fixture", &json!({"count":7, "above":10})).unwrap();
+        Reader::note_unread(db, GROUP, 2, START + 32.).unwrap();
+        let old = select_unread(db, GROUP, None, || Ok(())).unwrap();
+        assert_eq!(old["count"], 7);
+        assert_eq!(old["above"], 10);
+        Reader::note_unread(db, GROUP, 1, START + 40.).unwrap();
+        assert_eq!(count(db)["count"], 11);
+        Reader::note_unread(db, GROUP, 2, START + 41.).unwrap();
+        assert_eq!(count(db)["count"], 12);
+        put(db, "unread:fixture", &json!({"above":7, "opened":true})).unwrap();
+        Reader::note_unread(db, GROUP, 1, START + 42.).unwrap();
+        assert_eq!(count(db)["count"], 8);
+    }
+
+    #[test]
+    fn fs_read_095_navigation_preserves_batch_across_send_and_readback() {
+        let (_dir, mut store, _, _) = fixture();
+        let db = store.connection_mut();
+        let path = Path::new(db.path().unwrap()).to_path_buf();
+        Reader::note_unread(db, GROUP, 3, START).unwrap();
+        assert!(
+            select_with_pending(Some(&path), GROUP, || {
+                Err(Error::Navigation("GROUP_NOT_FOUND".into()))
+            })
+            .is_err()
+        );
+        Reader::note_unread(db, GROUP, 3, START + 1.).unwrap();
+        select_with_pending(Some(&path), GROUP, || Ok(())).unwrap();
+        Reader::note_unread(db, GROUP, 2, START + 2.).unwrap();
+        let saved = ledger::kv(db, "unread:fixture").unwrap().unwrap();
+        assert_eq!(saved["count"], 5);
+        select_with_pending(Some(&path), "other", || Ok(())).unwrap();
+        assert_eq!(ledger::kv(db, "unread:fixture").unwrap(), Some(saved));
+        assert!(ledger::kv(db, "unread:other").unwrap().is_none());
+    }
+
+    #[test]
+    fn fs_read_096_search_budget_tracks_the_actual_message_tail() {
+        let (_dir, store, _, _) = fixture();
+        let db = store.connection();
+        let miss = Error::Navigation(history::RELOCATING.to_owned());
+        for offset in [0., 10.] {
+            record_read(db, GROUP, Some(&miss), START + offset, "fixture").unwrap();
+        }
+        assert_eq!(history::missed_searches(db, GROUP, 0).unwrap(), 2);
+        // One new row committed before a failure prevented save_boundary.
+        db.execute(
+            "INSERT INTO messages(group_name,side,sender,kind,role) VALUES(?,'left','甲','text','student')",
+            [GROUP],
+        ).unwrap();
+        let last = reader_data::latest_on_screen(db, GROUP).unwrap();
+        assert_ne!(last, 0);
+        assert_eq!(history::missed_searches(db, GROUP, last).unwrap(), 0);
+        record_read(db, GROUP, Some(&miss), START + 30., "fixture").unwrap();
+        assert_eq!(history::missed_searches(db, GROUP, last).unwrap(), 1);
     }
 
     #[test]

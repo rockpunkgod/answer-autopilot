@@ -1,4 +1,5 @@
 //! The verified-window reader, including absolute unread counts, cursor migration and multi-photo recovery.
+mod context;
 pub mod history;
 mod material;
 mod schedule;
@@ -163,6 +164,46 @@ impl history::History for WindowHistory<'_> {
         Ok(self.edge.clone())
     }
 }
+// A badge belongs to the current unopened batch until the actual target
+// title has been verified. Keep the observation even if selection fails.
+pub(super) fn select_unread(
+    db: &mut Connection,
+    group: &str,
+    badge: Option<u32>,
+    select: impl FnOnce() -> Result<()>,
+) -> Result<Value> {
+    if let Some(count) = badge.filter(|&n| n > 0) {
+        Reader::note_unread(db, group, count, epoch())?;
+    }
+    select()?;
+    mark_opened(db, group)
+}
+
+fn mark_opened(db: &Connection, group: &str) -> Result<Value> {
+    let key = format!("unread:{group}");
+    let mut unread = ledger::kv(db, &key)?.unwrap_or_else(|| json!({}));
+    if truthy(&unread) && !truthy(&unread["opened"]) {
+        unread["opened"] = true.into();
+        put(db, &key, &unread)?;
+    }
+    Ok(unread)
+}
+
+// A send or receipt lookup can also consume the visible badge before the
+// next intake turn. Record only the already observed batch after title check.
+pub(super) fn select_with_pending(
+    path: Option<&Path>,
+    group: &str,
+    select: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    select()?;
+    if let Some(path) = path {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        mark_opened(&db, group)?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Reader {
     last_view: HashMap<String, String>,
@@ -183,14 +224,8 @@ impl Reader {
         cancelled(stop)?;
         nav.chat_minimum = Some(st.min_chat_size());
         let key = format!("unread:{g}");
-        let mut unread = ledger::kv(db, &key)?.unwrap_or_else(|| json!({}));
-        if truthy(&unread) && !truthy(&unread["opened"]) {
-            unread["opened"] = true.into();
-            put(db, &key, &unread)?
-        }
-        nav.select_group(d, g)?;
+        let mut unread = select_unread(db, g, None, || nav.select_for_read(d, g))?;
         self.scheduling.current = g.into();
-        unread = ledger::kv(db, &key)?.unwrap_or(unread);
         let expected = unread["count"].as_u64().unwrap_or(0) as usize;
         let (mut frame, bottom) = nav.latest_for_read(d, g)?;
         let sig = frame.signature();
@@ -414,7 +449,7 @@ impl Reader {
         st: &Settings,
         q: &Value,
         stop: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         nav.chat_minimum = Some(st.min_chat_size());
         let g = s(q, "group_name");
         let student = s(q, "student");
@@ -426,9 +461,9 @@ impl Reader {
             &format!("{g}：往前翻聊天记录，为 {student} 找题面"),
         )?;
         self.set_read_view(g, None);
-        nav.select_group(d, g)?;
+        select_unread(db, g, None, || nav.select_for_read(d, g))?;
         self.scheduling.current = g.into();
-        let (mut page, _) = nav.latest(d, g, false)?;
+        let (mut page, _) = nav.latest_for_read(d, g)?;
         let since =
             (Local::now() - TimeDelta::hours(24)).to_rfc3339_opts(SecondsFormat::Secs, false);
         let mut scanned = Vec::new();
@@ -452,7 +487,7 @@ impl Reader {
             cancelled(stop)?;
             if i > 0 {
                 scrolled = true;
-                let Some(p) = nav.older(d, g, &mut page, step)? else {
+                let Some(p) = nav.older_for_read(d, g, &mut page, step)? else {
                     break;
                 };
                 page = p;
@@ -467,7 +502,7 @@ impl Reader {
             }
         }
         if scrolled {
-            nav.latest(d, g, false)?;
+            nav.latest_for_read(d, g)?;
         }
         nav.capture(d, g)?;
         let mut mt = material::NativeMaterial {
@@ -479,52 +514,14 @@ impl Reader {
             evidence: None,
             model: None,
         };
-        let mut pictures = 0;
-        for (i, m) in found.iter().enumerate() {
-            let (text, p) = if m.kind == "image" {
-                pictures += 1;
-                mt.photo(db, i)?
-            } else if truthy(&m.extra["file"]) {
-                (
-                    documents::message_text(
-                        &m.extra["file"],
-                        Path::new(st.values["wecom_cache_root"].as_str().unwrap_or_default()),
-                        epoch(),
-                    ),
-                    None,
-                )
-            } else {
-                (m.text.clone(), None)
-            };
-            db.execute("INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,image_path,role,question_id,seen_at) VALUES(?,'left',?,?,?,?,?,'context',?,?)",params![g,student,m.kind,m.fingerprint,text,p,id,now()])?;
-            if m.kind == "image" {
-                mt.save_thumb(i, db.last_insert_rowid())
-            }
-        }
-        db.execute("UPDATE questions SET status='READY',context_searched=1,context_plan=NULL,plan=NULL WHERE id=?",[id])?;
-        if found.is_empty() {
-            notice(
-                db,
-                g,
-                id,
-                &now(),
-                "WARN",
-                &format!("{g}：往前没找到 {student} 这道题的题面，将请学生补发"),
-            )?
-        } else {
-            notice(
-                db,
-                g,
-                id,
-                &now(),
-                "INFO",
-                &format!(
-                    "{g}：往前为 {student} 找到 {pictures} 张图片、{} 条文字，补进题面",
-                    found.len() - pictures
-                ),
-            )?
-        }
-        Ok(())
+        context::complete(
+            db,
+            q,
+            &found,
+            &mut mt,
+            Path::new(st.values["wecom_cache_root"].as_str().unwrap_or_default()),
+            stop,
+        )
     }
 }
 

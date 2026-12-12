@@ -45,8 +45,9 @@ impl WindowJobs {
         let row = if action == "context" {
             let Some(row) = rows(
                 &db,
-                "SELECT * FROM questions WHERE id=? AND group_name=? AND status='NEEDS_CONTEXT'",
-                params![request["id"].as_i64(), group],
+                "SELECT * FROM questions WHERE id=? AND group_name=? AND status='NEEDS_CONTEXT'
+                    AND next_try_at<=? AND NOT EXISTS(SELECT 1 FROM kv WHERE key='review:'||questions.id)",
+                params![request["id"].as_i64(), group, epoch()],
             )?
             .pop() else {
                 return Ok(json!({"executed":false}));

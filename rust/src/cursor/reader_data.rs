@@ -328,7 +328,10 @@ pub fn reset(
             }
         }
     }
-    tx.execute("DELETE FROM kv WHERE key=?", [format!("calibrate:{g}")])?;
+    tx.execute(
+        "DELETE FROM kv WHERE key IN (?,?)",
+        [format!("calibrate:{g}"), format!("anchor_retries:{g}")],
+    )?;
     tx.execute(
         "UPDATE groups SET initialized=1,error_count=0,retry_at=0,last_error=NULL WHERE name=?",
         [g],
@@ -596,6 +599,7 @@ pub fn save_boundary(
     let state = super::state::captured(messages, at, &ledger::recent(db, g, 60)?);
     let preview = s(last, "text").chars().take(40).collect::<String>();
     let tx = db.transaction()?;
+    tx.execute("DELETE FROM kv WHERE key=?", [format!("anchor_retries:{g}")])?;
     ledger::put(
         &tx,
         &format!("read_boundary:{g}"),

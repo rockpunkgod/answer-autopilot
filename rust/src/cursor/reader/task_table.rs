@@ -86,8 +86,13 @@ impl Reader {
         }
         let job = ready.iter().find(|j| j.kind == "context");
         let t = self.scheduling.tasks.get("context");
+        let retry = t.map(|t| t.wake).filter(|&wake| wake > when);
+        if let Some(wake) = retry {
+            deadline = deadline.min(wake);
+        }
         let mut note = job
             .map(|j| format!("#{} {} 缺题面", j.question["id"], s(&j.question, "student")))
+            .or_else(|| t.filter(|t| !t.note.is_empty()).map(|t| t.note.clone()))
             .unwrap_or_else(|| "没有缺题面的题".into());
         if job.is_some_and(|j| j.priority > 2)
             && let Some(t) = t
@@ -97,7 +102,7 @@ impl Reader {
                 (when - t.ready_since).round_ties_even() as i64
             )
         }
-        result.push(json!({"name":"context","kind":"context","group":job.map(|j|&j.group),"state":if job.is_some(){"READY"}else{"BLOCKED"},"priority":job.map_or(2,|j|j.priority),"wait":null,"last_run":t.map_or(0.,|t|t.last_run),"runs":t.map_or(0,|t|t.runs),"note":note}));
+        result.push(json!({"name":"context","kind":"context","group":job.map(|j|&j.group),"state":if job.is_some(){"READY"}else{"BLOCKED"},"priority":job.map_or(2,|j|j.priority),"wait":retry.map(|at| (at-when).round_ties_even() as i64),"last_run":t.map_or(0.,|t|t.last_run),"runs":t.map_or(0,|t|t.runs),"note":note}));
         Ok((result, (deadline - when).max(0.3)))
     }
 }

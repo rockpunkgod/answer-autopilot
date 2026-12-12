@@ -381,7 +381,7 @@ mod tests {
                 let border = if ragged { 780 - z % 20 } else { 784 };
                 let leading = (680..border).contains(&x)
                     && fills.iter().any(|&(a, b)| (a..b).contains(&z))
-                    && (!stripes || z % 4 == 0);
+                    && (!stripes || z.is_multiple_of(4));
                 let trailing = (450..680).contains(&x)
                     && [122, 300, 502]
                         .into_iter()
@@ -498,6 +498,43 @@ mod tests {
             reactions: None,
             label_group: None,
         }
+    }
+
+    #[test]
+    fn fs_read_094_intake_scroll_timeout_is_not_the_end_of_history() {
+        use super::super::{measured_motion, require_wheel};
+        use crate::cursor::delivery::Error;
+        assert!(matches!(
+            require_wheel(true, false),
+            Err(Error::Viewport(code)) if code == "CHAT_SCROLL_UNAVAILABLE"
+        ));
+        assert!(require_wheel(true, true).is_ok());
+        assert!(require_wheel(false, false).is_ok());
+        let mut base = screen("normal");
+        let mut page = screen("normal");
+        let sample = |x: u32, y: u32| Rgb([(((x / 26 + 13) * (y + 17) + y * y) % 239) as u8; 3]);
+        base.bitmap = Arc::new(RgbImage::from_fn(800, 480, sample));
+        page.bitmap = base.bitmap.clone();
+        Arc::make_mut(&mut page.bitmap).put_pixel(225, 240, Rgb([250; 3]));
+        assert!(!base.same(&page));
+        assert!(!measured_motion(&base, &page));
+        page.bitmap = Arc::new(RgbImage::from_fn(800, 480, |x, y| {
+            if y < 36 { Rgb(BG) } else { sample(x, y - 36) }
+        }));
+        // The same pattern repeats every 239 rows. Both 36 and 275 match,
+        // so a timed-out wheel cannot be accepted on that evidence alone.
+        assert!(!measured_motion(&base, &page));
+        let distinct = |x: u32, y: u32| {
+            let seed = ((x / 26 + 13) * (y + 17) + y * y).wrapping_mul(0x9e37_79b9);
+            Rgb([(seed >> 24) as u8; 3])
+        };
+        base.bitmap = Arc::new(RgbImage::from_fn(800, 480, distinct));
+        page.bitmap = Arc::new(RgbImage::from_fn(800, 480, |x, y| {
+            if y < 36 { Rgb(BG) } else { distinct(x, y - 36) }
+        }));
+        assert!(measured_motion(&base, &page));
+        page.frame.window += 1;
+        assert!(!measured_motion(&base, &page));
     }
 
     #[test]
