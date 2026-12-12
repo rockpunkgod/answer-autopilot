@@ -11,6 +11,23 @@ pub fn task_grammar_evidence(
 ) -> Value {
     let mut out = grammar_blank_evidence(catalog, &q["cleaned_images"], images, numbers, material);
     let selected = set(images);
+    // Draft construction already scopes grading to the task. Review starts
+    // from the complete ticket. Apply the same material selector to both.
+    let scoped;
+    let q = if list(&q["grading"]["images"]).iter().any(|page| {
+        list(&page["materials"])
+            .iter()
+            .filter(|m| m["type"] == "语法填空")
+            .nth(1)
+            .is_some()
+    }) {
+        let task = json!({"type":"语法填空","images":images,"material":material,
+            "targets":numbers.iter().map(String::as_str).collect::<Vec<_>>().join(",")});
+        scoped = json!({"id":q["id"],"grading":task_grading(q,&task)});
+        &scoped
+    } else {
+        q
+    };
     let mut observed = BTreeMap::<String, Vec<(&Value, &Value)>>::new();
     for page in list(catalog).iter().filter(|p| {
         p["image_number"]

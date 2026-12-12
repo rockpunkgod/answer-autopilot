@@ -127,6 +127,10 @@ pub(super) fn apply(
     let unique = unique_rows(&reading_rows(v));
     let anchors = locations(readings, image.width(), &unique.keys().copied().collect());
     for (&n, stem) in &anchors {
+        // An inferred dropped tens digit can alias a real single-digit question.
+        if anchors.iter().any(|(other, b)| *other != n && b == stem) {
+            continue;
+        }
         let Some(&pos) = unique.get(&n) else { continue };
         let item = at(v, pos);
         let material = &v["materials"][pos.0];
@@ -156,7 +160,7 @@ mod tests {
     use image::{Luma, Rgb};
 
     #[test]
-    fn fs_vision_044_split_slash_requires_dark_choice_and_separate_correction() {
+    fn fs_vision_046_split_slash_requires_dark_choice_and_separate_correction() {
         let stem = [55, 20, 380, 70];
         let rows = vec![(stem, "17. Why did the visitor leave?".to_owned(), 0.98)];
         let mut image = RgbImage::from_pixel(400, 240, Rgb([233; 3]));
@@ -187,6 +191,18 @@ mod tests {
         for grade in ["对", "看不清", "未批改"] {
             assert!(test(&image, &mask, &boxes, grade));
         }
+        let mut repeated = json!({"materials":[{"type":"阅读理解","items":[
+            {"number":7,"mark":"对"},{"number":16,"mark":"对"},
+            {"number":17,"mark":"对"},{"number":18,"mark":"对"}]}]});
+        let stems = vec![
+            ([55, 1, 320, 18], "16. What was the weather?".into(), 0.98),
+            (stem, "7. Why did the visitor leave?".into(), 0.98),
+            ([55, 187, 376, 209], "18. Who was on the bus?".into(), 0.98),
+        ];
+        let aliased = locations(&stems, 400, &[7, 16, 17, 18].into_iter().collect());
+        assert_eq!(aliased[&7], aliased[&17]);
+        apply(&mut repeated, &image, &mask, &boxes, &stems);
+        assert!(!repeated.to_string().contains("margin_correction"));
         assert!(!test(&image, &mask, &boxes[..2], "对"));
         let mut other = boxes;
         other[2] = [210, 127, 258, 176];

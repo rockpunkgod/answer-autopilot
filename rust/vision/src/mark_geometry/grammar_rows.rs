@@ -175,6 +175,9 @@ fn recover(
     let suffix = &label[mark.end()..];
     if !hint.is_empty()
         && letters(suffix).len() <= 10
+        && !HINT
+            .captures_iter(suffix)
+            .any(|m| !hint.eq_ignore_ascii_case(&m[1]))
         && let Some(rhs) = continued_article(row, lines, after)
     {
         return Ok(Some(clue(before, &rhs, hint, "article")));
@@ -232,7 +235,7 @@ pub(super) fn verify(
 mod tests {
     use super::*;
     #[test]
-    fn fs_vision_041_tight_crops_require_the_same_parenthesized_hint_and_following_print() {
+    fn fs_vision_043_tight_crops_require_the_same_parenthesized_hint_and_following_print() {
         let item = json!({"number":12,"before":"worked on","after":"holiday project","hint":"","ids":[1],"correction":"ignored","student":"ignored"});
         let line = (
             [15, 200, 605, 245],
@@ -262,7 +265,30 @@ mod tests {
         assert!(get("(they)holiday", "(they)holiday", &[line.clone(), line]).is_none());
     }
     #[test]
-    fn fs_vision_042_detached_number_and_article_require_same_column() {
+    fn fs_vision_048_article_cannot_corroborate_a_conflicting_hint() {
+        let lines = vec![
+            ([60, 11, 544, 51], "she planned 18. (be)".into(), 0.96),
+            (
+                [22, 42, 596, 83],
+                "an artist in town next year".into(),
+                0.98,
+            ),
+        ];
+        let recover_hint = |hint: &str| {
+            recover(
+                &json!({"number":18,"before":"she planned","after":"artist in town","hint":hint}),
+                &lines,
+                &[],
+                (680, 200),
+                &mut |_| panic!("unneeded OCR"),
+            )
+            .unwrap()
+        };
+        assert!(recover_hint("have").is_none());
+        assert_eq!(recover_hint("be").unwrap()["after"], "an artist in town");
+    }
+    #[test]
+    fn fs_vision_044_detached_number_and_article_require_same_column() {
         let n = ([80, 190, 113, 207], "42.".into(), 0.99);
         let mut lines = vec![
             (

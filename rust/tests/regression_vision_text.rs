@@ -8,9 +8,46 @@ use answer_autopilot::{
 };
 use serde_json::json;
 
+#[test]
+fn fs_vision_049_task_material_limits_local_grammar_review() {
+    use answer_autopilot::answer_flow::evidence::{task_grading, task_grammar_evidence};
+    let mut q = json!({"id":5,"image_catalog":[{"id":99,"image_number":3}],
+    "grading":{"images":[{"status":"GRADED","message_id":99,"materials":[
+        {"type":"语法填空","material":"North","items":[{"number":18,
+            "print_anchor":{"source":"article","hint":"be","before":"to become","after":"an artist in town"}}]},
+        {"type":"语法填空","material":"South","items":[{"number":18,
+            "print_anchor":{"source":"article","hint":"be","before":"sounded like","after":"a visitor abroad"}}]}
+    ]}]}});
+    let task = json!({"type":"语法填空","material":"North","targets":"18","images":[3]});
+    let locate = |q: &serde_json::Value| {
+        task_grammar_evidence(
+            q,
+            &q["image_catalog"],
+            &task["images"],
+            &["18".into()].into_iter().collect(),
+            "North",
+        )
+    };
+    let mut first = q.clone();
+    first["grading"] = task_grading(&q, &task);
+    let anchors = locate(&q);
+    assert_eq!(locate(&first), anchors);
+    assert_eq!(anchors["18"]["after"], "an artist in town");
+    let ok = conflicts(
+        "第18空，artist 前面不用加冠词，因为原文已经有 an。",
+        "18 to be",
+        &anchors,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(ok, json!({}));
+    q["grading"]["images"][0]["materials"][0]["items"][0]["number"] = json!(19);
+    assert!(locate(&q)["18"].is_null());
+}
+
 #[cfg(feature = "native-ocr")]
 #[test]
-fn fs_vision_045_mixed_photos_keep_unmentioned_reading_corrections_in_their_passage() {
+fn fs_vision_047_mixed_photos_keep_unmentioned_reading_corrections_in_their_passage() {
     use answer_autopilot::{model_prompts::PlanningOrder, planning::classifier::Planner};
     use serde_json::Value;
     let passage = "The pilot returned to the valley before the afternoon wind changed direction.";
@@ -66,7 +103,7 @@ fn fs_vision_045_mixed_photos_keep_unmentioned_reading_corrections_in_their_pass
 }
 
 #[test]
-fn fs_vision_043_grammar_print_anchors_guide_both_draft_and_review() {
+fn fs_vision_045_grammar_print_anchors_guide_both_draft_and_review() {
     use answer_autopilot::answer_flow::evidence::task_grammar_evidence;
     let mut q = json!({"id":1,"image_catalog":[{"id":9,"image_number":2,
     "text":"He offered to help us 18_ He then went away."}],

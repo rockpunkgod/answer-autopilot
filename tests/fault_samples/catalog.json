@@ -2672,53 +2672,82 @@
       "historical_ref": "AA-125，合成有无角标、查回旧读位、翻屏漏识别后五条变七条及完整翻页"
     },
     {
-      "case_id": "FS-VISION-041",
+      "case_id": "FS-VISION-043",
       "domain": "vision_text",
       "title": "括号词被手写遮盖，两种原图局部窗口需读到同一提示词并与空后文字对齐",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "vision_lib",
-      "test_name": "mark_geometry::grammar_rows::tests::fs_vision_041_tight_crops_require_the_same_parenthesized_hint_and_following_print",
+      "test_name": "mark_geometry::grammar_rows::tests::fs_vision_043_tight_crops_require_the_same_parenthesized_hint_and_following_print",
       "historical_ref": "AA-126，合成无括号、相邻行误读、同号重复及提示词冲突"
     },
     {
-      "case_id": "FS-VISION-042",
+      "case_id": "FS-VISION-044",
       "domain": "vision_text",
       "title": "分栏换行时按印刷空号和同栏行距找回句子、冠词",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "vision_lib",
-      "test_name": "mark_geometry::grammar_rows::tests::fs_vision_042_detached_number_and_article_require_same_column",
+      "test_name": "mark_geometry::grammar_rows::tests::fs_vision_044_detached_number_and_article_require_same_column",
       "historical_ref": "AA-126，合成脱离行首的空号、换行及异栏反例"
     },
     {
-      "case_id": "FS-VISION-043",
+      "case_id": "FS-VISION-045",
       "domain": "vision_text",
       "title": "语填首答与复核使用同一印刷定位，隔离学生笔迹和批改结论",
       "reproducible_offline": true,
       "suite": "regression_vision_text",
-      "test_name": "fs_vision_043_grammar_print_anchors_guide_both_draft_and_review",
+      "test_name": "fs_vision_045_grammar_print_anchors_guide_both_draft_and_review",
       "historical_ref": "AA-126，合成误填冠词、错引原句、漏读印刷冠词、同号不同篇和错误图片绑定"
     },
     {
-      "case_id": "FS-VISION-044",
+      "case_id": "FS-VISION-046",
       "domain": "vision_text",
       "title": "阅读题号旁红斜线被黑字分割，另有订正笔迹时纳入核对并保留原判分",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "vision_lib",
-      "test_name": "mark_geometry::correction_marks::tests::fs_vision_044_split_slash_requires_dark_choice_and_separate_correction",
+      "test_name": "mark_geometry::correction_marks::tests::fs_vision_046_split_slash_requires_dark_choice_and_separate_correction",
       "historical_ref": "AA-127，合成断开的斜笔、黑字缺失、勾笔及异栏订正"
     },
     {
-      "case_id": "FS-VISION-045",
+      "case_id": "FS-VISION-047",
       "domain": "vision_text",
       "title": "混合图片按独立订正证据补齐阅读目标，同号需印刷内容重叠才能连页",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "regression_vision_text",
-      "test_name": "fs_vision_045_mixed_photos_keep_unmentioned_reading_corrections_in_their_passage",
+      "test_name": "fs_vision_047_mixed_photos_keep_unmentioned_reading_corrections_in_their_passage",
       "historical_ref": "AA-127，合成语填与阅读混合、同图并题、相邻重复页、明确点题不扩展及重复规划"
+    },
+    {
+      "case_id": "FS-VISION-048",
+      "domain": "vision_text",
+      "title": "换行处的冠词不能替另一提示词提供印刷依据",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::grammar_rows::tests::fs_vision_048_article_cannot_corroborate_a_conflicting_hint",
+      "historical_ref": "AA-129，局部印刷括号词冲突保留旧证据，不提升错误提示词"
+    },
+    {
+      "case_id": "FS-VISION-049",
+      "domain": "vision_text",
+      "title": "首轮与复核按同篇语填范围取证，明确无需另填冠词的正确讲解不重答",
+      "reproducible_offline": true,
+      "suite": "regression_vision_text",
+      "test_name": "fs_vision_049_task_material_limits_local_grammar_review",
+      "historical_ref": "AA-129，同页两篇题号相同及目标篇缺号的合成反例"
+    },
+    {
+      "case_id": "FS-VISION-050",
+      "domain": "vision_text",
+      "title": "阅读全篇任务不能吞掉同图另一篇的补题目标",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::margin::tests::fs_vision_050_a_whole_passage_does_not_cover_another_on_the_same_page",
+      "historical_ref": "AA-129，合成同页另一篇已覆盖、同号、明确跳过及重复绑定"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

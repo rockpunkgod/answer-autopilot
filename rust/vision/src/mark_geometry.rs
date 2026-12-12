@@ -636,16 +636,16 @@ pub fn verify(
     if boxes.is_empty() || colour != "红" || v["red_marks"] != boxes.len() {
         return Ok(());
     }
-    if grammar_rows::eligible(v) {
-        grammar_rows::verify(ocr, v, image, boxes)?;
-    }
+    let grammar = if grammar_rows::eligible(v) {
+        grammar_rows::verify(ocr, v, image, boxes)
+    } else { Ok(()) };
     if !row_marks::eligible(v) {
-        return Ok(());
+        return grammar;
     }
     let readings = ocr.rows(image, true, false)?;
     if v["mark_geometry_checked"].as_u64() == Some(9) {
         correction_marks::apply(v, image, mask, boxes, &readings);
-        return Ok(());
+        return grammar;
     }
     let shapes: Vec<_> = boxes.iter().map(|&b| shape(mask, b)).collect();
     let assignments = row_marks::assignments(v, &readings, boxes, &shapes);
@@ -654,7 +654,7 @@ pub fn verify(
     }
     row_marks::apply(v, assignments);
     correction_marks::apply(v, image, mask, boxes, &readings);
-    Ok(())
+    grammar
 }
 
 fn verify_reading(

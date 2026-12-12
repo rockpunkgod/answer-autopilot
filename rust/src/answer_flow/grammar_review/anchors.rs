@@ -182,6 +182,10 @@ fn row_conflict(row: &Value, prose: &str, answer: &str, hint: &str) -> Option<&'
             let next = words.next()?.trim_end_matches(['.', ',']);
             (matches!(article.as_str(), "a" | "an" | "the")
                 && !next.is_empty()
+                && !yes(
+                    &format!(r"(?i)(?:原文|原句|题干|前面|横线后|空后|原本|本来|已(?:经)?)(?:中|里|就|已|经|本来|原本|已经|给出|自带|有|给|印|写|带|了|着|是|\s){{1,9}}(?:{article}\b|(?:不定|定)?冠词)"),
+                    prose,
+                )
                 && yes(
                     &format!(
                         r"(?i)\b{}\s*前(?:面)?(?:不加|不需要|不用|没有)(?:加|用)?冠词",
