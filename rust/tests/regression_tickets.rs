@@ -2081,6 +2081,52 @@ fn fs_ticket_047_adjacent_sender_variant() {
         assert_eq!(post(&mut store, "甲Q", "image", "同批补页", AT), first);
     }
 
+    // Workbench imports have no position on the screen. They neither break
+    // adjacency nor count as independent observations of a rare name.
+    let mut attachment = fixture("甲", 16, "甲Q", 2, "IGNORED");
+    let qid = post(&mut attachment, "甲", "text", "请帮我看看。", AT);
+    for time in ["2026-01-05T08:00:00+09:00", AT] {
+        let db = attachment.connection();
+        db.execute(
+            "INSERT INTO messages(group_name,sender,side,role,kind,question_id,seen_at)
+             VALUES(?,'甲Q','left','student','image',2,?)",
+            params![GROUP, time],
+        )
+        .unwrap();
+        attachment
+            .put(
+                &format!("cache_photo_part:{}", db.last_insert_rowid()),
+                &json!(true),
+            )
+            .unwrap();
+    }
+    assert_eq!(post(&mut attachment, "甲Q", "image", "合成新图", AT), qid);
+    attachment
+        .connection()
+        .execute("UPDATE questions SET status='READY' WHERE id=2", [])
+        .unwrap();
+    assert_eq!(
+        post(&mut attachment, "甲Q", "image", "本人的独立补图", AT),
+        2
+    );
+    let mut same_second = fixture("甲", 16, "甲Q", 2, "IGNORED");
+    let own = post(&mut same_second, "甲Q", "text", "帮我看第一题", AT);
+    post(&mut same_second, "丙", "text", "另一份题", AT);
+    let other = post(&mut same_second, "甲", "text", "帮我看第三题", AT);
+    assert_ne!(own, other);
+    assert_eq!(
+        post(&mut same_second, "甲Q", "image", "第一题附图", AT),
+        own
+    );
+    assert_eq!(
+        post(&mut same_second, "甲", "image", "第三题附图", NEXT_READ),
+        other
+    );
+    assert_eq!(
+        post(&mut same_second, "甲Q", "image", "第一题续页", NEXT_READ),
+        own
+    );
+
     for (owner, count, incoming, other_count, status, merge) in [
         ("甲", 2, "甲Q", 2, "IGNORED", false), // similar frequency
         ("甲", 5, "甲Q", 2, "IGNORED", false), // below 3:1 even after the first bubble
@@ -2092,6 +2138,10 @@ fn fs_ticket_047_adjacent_sender_variant() {
         ("甲", 16, "乙", 2, "IGNORED", false),
         ("甲", 16, "甲QR", 2, "IGNORED", false),
         ("甲", 16, "甲Q", 2, "SENT", false), // independent answers to both spellings
+        ("甲", 16, "甲Q", 2, "READY", false),
+        ("甲", 16, "甲Q", 2, "COLLECTING", false),
+        ("甲", 16, "甲Q", 2, "ANSWERING", false),
+        ("甲", 16, "甲Q", 2, "SENDING", false),
     ] {
         let mut store = fixture(owner, count, incoming, other_count, status);
         let first = post(&mut store, owner, "text", "请看看这一页。", AT);

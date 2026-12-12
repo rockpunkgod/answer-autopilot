@@ -1805,7 +1805,7 @@
       "reproducible_offline": true,
       "suite": "regression_tickets",
       "test_name": "fs_ticket_047_adjacent_sender_variant",
-      "historical_ref": "1.1.16 后同屏昵称波动审查，合成消息与群内工单历史"
+      "historical_ref": "1.1.16 后同屏昵称波动审查。AA-117 补充工作台导入图和本人独立工单，全部为合成数据"
     },
     {
       "case_id": "FS-TICKET-048",
@@ -2590,6 +2590,46 @@
       "suite": "regression_gap_review",
       "test_name": "fs_verify_028_two_fills_are_scoped_to_their_numbered_sentence",
       "historical_ref": "AA-115，第 728 单。合成双空短语、否定、单空缺答和串句"
+    },
+    {
+      "case_id": "FS-READ-067",
+      "domain": "reading",
+      "title": "未读补页在像素位移未知时仅凭连续完整、唯一且位移一致的多条长文本拼接",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_sequence",
+      "test_name": "fs_read_067_unread_overlap_requires_distinct_complete_moving_landmarks",
+      "historical_ref": "AA-116，合成连续 26 条、同文重发、位移方向、身份与裁切变化"
+    },
+    {
+      "case_id": "FS-READ-068",
+      "domain": "reading",
+      "title": "补读未读数断屏时调整重试步幅并保留原有未读数和读位",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_068_unread_gap_retries_change_step_and_keep_the_incomplete_batch",
+      "historical_ref": "AA-116，合成断屏、重复重试、按群限频保存和读位未推进"
+    },
+    {
+      "case_id": "FS-READ-069",
+      "domain": "reading",
+      "title": "双处同步动画按像素、气泡和绝对时间定位旧读位，保留新增提问和同样的表情",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::reactions::tests::fs_read_069_only_stationary_twin_reactions_can_match_saved_chat",
+      "historical_ref": "AA-118，合成双处动态致谢、附加像素、新问题、时间或发言人变化"
+    },
+    {
+      "case_id": "FS-READ-070",
+      "domain": "reading",
+      "title": "翻页没有进展时保留未读，动画匹配未命中后不能把新发的重复问题当作旧尾",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_070_scroll_stop_and_animated_fallback_cannot_clear_unread",
+      "historical_ref": "AA-116、AA-118，未读未补齐、相同问题与致谢接连出现、时钟冲突"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

@@ -42,6 +42,58 @@ fn message(world_y: i32, start: i32, text: &str, sender: &str) -> ChatMessage {
 }
 
 #[test]
+fn fs_read_067_unread_overlap_requires_distinct_complete_moving_landmarks() {
+    use answer_autopilot::cursor::reader::sequence::wrap;
+    let page = |start: i32| {
+        (0..7)
+            .map(|i| {
+                message(
+                    20 * i,
+                    0,
+                    &format!("合成的长段落内容用来区分第{}条消息", start + i),
+                    "甲",
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let latest = wrap(page(19), 0);
+    let mut all = latest.clone();
+    let mut prior = latest.clone();
+    for i in 1..=19 {
+        let previous = wrap(page(19 - i), i as usize);
+        all = fresh_join(previous.clone(), &prior, &all, Some(-1)).unwrap();
+        prior = previous;
+    }
+    assert_eq!(all.len(), 26);
+    for (i, row) in all.iter().enumerate() {
+        assert_eq!(row.text, format!("合成的长段落内容用来区分第{i}条消息"));
+    }
+    let reject = |a, b, movement| {
+        let now = wrap(b, 0);
+        assert!(fresh_join(wrap(a, 1), &now, &now, Some(movement)).is_none());
+    };
+    reject(page(18), page(19), 0);
+    reject(page(18), page(19), -12);
+    reject(page(19), page(18), -1);
+    reject(page(19), page(19), -1);
+    reject(page(13), page(19), -1);
+    reject(page(0), page(19), -1);
+    for variant in 0..4 {
+        let mut previous = page(18);
+        match variant {
+            0 => previous[4].sender = "乙".into(),
+            1 => previous[4].cut = true,
+            2 => previous[4].bounds[3] += 9,
+            _ => previous[4].text.push('新'),
+        }
+        reject(previous, page(19), -1);
+    }
+    let repeats =
+        vec![message(4, 0, "同一句话实际被学生重复发送了很多次", "甲"); 7];
+    reject(repeats.clone(), repeats, -1);
+}
+
+#[test]
 fn pinned_scroll_revisit_keeps_real_repeats_and_new_arrivals() {
     let (bottom, up, back) = (frame(40), frame(20), frame(55));
     let msg = |y, s, t| message(y, s, t, "Θ");

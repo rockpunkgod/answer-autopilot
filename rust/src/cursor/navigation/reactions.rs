@@ -1,0 +1,349 @@
+//! Detect two instances of the same animated reaction in an otherwise stationary chat.
+//! This evidence is local to a single intake scroll. Never use it for send receipts.
+use super::controls::Rect;
+use crate::cursor::{chat::ParsedChat, state};
+use image::RgbImage;
+use serde_json::Value;
+
+/// All changed pixels must have an identical copy at one vertical offset, in
+/// both frames. A newly arrived line, scrollbar or moved message invalidates it.
+pub(super) fn motion(a: &RgbImage, b: &RgbImage, chat: Rect) -> Option<[Rect; 2]> {
+    if a.dimensions() != b.dimensions() || a.width() < 160 || a.height() < 160 {
+        return None;
+    }
+    let stride = a.width() as usize * 3;
+    let mut changed = Vec::new();
+    let (mut l, mut r) = (stride, 0);
+    for (y, (x, z)) in a
+        .as_raw()
+        .chunks_exact(stride)
+        .zip(b.as_raw().chunks_exact(stride))
+        .enumerate()
+    {
+        if x == z {
+            continue;
+        }
+        let end = x.iter().zip(z).rposition(|(u, v)| u != v)?;
+        if end >= stride / 2 || changed.len() >= 720 {
+            return None;
+        }
+        l = l.min(x.iter().zip(z).position(|(u, v)| u != v)?);
+        r = r.max(end);
+        changed.push(y);
+    }
+    if changed.len() < 64 || !changed.len().is_multiple_of(2) {
+        return None;
+    }
+    let (top, bottom) = changed.split_at(changed.len() / 2);
+    let dy = bottom[0] - top[0];
+    let width = r / 3 + 1 - l / 3;
+    let height = top.last()? + 1 - top[0];
+    if !(60..=360).contains(&width)
+        || !(60..=360).contains(&height)
+        || width.abs_diff(height) > height / 2
+        || dy < height + 20
+    {
+        return None;
+    }
+    for (&y, &other) in top.iter().zip(bottom) {
+        if y + dy != other {
+            return None;
+        }
+        for image in [a, b] {
+            let line = |y: usize| &image.as_raw()[y * stride + l..=y * stride + r];
+            if line(y) != line(other) {
+                return None;
+            }
+        }
+    }
+    Some([top[0], bottom[0]].map(|y| Rect {
+        left: chat.left + (l / 3) as i32,
+        right: chat.left + (r / 3 + 1) as i32,
+        top: chat.top + y as i32,
+        bottom: chat.top + (y + height) as i32,
+    }))
+}
+
+// Animated artwork sometimes contributes a short OCR token on another line.
+// Only consider it inside a pixel-proven pair, never on ordinary student text.
+fn words(s: &str) -> Option<String> {
+    let mut letters = String::new();
+    let mut noise = 0;
+    for c in s.chars().filter(|c| !c.is_whitespace()) {
+        if matches!(c, '0' | 'O' | 'o') {
+            noise += 1;
+        } else if ('\u{4e00}'..='\u{9fff}').contains(&c) {
+            letters.push(c);
+        } else {
+            return None;
+        }
+    }
+    ((noise == 0 || noise == 2 && s.contains('\n'))
+        && (2..=6).contains(&letters.chars().count())
+        && crate::intake_text::bare_ack(&letters))
+    .then_some(letters)
+}
+
+fn covers(rect: Rect, bounds: [i32; 4]) -> bool {
+    // The transparent left edge of the artwork can retract while the
+    // row's baseline stays fixed. Bound that inset by the width of the pair.
+    let inset = (rect.right.abs_diff(rect.left) / 16).clamp(4, 16);
+    rect.left.abs_diff(bounds[0]) <= inset
+        && rect.right.abs_diff(bounds[2]) <= 4
+        && rect.top.abs_diff(bounds[1]) <= 4
+        && rect.bottom.abs_diff(bounds[3]) <= 4
+}
+
+pub(super) fn stationary(pair: [Rect; 2], a: &ParsedChat, b: &ParsedChat) -> bool {
+    if a.jump
+        || b.jump
+        || a.unread_above != b.unread_above
+        || a.chat != b.chat
+        || a.messages.len() != b.messages.len()
+    {
+        return false;
+    }
+    let mut found = 0;
+    let mut landmarks = std::collections::BTreeSet::new();
+    let mut reaction = None;
+    for (old, new) in a.messages.iter().zip(&b.messages) {
+        if old.side != new.side
+            || old.sender != new.sender
+            || old.kind != new.kind
+            || old.cut != new.cut
+            || old.sender_cut != new.sender_cut
+        {
+            return false;
+        }
+        if found < 2 && covers(pair[found], new.bounds) {
+            let Some(label) = words(&new.text) else {
+                return false;
+            };
+            if !covers(pair[found], old.bounds)
+                || new.side != "left"
+                || new.kind != "text"
+                || new.sender.is_empty()
+                || new.sender_cut
+                || new.cut
+                || words(&old.text).as_ref() != Some(&label)
+                || reaction.as_ref().is_some_and(|first| first != &label)
+            {
+                return false;
+            }
+            reaction = Some(label);
+            found += 1;
+        } else {
+            if old.bounds != new.bounds
+                || old.text != new.text
+                || old.fingerprint != new.fingerprint
+            {
+                return false;
+            }
+            if new.kind == "text"
+                && new.side != "center"
+                && !new.cut
+                && new.fingerprint.chars().count() >= 12
+            {
+                landmarks.insert(&new.fingerprint);
+            }
+        }
+    }
+    found == 2 && landmarks.len() >= 2
+}
+
+/// Match an entire saved first screen at the same coordinates. Never consume a
+/// suffix added after it, even if it contains another copy of the same sticker.
+pub(crate) fn anchor(
+    pair: [Rect; 2],
+    saved: &Value,
+    visible: &[Value],
+    at: &str,
+    expected: usize,
+) -> Option<usize> {
+    let old = saved["cursor_state"]["observations"].as_array()?;
+    let prefix = visible.get(..old.len())?;
+    // A badge that independently confirms the exact suffix can account for
+    // a reflowed teacher paragraph. Student rows and times must still align.
+    let suffix_confirmed = expected > 0
+        && visible[old.len()..]
+            .iter()
+            .filter(|m| m["side"] == "left")
+            .count()
+            == expected;
+    let current = state::observations(prefix, at, 0);
+    let mut found = 0;
+    let mut landmarks = std::collections::BTreeSet::new();
+    let mut reaction = None;
+    for ((prev, now), msg) in old.iter().zip(&current).zip(prefix) {
+        if ["kind", "side", "sender", "cut", "sender_cut", "clock"]
+            .iter()
+            .any(|&k| prev[k] != now[k])
+            || prev["y"].as_i64()?.abs_diff(now["y"].as_i64()?) > 4
+                && !(suffix_confirmed
+                    && now["side"] == "right"
+                    && now["kind"] == "text"
+                    && now["fingerprint"].as_str()?.chars().count() >= 12)
+        {
+            return None;
+        }
+        if found < 2
+            && covers(
+                pair[found],
+                serde_json::from_value(msg["box"].clone()).ok()?,
+            )
+        {
+            let label = words(now["text"].as_str()?)?;
+            if now["side"] != "left"
+                || now["kind"] != "text"
+                || now["cut"] == true
+                || now["sender_cut"] == true
+                || now["sender"].as_str()?.is_empty()
+                || now["clock"].as_str()?.is_empty()
+                || words(prev["text"].as_str()?).as_ref() != Some(&label)
+                || reaction.as_ref().is_some_and(|first| first != &label)
+            {
+                return None;
+            }
+            reaction = Some(label);
+            found += 1;
+        } else {
+            if now["text"] != prev["text"] || now["fingerprint"] != prev["fingerprint"] {
+                return None;
+            }
+            if now["side"] == "center" && now["clock"].is_null() {
+                return None;
+            }
+            if now["kind"] == "text"
+                && now["side"] != "center"
+                && now["cut"] != true
+                && now["fingerprint"].as_str()?.chars().count() >= 12
+            {
+                landmarks.insert(now["fingerprint"].as_str()?);
+            }
+        }
+    }
+    (found == 2 && landmarks.len() >= 2).then(|| old.len() - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cursor::chat::ChatMessage;
+    use image::Rgb;
+    use serde_json::json;
+
+    const AT: &str = "2026-01-02T08:35:00+09:00";
+    const CHAT: Rect = Rect {
+        left: 35,
+        top: 70,
+        right: 435,
+        bottom: 670,
+    };
+    fn frame(noisy: bool) -> (RgbImage, ParsedChat) {
+        let image = RgbImage::from_fn(400, 600, |x, y| {
+            let sticker = (20..120).contains(&x) && (100..200).contains(&(y % 300));
+            Rgb(if sticker && noisy {
+                [80, (y % 300) as u8, x as u8]
+            } else {
+                [200; 3]
+            })
+        });
+        let messages = [
+            ("center", "08:20", 5),
+            ("right", "合成讲解一的完整长段落作为首个标志", 40),
+            ("left", if noisy { "谢\n0O 谢" } else { "谢谢" }, 100),
+            ("center", "08:28", 240),
+            ("right", "合成讲解二是另一条完全独立的长消息", 300),
+            ("center", "08:32", 350),
+            ("left", if noisy { "谢谢\n00" } else { "谢谢" }, 400),
+        ]
+        .into_iter()
+        .map(|(side, text, y)| ChatMessage {
+            side,
+            sender: if side == "left" { "甲" } else { "" }.into(),
+            kind: "text",
+            text: text.into(),
+            fingerprint: text.into(),
+            bounds: if side == "left" {
+                [55, y + 70, 155, y + 170]
+            } else {
+                [251, y + 70, 400, y + 92]
+            },
+            thumb: None,
+            cut: false,
+            sender_cut: false,
+            extra: json!({}),
+        })
+        .collect();
+        (
+            image,
+            ParsedChat {
+                chat: CHAT,
+                messages,
+                jump: false,
+                unread_above: None,
+            },
+        )
+    }
+
+    #[test]
+    fn fs_read_069_only_stationary_twin_reactions_can_match_saved_chat() {
+        let (a, old) = frame(false);
+        let (b, new) = frame(true);
+        let pair = motion(&a, &b, CHAT).unwrap();
+        assert!(stationary(pair, &old, &new));
+        assert!(motion(&a, &a, CHAT).is_none());
+        for (x, y) in [(15, 50), (31, 161), (350, 589)] {
+            let mut moved = b.clone();
+            moved.put_pixel(x, y, Rgb([1; 3]));
+            assert!(motion(&a, &moved, CHAT).is_none());
+        }
+        let records = |chat: &ParsedChat| {
+            chat.messages
+                .iter()
+                .map(ChatMessage::record)
+                .collect::<Vec<_>>()
+        };
+        let saved = json!({"cursor_state":state::captured(&records(&old),AT,&[])});
+        let mut view = records(&new);
+        let last = view.len() - 1;
+        assert_eq!(anchor(pair, &saved, &view, AT, 0), Some(last));
+        for text in ["请再讲第十二空", "谢谢", "谢谢，12题呢"] {
+            let mut suffix = view[last].clone();
+            suffix["text"] = json!(text);
+            view.push(suffix);
+            assert_eq!(anchor(pair, &saved, &view, AT, 0), Some(last));
+            view.pop();
+        }
+        assert!(anchor(pair, &saved, &view, "2026-01-03T08:35:00+09:00", 0).is_none());
+        let (_, mut inset) = frame(true);
+        inset.messages[2].bounds[0] += 6;
+        assert!(stationary(pair, &old, &inset));
+        assert_eq!(anchor(pair, &saved, &records(&inset), AT, 0), Some(last));
+        for variant in 0..10 {
+            let (_, mut bad) = frame(true);
+            match variant {
+                0 => bad.messages[2].sender = "乙".into(),
+                1 => bad.messages[last].text = "谢谢，12题呢".into(),
+                2 => bad.messages[3].text = "08:29".into(),
+                3 => bad.messages[4].bounds[1] += 12,
+                4 => bad.messages[last].sender_cut = true,
+                5 => bad.messages[2].cut = true,
+                6 => bad.messages[last].text = "谢谢12".into(),
+                7 => bad.messages[4].text.push('新'),
+                8 => bad.messages[last].text = "谢谢\n12".into(),
+                _ => {
+                    bad.messages.remove(3);
+                }
+            }
+            assert!(!stationary(pair, &old, &bad), "variant {variant}");
+            assert!(
+                anchor(pair, &saved, &records(&bad), AT, 0).is_none(),
+                "variant {variant}"
+            );
+        }
+        let (_, mut jump) = frame(true);
+        jump.jump = true;
+        assert!(!stationary(pair, &old, &jump));
+    }
+}

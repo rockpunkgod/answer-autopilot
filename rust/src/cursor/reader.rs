@@ -106,6 +106,9 @@ impl WindowHistory<'_> {
     }
 }
 impl history::History for WindowHistory<'_> {
+    fn reactions(&self) -> Option<[super::controls::Rect; 2]> {
+        self.latest.reactions
+    }
     fn next(&mut self) -> Result<Option<history::Older>> {
         cancelled(self.stop)?;
         let last = self.older.as_mut().unwrap_or(&mut *self.latest);
@@ -142,7 +145,7 @@ impl history::History for WindowHistory<'_> {
     fn restore(&mut self) -> Result<()> {
         if self.started {
             cancelled(self.stop)?;
-            self.nav.latest(self.d, self.g, false)?;
+            self.nav.latest_for_read(self.d, self.g)?;
             self.older = None;
             self.visible_chat = self.latest_visible;
             self.started = false;
@@ -185,7 +188,7 @@ impl Reader {
         self.scheduling.current = g.into();
         unread = ledger::kv(db, &key)?.unwrap_or(unread);
         let expected = unread["count"].as_u64().unwrap_or(0) as usize;
-        let (mut frame, bottom) = nav.latest(d, g, false)?;
+        let (mut frame, bottom) = nav.latest_for_read(d, g)?;
         let sig = frame.signature();
         self.remember_observed_view(g, sig.clone());
         let mut scrolled = false;
@@ -254,11 +257,7 @@ impl Reader {
                     scrolled: false,
                     index: 0,
                     previous,
-                    step: if group["last_error"] == history::GAP {
-                        1
-                    } else {
-                        5
-                    },
+                    step: history::unread_step(db, g, &group["last_error"])?,
                     stop,
                     archive: None,
                     home: &st.home,

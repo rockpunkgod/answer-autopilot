@@ -428,6 +428,54 @@ pub fn join(mut older: Vec<Bubble>, newer: &[Bubble], shift: Option<i32>) -> Vec
     older.extend_from_slice(&newer[n..]);
     older
 }
+// On a plain viewport -1 means the pixel measurement failed. Never infer
+// movement from that sentinel alone. Require two distinct, unique messages
+// and the same positive displacement at both edges of every overlapping row.
+fn exact_text_overlap(older: &[Bubble], newer: &[Bubble]) -> Option<usize> {
+    let mut hits = (2..=older.len().min(newer.len())).filter(|&n| {
+        let tail = &older[older.len() - n..];
+        let shift = tail[0].bounds[1] - newer[0].bounds[1];
+        if shift <= 6 {
+            return false;
+        }
+        let mut strong = 0;
+        for (a, b) in tail.iter().zip(newer) {
+            if a.kind != "text"
+                || a.kind != b.kind
+                || a.side != b.side
+                || a.cut
+                || b.cut
+                || a.name_cut()
+                || b.name_cut()
+                || a.name() != b.name()
+                || a.side == "left" && a.name().is_empty()
+                || a.fingerprint.is_empty()
+                || a.fingerprint != b.fingerprint
+                || a.text != b.text
+                || !translated(a, b, Some(shift))
+                || [0, 2]
+                    .iter()
+                    .any(|&i| (a.bounds[i] - b.bounds[i]).abs() > 6)
+            {
+                return false;
+            }
+            if a.side != "center"
+                && a.fingerprint.chars().count() >= 12
+                && [older, newer].iter().all(|page| {
+                    page.iter()
+                        .filter(|m| m.fingerprint == a.fingerprint)
+                        .count()
+                        == 1
+                })
+            {
+                strong += 1;
+            }
+        }
+        strong >= 2
+    });
+    hits.next().filter(|_| hits.next().is_none())
+}
+
 pub fn fresh_join(
     mut older: Vec<Bubble>,
     newer: &[Bubble],
@@ -455,12 +503,15 @@ pub fn fresh_join(
         }
     }
     let n = match shift {
+        Some(-1) => exact_text_overlap(&older, newer)?,
         Some(v) if v <= 0 => return None,
         None => {
             let n = receipts::overlap(&records(&older), &records(newer), false, false);
-            if n == 0 {
-                return None;
-            }
+            let n = if n == 0 {
+                exact_text_overlap(&older, newer)?
+            } else {
+                n
+            };
             let common = &older[older.len() - n..];
             let off = common[0].bounds[1] - newer[0].bounds[1];
             if off <= 4
@@ -746,9 +797,12 @@ impl Batch<'_> {
                     self.at,
                     "WARN",
                     &format!(
-                        "{g}：企业微信显示 {exp} 条未读，补读范围内只找到 {n} 条，需核对是否漏收"
+                        "{g}：企业微信显示 {exp} 条未读，当前只找到 {n} 条，保留读位重试"
                     ),
-                )?
+                )?;
+                // An unresponsive scroll and the page budget both look like
+                // the end of history. Neither confirms the missing messages.
+                return Err(Error::Viewport(history::GAP.into()));
             }
             let mut total = 0;
             let mut start = 0;

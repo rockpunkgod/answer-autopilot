@@ -51,6 +51,11 @@ pub(super) fn claim_unconfirmed_report(db: &mut Connection, g: &str, now: f64) -
     claim_report(db, format!("cursor_unconfirmed_reports:{g}"), now).unwrap_or(false)
 }
 
+#[cfg(all(windows, feature = "native-ocr"))]
+pub(super) fn claim_gap_report(db: &mut Connection, g: &str, now: f64) -> bool {
+    claim_report(db, format!("cursor_gap_reports:{g}"), now).unwrap_or(false)
+}
+
 fn claim_report(db: &mut Connection, key: String, now: f64) -> rusqlite::Result<bool> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut recent = ledger::kv(&tx, &key)?
@@ -280,11 +285,11 @@ impl CaseRecorder {
         if let Some(l) = info["ledger"].as_array_mut() {
             l.drain(..l.len().saturating_sub(60));
         }
-        // An unconfirmed case describes the original screen, even after a history search.
-        let frames_to_save = if kind == "unconfirmed" {
-            &self.ranges[..self.ranges.len().min(1)]
-        } else {
-            &self.ranges
+        // A gap report describes just the two adjacent screens that failed to join.
+        let frames_to_save = match kind {
+            "unconfirmed" => &self.ranges[..self.ranges.len().min(1)],
+            "unread_gap" => &self.ranges[self.ranges.len().saturating_sub(2)..],
+            _ => &self.ranges[..],
         };
         for (i, r) in frames_to_save.iter().enumerate() {
             if let Some((_, size)) = r {

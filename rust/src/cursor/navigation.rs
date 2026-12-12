@@ -1,5 +1,6 @@
 //! Title-checked group selection and bounded, reversible scrolling of the main conversation.
 mod diagnostics;
+pub(crate) mod reactions;
 mod shift;
 mod tall;
 use super::{
@@ -84,6 +85,7 @@ pub struct Screen {
     pub layout: Layout,
     bitmap: Arc<RgbImage>,
     plain: Option<ParsedChat>,
+    pub(crate) reactions: Option<[controls::Rect; 2]>,
     label_group: Option<(PathBuf, String)>,
 }
 impl Screen {
@@ -226,6 +228,7 @@ impl NativeNavigation {
             layout: v.layout,
             bitmap,
             plain: None,
+            reactions: None,
             label_group: self.db_path.as_ref().map(|p| (p.clone(), group.to_owned())),
         })
     }
@@ -470,6 +473,22 @@ impl NativeNavigation {
         g: &str,
         delivery: bool,
     ) -> Result<(Screen, BottomEvidence)> {
+        self.find_latest(d, g, delivery, false)
+    }
+    pub(crate) fn latest_for_read(
+        &mut self,
+        d: &mut DesktopWindow,
+        g: &str,
+    ) -> Result<(Screen, BottomEvidence)> {
+        self.find_latest(d, g, false, self.read_cursor_mode == "shadow")
+    }
+    fn find_latest(
+        &mut self,
+        d: &mut DesktopWindow,
+        g: &str,
+        delivery: bool,
+        inspect_reactions: bool,
+    ) -> Result<(Screen, BottomEvidence)> {
         let mut f = self.capture(d, g)?;
         let active = self.read_cursor_mode == "active";
         let mut rounds = 0;
@@ -490,6 +509,15 @@ impl NativeNavigation {
                     || same_window
                         && (active || delivery)
                         && self.continuous(d, &mut f, &mut next, false)?;
+                if !stable && inspect_reactions && sent && same_window
+                    && f.layout.chat == next.layout.chat && f.layout.composer == next.layout.composer
+                    && let Some(pair) = reactions::motion(&f.bitmap, &next.bitmap, f.layout.chat)
+                    && let (Ok(a), Ok(b)) = (f.parse_plain(d), next.parse_plain(d))
+                    && reactions::stationary(pair, a, b)
+                {
+                    next.reactions = Some(pair);
+                    stable = true;
+                }
                 f = next;
                 if timeouts >= 2 && active {
                     return Err(viewport("CHAT_SCROLL_UNAVAILABLE"));

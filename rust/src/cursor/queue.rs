@@ -136,7 +136,9 @@ pub fn schedule(
             let since = super::ledger::event_timestamp_value(&obj["created_at"])
                 .unwrap_or(now)
                 .max(restart);
-            ready.insert(group, json!({"kind":kind,"row":obj,"since":since}));
+            let mut job = json!({"kind":kind,"since":since});
+            job["row"] = Value::Object(obj);
+            ready.insert(group, job);
         }
     }
     Ok(Schedule { ready, due })
@@ -182,7 +184,7 @@ pub fn next_job(
     delay: f64,
 ) -> Result<Option<Value>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let ready = jobs(&tx, groups, now, delay, false)?;
+    let mut ready = jobs(&tx, groups, now, delay, false)?;
     let mut s = state(&tx)?;
     let outstanding: HashSet<String> = tx
         .prepare_cached(&format!(
@@ -204,8 +206,7 @@ pub fn next_job(
         }
     }
     let result = order.iter().find_map(|g| {
-        ready.get(g).map(|item| {
-            let mut job = item.clone();
+        ready.remove(g).map(|mut job| {
             job["group"] = g.clone().into();
             job
         })

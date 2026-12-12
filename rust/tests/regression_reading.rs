@@ -1544,8 +1544,12 @@ mod paging {
         older: Vec<Vec<Bubble>>,
         asked: usize,
         archive: CaseRecorder,
+        reactions: Option<[answer_autopilot::cursor::controls::Rect; 2]>,
     }
     impl History for Pages {
+        fn reactions(&self) -> Option<[answer_autopilot::cursor::controls::Rect; 2]> {
+            self.reactions
+        }
         fn next(&mut self) -> Result<Option<Older>> {
             self.asked += 1;
             self.archive.remember_page(None).unwrap();
@@ -1763,6 +1767,7 @@ mod paging {
             older,
             asked: 0,
             archive,
+            reactions: None,
         };
         let st = Settings::load(dir.path());
         let saved = json!({});
@@ -1805,6 +1810,178 @@ mod paging {
             Err(e) => Err((e, pages.asked)),
         }
     }
+    #[test]
+    fn fs_read_068_unread_gap_retries_change_step_and_keep_the_incomplete_batch() {
+        use answer_autopilot::cursor::reader::record_read;
+        let (dir, mut store) = fixture(&[("right", STORED)], &[], "2025-12-31T12:00:00+09:00");
+        let unread_key = format!("unread:{GROUP}");
+        let unread = json!({"count":26,"above":20,"opened":true});
+        store.put(&unread_key, &unread).unwrap();
+        let at = "2026-01-01T00:50:00+09:00";
+        for i in 0..4 {
+            let latest = (0..7)
+                .map(|n| message("left", "甲", &format!("第{n}条合成消息")))
+                .collect();
+            let (err, pages) = attempt_at(&dir, &mut store, latest, true, i, 26).unwrap_err();
+            assert!(err.to_string().contains("两屏之间未能连上"));
+            assert_eq!(pages, 1);
+            record_read(
+                store.connection(),
+                GROUP,
+                Some(&err),
+                utc(at).timestamp() as f64 + i as f64,
+                at,
+            )
+            .unwrap();
+            assert_eq!(store.get(&unread_key).unwrap().as_ref(), Some(&unread));
+            assert!(
+                store
+                    .get(&format!("read_boundary:{GROUP}"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut cases = std::fs::read_dir(dir.path().join("cursor-cases"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with("-unread_gap"))
+            .collect::<Vec<_>>();
+        cases.sort();
+        assert_eq!(cases.len(), 3);
+        for (path, step) in cases.iter().zip([5, 1, 2]) {
+            let data = CaseRecorder::load(path).unwrap();
+            assert_eq!(data["decision"]["expected"], 26);
+            assert_eq!(data["decision"]["counted"], 7);
+            assert_eq!(data["decision"]["step"], step);
+            assert_eq!(data["pages"][0]["rows"].as_array().unwrap().len(), 7);
+            assert_eq!(data["pages"][1]["rows"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn fs_read_070_scroll_stop_and_animated_fallback_cannot_clear_unread() {
+        use answer_autopilot::cursor::{controls::Rect, reader_data::save_boundary};
+        let at = "2026-01-01T00:50:00+09:00";
+        let (dir, mut store) = fixture(&[("right", STORED)], &[], "2025-12-31T12:00:00+09:00");
+        let mut pages = Pages {
+            older: vec![],
+            asked: 0,
+            archive: CaseRecorder::open(dir.path()).unwrap(),
+            reactions: None,
+        };
+        let st = Settings::load(dir.path());
+        let saved = json!({});
+        let state = json!({"initialized":1,"error_count":0});
+        let latest = wrap(
+            (0..7)
+                .map(|i| message("left", "甲", &format!("合成练习第{i}条消息")))
+                .collect(),
+            0,
+        );
+        let mut request = Request {
+            st: &st,
+            group: GROUP,
+            latest: &latest,
+            at,
+            epoch: utc(at).timestamp() as f64,
+            expected: 26,
+            signature: "",
+            bottom: BottomEvidence {
+                confirmed: true,
+                stable: true,
+                jump: false,
+                gap: Some(22),
+                rounds: 1,
+            },
+            saved: &saved,
+            previous: 0,
+            group_state: &state,
+        };
+        let stop = view(
+            store.connection_mut(),
+            &request,
+            &mut pages,
+            &mut Changes::default(),
+        );
+        assert!(matches!(
+            stop,
+            Err(answer_autopilot::cursor::delivery::Error::Viewport(_))
+        ));
+        assert_eq!(pages.asked, 1);
+        let mut history = vec![
+            message("center", "", "0:44"),
+            message("right", "", STORED),
+            message("left", "甲", "谢谢"),
+            message("right", "", "另一段独立且足够长的合成讲解"),
+            message("center", "", "0:48"),
+            message("left", "甲", "这个句子我还想重新问一次"),
+            message("left", "甲", "谢谢"),
+        ];
+        for (i, row) in history.iter_mut().enumerate() {
+            let top = i as i32 * 120;
+            row.bounds = [20, top, 120, top + 100];
+        }
+        let pair = [2, 6].map(|i| Rect {
+            left: 20,
+            top: i * 120,
+            right: 120,
+            bottom: i * 120 + 100,
+        });
+        pages.reactions = Some(pair);
+        let records = history.iter().map(ChatMessage::record).collect::<Vec<_>>();
+        save_boundary(store.connection_mut(), GROUP, &records, at, "old", false).unwrap();
+        let old = store
+            .get(&format!("read_boundary:{GROUP}"))
+            .unwrap()
+            .unwrap();
+        request.saved = &old;
+        request.expected = 2;
+        let mut repeated = history.clone();
+        repeated[6].text = "谢谢\n00".into();
+        repeated[6].fingerprint = text_key(&repeated[6].text);
+        repeated.extend_from_slice(&history[5..]);
+        let unchanged = wrap(repeated.clone(), 0);
+        request.latest = &unchanged;
+        let got = view(
+            store.connection_mut(),
+            &request,
+            &mut pages,
+            &mut Changes::default(),
+        )
+        .unwrap();
+        assert_eq!(got.0.len(), 2);
+        // Moving the prefix prevents the specialized match. A weaker
+        // fallback must not consume the new, identical pair at the bottom.
+        repeated[1].bounds[1] += 18;
+        let moved = wrap(repeated.clone(), 0);
+        request.latest = &moved;
+        let (rows, _) = view(
+            store.connection_mut(),
+            &request,
+            &mut pages,
+            &mut Changes::default(),
+        )
+        .unwrap();
+        assert_eq!(rows.iter().map(|m| m.slot).collect::<Vec<_>>(), [7, 8]);
+        repeated[4].text = "0:49".into();
+        let conflict = wrap(repeated, 0);
+        request.latest = &conflict;
+        request.expected = 0;
+        let (rows, _) = view(
+            store.connection_mut(),
+            &request,
+            &mut pages,
+            &mut Changes::default(),
+        )
+        .unwrap();
+        assert!(
+            rows.iter()
+                .map(|m| m.slot)
+                .collect::<Vec<_>>()
+                .ends_with(&[7, 8])
+        );
+    }
+
     #[test]
     fn fs_read_053_stale_shadow_search_budget_and_capture() {
         use answer_autopilot::cursor::reader::{Reader, record_read};

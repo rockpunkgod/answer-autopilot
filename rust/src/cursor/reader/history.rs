@@ -46,6 +46,9 @@ pub struct Older {
     pub at: String,
 }
 pub trait History {
+    fn reactions(&self) -> Option<[crate::cursor::controls::Rect; 2]> {
+        None
+    }
     fn next(&mut self) -> Result<Option<Older>>;
     fn restore(&mut self) -> Result<()>;
     fn clip(&mut self) -> Result<Option<RgbImage>>;
@@ -64,8 +67,20 @@ pub struct Request<'a> {
     pub previous: u8,
     pub group_state: &'a Value,
 }
+// After an initial gap, start small. Repeated retries at the same notch
+// can cut the same bubble indefinitely. Change only the sampling positions.
+pub(super) fn unread_step(db: &Connection, group: &str, previous: &Value) -> Result<i32> {
+    if previous != GAP {
+        return Ok(5);
+    }
+    let count = ledger::kv(db, &format!("viewport_retries:{group}"))?
+        .and_then(|v| v.as_u64())
+        .unwrap_or_default();
+    Ok(if count >= 2 && count.is_multiple_of(2) { 2 } else { 1 })
+}
+
 fn fresh(
-    db: &Connection,
+    db: &mut Connection,
     r: &Request<'_>,
     h: &mut impl History,
     burst: bool,
@@ -152,7 +167,19 @@ fn fresh(
                     })
                 });
             let Some(joined) = connected else {
-                if r.expected > sequence::counted(&all) {
+                let counted = sequence::counted(&all);
+                if r.expected > counted {
+                    if cases::claim_gap_report(db, g, r.epoch)
+                        && let Some(rec) = h.cases()
+                    {
+                        let detail = json!({
+                            "pages":[{"rows":sequence::records(&prior)}, {"rows":sequence::records(&older.rows)}],
+                            "decision":{"outcome":"retry","observed_at":r.at,
+                                "expected":r.expected,"counted":counted,"page":i,"shift":older.shift,
+                                "step":unread_step(db, g, &r.group_state["last_error"]).ok()}
+                        });
+                        let _ = rec.record(g, "unread_gap", &detail);
+                    }
                     return Err(Error::Viewport(GAP.into()));
                 }
                 if seek {
@@ -265,7 +292,10 @@ fn select_view(
     if configured == "active" && !r.bottom.confirmed {
         return Err(Error::Viewport("最新位置未确认，保留已读位置".into()));
     }
-    if screen_tail.is_some() && !r.signature.is_empty() && saved["signature"] == r.signature {
+    let reactions = h.reactions().filter(|_| configured == "shadow" && r.bottom.confirmed);
+    if screen_tail.is_some() && !r.signature.is_empty() && saved["signature"] == r.signature
+        && (reactions.is_none() || r.expected == 0)
+    {
         return Ok((vec![], false));
     }
     let empty = json!({});
@@ -376,7 +406,10 @@ fn select_view(
         }
         let visible = sequence::records(&all);
         let mut candidate_changes = read_anchor::Changes::default();
-        if !active {
+        if pages == 0 && screen_tail.is_some() && let Some(pair) = reactions {
+            anchor = crate::cursor::navigation::reactions::anchor(pair, saved, &visible, r.at, r.expected);
+        }
+        if !active && anchor.is_none() {
             (anchor, candidate_changes) = read_anchor::history_anchor(
                 &visible,
                 sent_screen.as_deref(),
@@ -385,6 +418,17 @@ fn select_view(
                 ack,
                 truthy(&saved["resynced"]),
             );
+        }
+        // A fallback match on a new copy of the old question and reaction
+        // cannot overrule the unread count or a conflicting timestamp.
+        if reactions.is_some() && let Some(i) = anchor {
+            let conflict = screen_tail.is_some() && state["boundary_time"].is_string()
+                && observations(&all[..=i], &times, r.at).last().is_some_and(|row| {
+                    row["clock"].is_string() && row["clock"] != state["boundary_time"]
+                });
+            if conflict || sequence::counted(&all[i + 1..]) < r.expected {
+                anchor = None;
+            }
         }
         let date = anchor.is_some_and(|i| {
             tail.first()
