@@ -2848,6 +2848,56 @@
       "historical_ref": "AA-135 合成提交态、短昵称变化、数字、时间与重复或截断回执"
     },
     {
+      "case_id": "FS-INFRA-034",
+      "domain": "infrastructure",
+      "title": "后台启动遵守 Windows 作业权限，拒绝独立启动时只重试一次",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "service::launch_tests::fs_infra_034_desktop_launch_obeys_the_host_job_policy_and_retries_only_a_denial",
+      "historical_ref": "AA-136 启动器关闭可能一并结束主服务、备用和工作进程，专用作业隔离复现。"
+    },
+    {
+      "case_id": "FS-INFRA-035",
+      "domain": "infrastructure",
+      "title": "普通桌面启动不携带升级标记，更新启动清除代理并指定数据目录",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "service::launch_tests::fs_infra_035_only_update_launch_can_set_the_maintenance_marker",
+      "historical_ref": "AA-136 区分维护锁持有者与普通启动，保留环境变量隔离。"
+    },
+    {
+      "case_id": "FS-READ-083",
+      "domain": "reading",
+      "title": "聊天右侧高残影露出两段短断面时逐行核验同一列",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::repaint::tests::fs_read_083_opposite_edges_verify_two_short_returns_at_full_resolution",
+      "historical_ref": "AA-137 两处反向断面按四行取样时较短一处不足五行，未触发重绘。"
+    },
+    {
+      "case_id": "FS-READ-084",
+      "domain": "reading",
+      "title": "核验断面细缝、中间短段与抽样条纹，防止正常稀疏图案被持续拦截",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::repaint::tests::fs_read_084_verify_broken_returns_and_reject_sparse_sampling_aliases",
+      "historical_ref": "AA-137 逐行复核单行间隙和正向密度，保留最早合格段。"
+    },
+    {
+      "case_id": "FS-READ-085",
+      "domain": "reading",
+      "title": "真实覆盖面积跨过半屏时，四行取样的相位不应改变短残影判定",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::repaint::tests::fs_read_085_actual_seam_coverage_is_independent_of_sample_phase",
+      "historical_ref": "AA-137 合成反例中覆盖 301/600 行，四行取样只命中 74 行，整体平移一行影响判定。"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

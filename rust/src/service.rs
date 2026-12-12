@@ -13,6 +13,11 @@ pub mod question_review;
 #[cfg(windows)]
 pub mod screen;
 pub use integrations::{Production, bundle_dir};
+#[cfg(all(windows, test, feature = "native-ocr"))]
+mod launch_tests;
+#[cfg(windows)]
+#[path = "../shared/service_launch.rs"]
+mod service_launch;
 mod standby;
 mod supervisor;
 
@@ -150,6 +155,9 @@ pub fn open(home: &Path, executable: &Path, background: bool) -> Result<i32, Str
         .build()
         .map_err(|e| e.to_string())?;
     if !service_alive(&client, port) {
+        #[cfg(windows)]
+        let launched = service_launch::launch(executable, home, None).map_err(|e| e.to_string())?;
+        #[cfg(not(windows))]
         let mut launched = supervisor::command(executable, home, "service", true)
             .spawn()
             .map_err(|e| e.to_string())?;
@@ -158,7 +166,7 @@ pub fn open(home: &Path, executable: &Path, background: bool) -> Result<i32, Str
             if let Some(status) = launched.try_wait().map_err(|e| e.to_string())?
                 && !status.success()
             {
-                return Err(format!("后台服务未能启动（{status}）"));
+                return Err(format!("后台服务未能启动（PID {}，{status}）", launched.id()));
             }
             if std::time::Instant::now() >= deadline {
                 return Err("等待后台服务启动超时".into());

@@ -31,6 +31,64 @@ fn blue(p: &[u8]) -> bool {
     p[2] >= 240 && p[1] > p[0] && p[2].saturating_sub(p[0]) >= 32
 }
 
+// Four-row sampling can miss short gaps in a tall ghost or overcount
+// sparse stripes. Verify the actual coverage in this candidate column and
+// two separated reverse edges. A one-row stroke may split a 12-row patch.
+fn crossed_seam(image: &RgbImage, x: usize, bg: [u8; 3], long_returns: bool) -> bool {
+    let mut coverage = 0;
+    let mut adjacent = 0;
+    let mut previous = false;
+    let mut reverse = 0;
+    let mut first_end = None;
+    let (mut start, mut last) = (0, 0);
+    let mut window = 0u16;
+    let mut qualified = false;
+    let mut pair = false;
+    for (y, row) in image
+        .as_raw()
+        .chunks_exact(image.width() as usize * 3)
+        .enumerate()
+    {
+        let pixels = row.as_chunks::<3>().0;
+        let leading = pixels[x - 1] == bg && blue(&pixels[x]);
+        if leading {
+            coverage += 1;
+            adjacent += u32::from(previous);
+        }
+        previous = leading;
+        if long_returns {
+            reverse += u32::from(blue(&pixels[x - 1]) && pixels[x] == bg);
+            continue;
+        }
+        if pair
+            || !pixels[x - 12..x].iter().all(|p| blue(p))
+            || !pixels[x..x + 12].iter().all(|&p| p == bg)
+        {
+            continue;
+        }
+        if y > last + 2 {
+            if qualified {
+                first_end.get_or_insert(last);
+            }
+            start = y;
+            window = 0;
+            qualified = false;
+        }
+        // Twelve matching rows in a span of at most thirteen pixels.
+        window = (window << (y - last).min(2) | 1) & 0x1fff;
+        last = y;
+        qualified |= window.count_ones() >= 12;
+        pair = qualified && first_end.is_some_and(|end| start > end + 24);
+    }
+    let h = image.height();
+    if long_returns {
+        // Preserve partial strips, but require actual coverage on both sides.
+        coverage >= h.div_ceil(8) && coverage + reverse >= h.div_ceil(4) && adjacent * 2 >= coverage
+    } else {
+        pair && coverage >= h.div_ceil(2) && adjacent * 2 >= coverage
+    }
+}
+
 /// Sample horizontal seams inside the right third, excluding the normal chat
 /// margin. A matching right edge alone is ordinary right alignment.
 pub(super) fn damaged(image: &RgbImage, bg: [u8; 3]) -> bool {
@@ -58,9 +116,10 @@ pub(super) fn damaged(image: &RgbImage, bg: [u8; 3]) -> bool {
         // A stale strip crosses the same seam in both directions. Neither a
         // narrow text bubble nor a column of identical short replies suffices.
         if starts.multiple()
-            && ends.multiple()
             && starts.total >= h / 32
             && starts.total + ends.total >= h / 16
+            && ends.total >= 4
+            && crossed_seam(image, from + n, bg, ends.multiple())
         {
             return true;
         }
@@ -119,6 +178,96 @@ mod tests {
 
     const BG: [u8; 3] = [245, 247, 250];
     const BLUE: [u8; 3] = [201, 231, 255];
+
+    #[test]
+    fn fs_read_083_opposite_edges_verify_two_short_returns_at_full_resolution() {
+        // A nearly solid ghost covers more than half the rows. Its two
+        // short gaps each expose the abrupt end of a real bubble.
+        let fixture = |offset: u32, first: u32, second: u32, width: u32, dense: bool| {
+            RgbImage::from_fn(800, 600, |x, y| {
+                let opposite = (80 + offset..80 + offset + first).contains(&y)
+                    || (364 + offset..364 + offset + second).contains(&y);
+                let blue = if opposite {
+                    (680 - width..680).contains(&x)
+                } else {
+                    (680..784).contains(&x)
+                        && ((10..74).contains(&y)
+                            || (160..240).contains(&y)
+                            || dense && (390..580).contains(&y))
+                };
+                Rgb(if blue { BLUE } else { BG })
+            })
+        };
+        for offset in 0..4 {
+            assert!(damaged(&fixture(offset, 12, 18, 140, true), BG));
+            assert!(damaged(&fixture(offset, 18, 12, 140, true), BG));
+        }
+        for im in [
+            fixture(0, 12, 0, 140, true),
+            fixture(0, 11, 18, 140, true),
+            fixture(0, 12, 18, 11, true),
+            fixture(0, 12, 18, 140, false),
+        ] {
+            assert!(!damaged(&im, BG));
+        }
+    }
+
+    #[test]
+    fn fs_read_084_verify_broken_returns_and_reject_sparse_sampling_aliases() {
+        let fixture = |segments: &[(u32, u32)], sparse: bool| {
+            RgbImage::from_fn(800, 600, |x, y| {
+                let opposite = segments.iter().any(|&(a, b)| (a..b).contains(&y));
+                let blue = if opposite {
+                    (540..680).contains(&x)
+                } else {
+                    (680..784).contains(&x)
+                        && ((10..74).contains(&y)
+                            || (160..240).contains(&y)
+                            || (390..580).contains(&y))
+                        && (!sparse || y % 4 == 0)
+                };
+                Rgb(if blue { BLUE } else { BG })
+            })
+        };
+        for n in 0..4 {
+            let bands = [
+                (76 + n, 88 + n),
+                (314 + n, 320 + n),
+                (321 + n, 327 + n),
+                (328 + n, 334 + n),
+            ];
+            assert!(damaged(&fixture(&bands, false), BG));
+        }
+        let two = [(76, 88), (140, 158)];
+        assert!(damaged(&fixture(&two, false), BG));
+        assert!(damaged(
+            &fixture(&[(76, 88), (108, 120), (140, 158)], false),
+            BG
+        ));
+        assert!(!damaged(&fixture(&two, true), BG));
+        assert!(!damaged(&fixture(&[(76, 94), (140, 152)], true), BG));
+        assert!(!damaged(
+            &fixture(&[(76, 88), (140, 146), (148, 154)], false),
+            BG
+        ));
+        assert!(!damaged(&fixture(&[(76, 140)], false), BG));
+    }
+
+    #[test]
+    fn fs_read_085_actual_seam_coverage_is_independent_of_sample_phase() {
+        // 301 rows, but only 74 of the 150 sampled rows in one phase.
+        for n in 0..4 {
+            let frame = RgbImage::from_fn(800, 600, |x, y| {
+                let y = y + n;
+                let left =
+                    (540..680).contains(&x) && ((76..88).contains(&y) || (310..328).contains(&y));
+                let right = (680..784).contains(&x)
+                    && ((9..74).contains(&y) || (161..239).contains(&y) || (389..547).contains(&y));
+                Rgb(if left || right { BLUE } else { BG })
+            });
+            assert!(damaged(&frame, BG), "offset {n}");
+        }
+    }
 
     fn screen(kind: &str) -> Screen {
         let image = RgbImage::from_fn(800, 480, |x, y| {
