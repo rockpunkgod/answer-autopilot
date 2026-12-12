@@ -10,6 +10,111 @@ use serde_json::json;
 
 #[cfg(feature = "native-ocr")]
 #[test]
+fn fs_vision_045_mixed_photos_keep_unmentioned_reading_corrections_in_their_passage() {
+    use answer_autopilot::{model_prompts::PlanningOrder, planning::classifier::Planner};
+    use serde_json::Value;
+    let passage = "The pilot returned to the valley before the afternoon wind changed direction.";
+    let mut pages = vec![];
+    for (i, body) in [
+        "We watched 7. (she) sail away.",
+        passage,
+        passage,
+        "14. Why did the runner stop? 15. Where was the coach?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pages.push(json!({"kind":"image","question_id":5,"id":i+1,"image_number":i+1,"role":"student","text":body}));
+    }
+    let mut q = json!({"id":5,"image_catalog":pages,"parts":pages,"grading":{"images":[
+        {"status":"GRADED","message_id":1,"materials":[{"type":"语法填空","material":"Sailing","items":[{"number":"7","mark":"错"}]}]},
+        {"status":"GRADED","message_id":2,"materials":[{"type":"阅读理解","material":"Pilot","items":[{"number":"18","mark":"未批改"}]}]},
+        {"status":"GRADED","message_id":3,"materials":[{"type":"阅读理解","material":"Valley","items":[{"number":"18","mark":"对","margin_correction":true},{"number":"19","mark":"对"}]}]},
+        {"status":"GRADED","message_id":4,"materials":[{"type":"阅读理解","material":"Track","items":[{"number":"14","mark":"未批改","margin_correction":true},{"number":"15","mark":"错"}]}]}
+    ]}});
+    let plan = json!({"scope":"specific","type":"语法填空","targets":"7,15","tasks":[
+        {"type":"语法填空","targets":"7","material":"Sailing","images":[1]},
+        {"type":"阅读理解","targets":"15","material":"Track","images":[4]}
+    ]});
+    let classify = |q: &Value, proposed: &Value| {
+        Planner::classify_catalog(
+            q,
+            &PlanningOrder::default(),
+            &Value::Null,
+            &Value::Null,
+            None,
+            |_, _, _| Ok(proposed.to_string()),
+        )
+        .unwrap()
+    };
+    let out = classify(&q, &plan);
+    assert_eq!(out["tasks"][0]["targets"], "7");
+    assert_eq!(out["tasks"][1]["targets"], "14,15", "{out}");
+    assert_eq!(out["tasks"][2]["targets"], "18");
+    assert_eq!(out["tasks"][2]["images"], json!([2, 3]));
+    assert_eq!(out["targets"], "7,14,15,18");
+    let again = classify(&q, &out);
+    assert_eq!(again["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(again["targets"], out["targets"]);
+    q["image_catalog"][1]["text"] = json!("A different article on another exam.");
+    assert_eq!(classify(&q, &plan)["tasks"][2]["images"], json!([3]));
+    q["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"student","question_id":5,"kind":"text","text":"只讲7和15题"}));
+    assert_eq!(classify(&q, &plan)["targets"], "7,15");
+}
+
+#[test]
+fn fs_vision_043_grammar_print_anchors_guide_both_draft_and_review() {
+    use answer_autopilot::answer_flow::evidence::task_grammar_evidence;
+    let mut q = json!({"id":1,"image_catalog":[{"id":9,"image_number":2,
+    "text":"He offered to help us 18_ He then went away."}],
+    "grading":{"images":[{"status":"GRADED","message_id":9,"materials":[{"type":"语法填空","items":[
+        {"number":16,"print_anchor":{"hint":"be","before":"she wanted","after":"an artist in town","source":"article"}},
+        {"number":"17","correction":"secret-1","print_anchor":{"hint":"they","before":"joining","after":"summer trip","source":"hint","student":"secret-2","verified":true}},
+        {"number":18,"print_anchor":{"hint":"","before":"Push this button,","after":"the lights will turn on.","source":"detached"}}
+    ]}]}]}});
+    let read = |q: &serde_json::Value| {
+        task_grammar_evidence(
+            q,
+            &q["image_catalog"],
+            &json!([2]),
+            &["16".into(), "17".into(), "18".into()]
+                .into_iter()
+                .collect(),
+            "",
+        )
+    };
+    let bounds = read(&q);
+    assert_eq!(bounds["18"]["before"], "Push this button,");
+    assert_eq!(bounds["17"]["hint"], "they");
+    assert!(!bounds.to_string().contains("secret"));
+    assert!(bounds["17"]["verified"].is_null());
+    let wrong=conflicts("先说词形。16 空在 wanted 后面，artist 前面不加冠词。\n再看后面，17 就是第一个，填 the。\n18 这个空夹在主语 He 和谓语 went 中间。","16 to be，17 the，18 often",&bounds,&Default::default()).unwrap();
+    for n in ["16", "17", "18"] {
+        assert!(wrong[n].is_string(), "{n} {wrong}");
+    }
+    let correct = conflicts(
+        "第16空，artist 前面已经有 an。\n第17空用形容词性物主代词。\n第18空连接两部分。",
+        "16 to be，17 their，18 and",
+        &bounds,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(correct, json!({}));
+    let others = q["grading"]["images"][0]["materials"][0].clone();
+    q["grading"]["images"][0]["materials"]
+        .as_array_mut()
+        .unwrap()
+        .push(others);
+    assert!(read(&q)["18"]["row_source"].is_null());
+    q["grading"]["images"][0]["message_id"] = json!(77);
+    assert!(read(&q)["17"]["row_source"].is_null());
+}
+
+#[cfg(feature = "native-ocr")]
+#[test]
 fn fs_vision_039_reading_question_continues_on_next_photo() {
     use answer_autopilot::{model_prompts::PlanningOrder, planning::classifier::Planner};
     use serde_json::Value;

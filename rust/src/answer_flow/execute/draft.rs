@@ -225,12 +225,12 @@ pub(super) fn one<T: Transport>(
         }
         if kind == "语法填空" && !checked_batch {
             let wanted = numbers.iter().map(u32::to_string).collect();
-            let bounds = evidence::grammar_blank_evidence(
+            let bounds = evidence::task_grammar_evidence(
+                q,
                 &q["image_catalog"],
-                &q["cleaned_images"],
                 &t["images"],
                 &wanted,
-                s(t, "material"),
+                t["material"].as_str().filter(|v|!v.is_empty()).unwrap_or(s(t,"focus")),
             );
             if truthy(&bounds) {
                 (body, summary) =

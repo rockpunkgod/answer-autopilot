@@ -34,6 +34,7 @@ pub fn paragraphs(body: &str) -> HashMap<String, String> {
         for pattern in [
             SECTION,
             r"^(?:再答|先讲|接着讲|最后讲)\s*第?\s*(\d{1,3})",
+            r"(?:^|[。！？；，]\s*)(\d{1,3})\s*(?:空在|空填|就是第一个|这个空)",
             r"(?:^|[。！？]\s*)(?:先看|再看|然后是|再回头做有提示词的)\s*第?\s*(\d{1,3})(?=\s*(?:[。！，,：:]|空|题))",
             r"第\s*(\d{1,3})\s*[空题][。！]?\s*\z",
         ] {
@@ -166,6 +167,44 @@ pub fn quotes(body: &str, anchors: &Value) -> Value {
     }
     result
 }
+fn row_conflict(row: &Value, prose: &str, answer: &str, hint: &str) -> Option<&'static str> {
+    let after = s(row, "after");
+    match s(row, "row_source") {
+        "hint"
+            if matches!(hint, "we" | "they" | "i" | "he" | "she" | "you" | "it")
+                && matches!(answer, "the" | "a" | "an") =>
+        {
+            Some("括号里有代词提示，讲解却填了冠词。")
+        }
+        "article" => {
+            let mut words = after.split_whitespace();
+            let article = words.next()?.to_ascii_lowercase();
+            let next = words.next()?.trim_end_matches(['.', ',']);
+            (matches!(article.as_str(), "a" | "an" | "the")
+                && !next.is_empty()
+                && yes(
+                    &format!(
+                        r"(?i)\b{}\s*前(?:面)?(?:不加|不需要|不用|没有)(?:加|用)?冠词",
+                        regex::escape(next)
+                    ),
+                    prose,
+                ))
+            .then_some("原图空后有冠词，讲解却说这个词前没有冠词。")
+        }
+        "detached" => {
+            let m=rx(r"(?i)(?:空(?:位)?(?:夹)?在|横线位于)\s*主语\s*([A-Za-z]+)\s*(?:和|与)\s*谓语\s*([A-Za-z]+)").captures(prose).ok()??;
+            let left = s(row, "before")
+                .split_whitespace()
+                .next_back()?
+                .trim_end_matches(',');
+            let right = after.split_whitespace().next()?;
+            (!left.eq_ignore_ascii_case(&m[1]) && !right.eq_ignore_ascii_case(&m[2]))
+                .then_some("讲解所指的主语与谓语均不在横线两侧。")
+        }
+        _ => None,
+    }
+}
+
 pub fn conflicts(
     body: &str,
     summary: &str,
@@ -202,6 +241,9 @@ pub fn conflicts(
         let right = s(it, "after").trim();
         let before = s(it, "before");
         let hint = s(it, "hint").to_lowercase();
+        if let Some(note) = row_conflict(it, prose, &answer, &hint) {
+            notes[n] = format!("第{n}空{note} 请按原图定位复核：{}",sentences(n,it)).into();
+        }
         let context = s(it, "context");
         let first = rx(&format!("^{WORD}"))
             .find(right)

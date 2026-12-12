@@ -13,11 +13,13 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::LazyLock,
 };
+mod correction_marks;
+mod grammar_rows;
 mod pixels;
 mod row_marks;
 pub(crate) use pixels::percentile;
 pub use pixels::{Shape, shape};
-pub(crate) const CHECK_VERSION: u32 = 9;
+pub(crate) const CHECK_VERSION: u32 = 10;
 static OPTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]\s*\S").unwrap());
 static OPTION_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]").unwrap());
 static SCORE: LazyLock<Regex> =
@@ -156,7 +158,7 @@ pub fn needs_saved_check(v: &Value) -> bool {
     // the student's own choice; v5 skipped repeated numbers on facing pages.
     v["mark_geometry_checked"] != CHECK_VERSION
         && truthy(&v["red_marks"])
-        && row_marks::eligible(v)
+        && (row_marks::eligible(v) || grammar_rows::eligible(v))
 }
 fn annotations(
     boxes: &[BoxRect],
@@ -631,16 +633,27 @@ pub fn verify(
     colour: &str,
     boxes: &[BoxRect],
 ) -> PhotoResult<()> {
-    if boxes.is_empty() || colour != "红" || v["red_marks"] != boxes.len() || !row_marks::eligible(v) {
+    if boxes.is_empty() || colour != "红" || v["red_marks"] != boxes.len() {
+        return Ok(());
+    }
+    if grammar_rows::eligible(v) {
+        grammar_rows::verify(ocr, v, image, boxes)?;
+    }
+    if !row_marks::eligible(v) {
         return Ok(());
     }
     let readings = ocr.rows(image, true, false)?;
+    if v["mark_geometry_checked"].as_u64() == Some(9) {
+        correction_marks::apply(v, image, mask, boxes, &readings);
+        return Ok(());
+    }
     let shapes: Vec<_> = boxes.iter().map(|&b| shape(mask, b)).collect();
     let assignments = row_marks::assignments(v, &readings, boxes, &shapes);
     if v["mark_geometry_checked"].as_u64().unwrap_or(0) < 8 {
         verify_reading(ocr, v, image, mask, boxes, &readings, &shapes)?;
     }
     row_marks::apply(v, assignments);
+    correction_marks::apply(v, image, mask, boxes, &readings);
     Ok(())
 }
 

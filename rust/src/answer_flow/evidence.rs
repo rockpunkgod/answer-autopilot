@@ -4,6 +4,8 @@ use crate::{config::truthy,materials::fingerprint};
 use serde_json::json;
 use std::{sync::LazyLock,collections::HashSet};
 mod grammar;
+mod grammar_print;
+pub use grammar_print::task_grammar_evidence;
 pub mod align;
 mod reading;
 mod insertion;

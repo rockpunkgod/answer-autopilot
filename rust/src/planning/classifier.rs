@@ -16,6 +16,7 @@ use answer_vision::{
 
 const REVIEW: &str = include_str!("../../resources/batch_plan_review.txt");
 mod counted;
+mod margin;
 pub mod passage_pages;
 mod remaining;
 fn own(p: &Value) -> &str {
@@ -793,6 +794,16 @@ impl Planner<'_> {
         }
         // A repeated entry for one page must not satisfy the requested count.
         deduplicate_reading_tasks(&mut tasks);
+        let corrected_margin = !batch(scope)
+            && !pointed
+            && !individually_located
+            && !clarifying
+            && !truthy(resend)
+            && pointer_source.is_none()
+            && asked.is_empty()
+            && skipped.is_empty()
+            && is_objective(kind)
+            && margin::bind(q, &current_photos, &mut tasks);
         let mut recovered_margin = false;
         if !batch(scope)
             && !pointed
@@ -810,7 +821,7 @@ impl Planner<'_> {
             tasks.push(extra);
             recovered_margin = true;
         }
-        if pointed || clarifying || recovered_margin {
+        if pointed || clarifying || recovered_margin || corrected_margin {
             target = named_targets(&tasks)?;
             if target.is_empty() && clarifying {
                 target = "题号待确认".into();
@@ -837,6 +848,7 @@ impl Planner<'_> {
             && !pages_complete
             && context_missing(q, truthy(&v["context_missing"]));
         let needs = makeup
+            || corrected_margin
             || recovered_margin
             || pointed
             || clarifying
@@ -844,6 +856,8 @@ impl Planner<'_> {
             || v.get("needs_answer").is_none_or(truthy);
         let reason = if makeup {
             "接着补讲原单尚未交付的题".to_owned()
+        } else if corrected_margin {
+            "按原图阅读题号旁的订正笔迹补齐漏掉的讲解目标".to_owned()
         } else if recovered_margin {
             "按学生所问数量和各页题号旁的笔迹补齐阅读任务".to_owned()
         } else if clarifying {

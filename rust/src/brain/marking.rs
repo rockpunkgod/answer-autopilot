@@ -53,6 +53,9 @@ pub fn blank_map(q:&Value,t:&Value,kind:&str)->String{
                     continue;
                 }
                 if before.is_empty()&&after.is_empty()&&hint.is_empty(){continue}
+                // Geometry-confirmed rows are rendered by task_grammar_evidence. The original
+                // marking pass may have dropped an article or the hint on this very row.
+                if kind=="语法填空"&&requested&&i["print_anchor"].is_object(){continue}
                 let anchors=raws.iter().filter_map(|r|anchored(&n,before,after,r)).collect::<Vec<_>>();
                 if !anchors.is_empty()&&!anchors.contains(&true){continue}
                 let flag=if printed(before,&page)||printed(after,&page){""}else{"（这几个词没在识别文字里找到，仅供参考）"};

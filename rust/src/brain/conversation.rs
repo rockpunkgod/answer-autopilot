@@ -113,7 +113,7 @@ fn blank_context(current:&mut String,q:&Value,t:&Value,photos:&[&Value],kind:&st
     }else if kind=="语法填空"{
         current.push_str(&format!("\n{}\n{}",s(&SCOPE["PASSIVE_SCOPE"]),s(&SCOPE["GRAMMAR_SCOPE"])));
         let name=t["material"].as_str().filter(|v|!v.is_empty()).unwrap_or(s(&t["focus"]));
-        anchors=e::grammar_blank_evidence(&json!(photos),&q["cleaned_images"],&t["images"],&wanted.iter().map(u32::to_string).collect(),name);
+        anchors=e::task_grammar_evidence(q,&json!(photos),&t["images"],&wanted.iter().map(u32::to_string).collect(),name);
         current.push_str(&blanks::grid_note(photos,kind,&wanted,&anchors));
         if truthy(&anchors){current.push_str("\n\n【按原卷印刷空号定位的句子和括号词】\n");
             current.push_str(&pairs(&anchors).map(|(n,v)|{let source=if truthy(&v["verified"]){"已逐字核过原图"}else{"局部 OCR"};let hint=if truthy(&v["hint"]){format!("（括号词 {}）",s(&v["hint"]))}else{String::new()};format!("{n}（{source}）：{}{hint}",blanks::sentence(n,v))}).collect::<Vec<_>>().join("\n"));
