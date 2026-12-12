@@ -288,7 +288,8 @@ pub(super) fn still(image: &RgbImage, chat: Rect, parsed: &ParsedChat) -> Option
         if a != line(row + (y - t)) {
             return None;
         }
-        drawn += usize::from(a.chunks_exact(3).any(|pixel| pixel != &a[..3]));
+        let pixels = a.as_chunks::<3>().0;
+        drawn += usize::from(pixels.iter().any(|&pixel| pixel != pixels[0]));
     }
     (drawn >= 64).then_some(pair)
 }

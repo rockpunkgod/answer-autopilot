@@ -69,7 +69,7 @@ pub(super) fn damaged(image: &RgbImage, bg: [u8; 3]) -> bool {
         ends.separated
             && ends.band >= 5
             && ends.total >= (h / 64).max(10)
-            && lines().all(|line| line[(from + n) * 3..].chunks_exact(3).all(|p| p == bg))
+            && lines().all(|line| line.as_chunks::<3>().0[from + n..].iter().all(|&p| p == bg))
     })
 }
 

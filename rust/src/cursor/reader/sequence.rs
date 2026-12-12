@@ -58,6 +58,9 @@ pub fn wrap(messages: Vec<ChatMessage>, page: usize) -> Vec<Bubble> {
     messages
         .into_iter()
         .enumerate()
+        // Drop only the proved line-number panel. Keep the original page
+        // slot for photos, history stitching and attribution evidence.
+        .filter(|(_, m)| !m.empty_code_panel())
         .map(|(slot, m)| Bubble {
             page,
             evidence_page: None,
@@ -864,4 +867,66 @@ impl Batch<'_> {
         }
         Ok(kept)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fs_read_082_panel_does_not_take_an_unread_or_receipt_slot() {
+    use crate::cursor::controls::Rect;
+    let msg = |side, kind, sender: &str, text: &str| ChatMessage {
+        side,
+        kind,
+        sender: sender.to_string(),
+        sender_cut: false,
+        cut: false,
+        bounds: [24, 40, 260, 70],
+        text: text.to_string(),
+        fingerprint: fingerprint::text_key(text),
+        extra: json!({}),
+        thumb: None,
+    };
+    let real = msg("left", "text", "乙", "1");
+    let panel = msg("center", "empty_code_panel", "", "1");
+    let clock = msg("center", "text", "", "08:30");
+    let earlier = msg("left", "text", "甲", "上一个问题");
+    let sent = msg("right", "text", "", "这里是前题的完整讲解");
+    for page in [0, 3] {
+        let end = wrap(vec![real.clone(), panel.clone()], page);
+        assert_eq!(counted(&end), 1);
+        assert_eq!(unread_start(&end, 1), Some(0));
+        assert_eq!(end.last().unwrap().name(), "乙");
+        assert_eq!(unread_start(&end, 2), None);
+        let rows = wrap(
+            vec![
+                earlier.clone(),
+                clock.clone(),
+                panel.clone(),
+                real.clone(),
+                msg("left", "image", "乙", "合成照片"),
+            ],
+            page,
+        );
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[2].id(), (page, 3));
+        assert_eq!(rows[3].id(), (page, 4));
+        assert_eq!(unread_start(&rows, 2), Some(2));
+        let observed = state::observations(&records(&rows), "2026-01-01T08:34:00+09:00", page);
+        assert!(!observed[2]["clock"].is_null());
+    }
+    let db = Connection::open_in_memory().unwrap();
+    let raw = [sent, earlier, panel, real];
+    let boundary = receipts::capture_boundary(
+        &db,
+        "fixture",
+        &receipts::ChatPage {
+            chat: Rect::default(),
+            rows: raw.iter().map(ChatMessage::record).collect(),
+        },
+    )
+    .unwrap();
+    let tail = boundary["tail"].as_array().unwrap();
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail[2]["sender"], "乙");
+    assert_eq!(tail[2]["fingerprint"], "1");
+    assert!(tail.iter().all(|m| m["kind"] == "text"));
 }

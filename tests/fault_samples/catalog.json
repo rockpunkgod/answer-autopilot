@@ -2818,6 +2818,36 @@
       "historical_ref": "AA-134，合成右侧竖向缺列、交叉残影、正常右对齐、重绘期间新提问与窗口或布局变化。FS-INFRA-024 另核对私有窗口重绘及旧句柄"
     },
     {
+      "case_id": "FS-READ-081",
+      "domain": "reading",
+      "title": "空代码面板行号不作学生数字消息，正文单像素、边框缺损、普通数字保留",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::bands::empty_panel::tests::fs_read_081_only_a_fully_empty_gutter_is_layout",
+      "historical_ref": "AA-135 合成完整空面板、真实数字和有内容的反例"
+    },
+    {
+      "case_id": "FS-READ-082",
+      "domain": "reading",
+      "title": "空面板不占未读与回读位置，保留真题号、时间和原图槽位",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::sequence::fs_read_082_panel_does_not_take_an_unread_or_receipt_slot",
+      "historical_ref": "AA-135 合成未读、补语境、角标和发送前边界"
+    },
+    {
+      "case_id": "FS-DELIVERY-028",
+      "domain": "delivery",
+      "title": "空面板保留屏底距离，短收到按真实相邻行回读并拒绝歧义",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::panel_test::fs_delivery_028_empty_panel_measures_bottom_but_does_not_hide_short_ack",
+      "historical_ref": "AA-135 合成提交态、短昵称变化、数字、时间与重复或截断回执"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

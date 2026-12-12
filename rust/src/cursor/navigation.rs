@@ -543,12 +543,7 @@ impl NativeNavigation {
                 let (composer, unit) = (f.layout.composer.top, scale(&f.layout));
                 if let Ok(chat) = f.parse_plain(d) {
                     jump = chat.jump;
-                    gap = chat
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.side != "center" && m.kind != "name")
-                        .map(|m| ((composer - m.bounds[3]) as f64 / unit).round_ties_even() as i32);
+                    gap = chat.bottom_gap(composer, unit);
                 }
             }
             let ev = BottomEvidence {
@@ -720,6 +715,32 @@ pub struct BottomEvidence {
     pub gap: Option<i32>,
     pub rounds: usize,
 }
+impl ParsedChat {
+    fn bottom_gap(&self, composer: i32, unit: f64) -> Option<i32> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| (m.side != "center" && m.kind != "name") || m.empty_code_panel())
+            .map(|m| ((composer - m.bounds[3]) as f64 / unit).round_ties_even() as i32)
+    }
+
+    fn receipt_page(&self) -> ChatPage {
+        // The short-ACK fallback counts original row offsets. Omit exactly
+        // the same non-message as intake, leaving real clock rows in place.
+        ChatPage {
+            rows: self
+                .messages
+                .iter()
+                .filter(|m| !m.empty_code_panel())
+                .map(|m| m.record())
+                .collect(),
+            chat: self.chat,
+        }
+    }
+}
+
+#[cfg(test)]
+mod panel_test;
 pub struct NativePages<'a> {
     navigation: &'a mut NativeNavigation,
     desktop: &'a mut DesktopWindow,
@@ -756,10 +777,7 @@ impl Pages for NativePages<'_> {
         }
         let f = &self.frames[i];
         let parsed = self.navigation.messages(self.desktop, f, 0)?;
-        Ok(Some(ChatPage {
-            rows: parsed.messages.iter().map(|m| m.record()).collect(),
-            chat: parsed.chat,
-        }))
+        Ok(Some(parsed.receipt_page()))
     }
     fn content_shift(&mut self, newer: usize, older: usize) -> Result<Option<i32>> {
         let a = &self.frames[newer];

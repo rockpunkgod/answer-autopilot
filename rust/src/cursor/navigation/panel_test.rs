@@ -1,0 +1,86 @@
+use super::*;
+use crate::cursor::{chat::ChatMessage, controls::Rect, fingerprint::text_key};
+use serde_json::json;
+
+struct Replay(ParsedChat);
+
+impl Pages for Replay {
+    fn page(&mut self, index: usize) -> Result<Option<ChatPage>> {
+        Ok((index == 0).then(|| self.0.receipt_page()))
+    }
+
+    fn content_shift(&mut self, _: usize, _: usize) -> Result<Option<i32>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn fs_delivery_028_empty_panel_measures_bottom_but_does_not_hide_short_ack() {
+    const BODY: &str = "＠乙 收到";
+    let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+    let db = store.connection();
+    let row = |side, kind, sender: &str, text: &str, y| ChatMessage {
+        side,
+        kind,
+        sender: sender.into(),
+        sender_cut: false,
+        cut: false,
+        bounds: [35, y, 360, y + 30],
+        text: text.into(),
+        fingerprint: text_key(text),
+        extra: json!({}),
+        thumb: None,
+    };
+    let panel = row("center", "empty_code_panel", "", "1", 200);
+    let question = row("left", "text", "乙", "请问这个选项的原因", 140);
+    let mut source = Replay(ParsedChat {
+        chat: Rect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 270,
+        },
+        messages: vec![
+            row("right", "text", "", "这是之前的完整讲解和具体步骤", 50),
+            row("center", "text", "", "08:29", 95),
+            question,
+            panel,
+        ],
+        jump: false,
+        unread_above: None,
+    });
+    assert_eq!(source.0.bottom_gap(270, 1.), Some(40));
+    let page = source.0.receipt_page();
+    assert_eq!(page.rows.len(), 3);
+    assert_eq!(page.rows[1]["text"], "08:29");
+    let before = receipts::capture_boundary(db, "练习群", &page).unwrap();
+    let intent = json!({"kind":"ack","phase":"submitting","text":BODY,"at":1700000000.0,
+        "reader_after_id":0,"before":before});
+    db.execute("INSERT INTO questions(id,group_name,student,status,ack_state) VALUES(1,'练习群','乙','READY','DUE')",[]).unwrap();
+    db.execute(
+        "INSERT INTO kv(key,value) VALUES('delivery_pending:1',?)",
+        [intent.to_string()],
+    )
+    .unwrap();
+    let find = |source: &mut Replay| {
+        receipts::find_sent(db, "练习群", source, BODY, 12)
+            .unwrap()
+            .receipt
+    };
+    assert_eq!(find(&mut source), None);
+    source.0.messages[2].sender = "已".into();
+    let ack = row("right", "text", "", BODY, 240);
+    source.0.messages.push(ack.clone());
+    assert_eq!(find(&mut source), Some(true));
+    for real in [
+        row("left", "text", "乙", "1", 225),
+        row("center", "text", "", "08:30", 225),
+        ack.clone(),
+    ] {
+        source.0.messages.insert(4, real);
+        assert_eq!(find(&mut source), None);
+        source.0.messages.remove(4);
+    }
+    source.0.messages.last_mut().unwrap().cut = true;
+    assert_eq!(find(&mut source), None);
+}

@@ -9,6 +9,8 @@ use std::sync::LazyLock;
 
 #[path = "blank_names.rs"]
 mod blank_names;
+#[path = "empty_panel.rs"]
+mod empty_panel;
 
 pub(super) fn dhash(im: &RgbImage, size: usize) -> String {
     let gray: Vec<_> = im
@@ -1152,6 +1154,18 @@ pub(super) fn read(
             sender_cut: false,
             extra: json!({}),
         };
+        // Keep the physical band for bottom measurement and as a sender
+        // boundary. A line number is neither an incoming message nor a reply.
+        if !m.cut
+            && text == "1"
+            && !paper.contains(&bounds)
+            && empty_panel::matches(im, bounds, &inside)
+        {
+            m.side = "center";
+            m.kind = "empty_code_panel";
+            messages.push(m);
+            continue;
+        }
         let name_score = |rows: &[Row]| {
             rows.iter()
                 .filter(|r| !r.1.trim_start().starts_with(['@', '＠']))
