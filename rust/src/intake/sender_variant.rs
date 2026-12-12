@@ -76,7 +76,8 @@ pub(super) fn collecting_ticket(
     }
     // An exact, independently opened ticket owns its student's next upload,
     // even if a similarly named student spoke immediately before them.
-    // The active neighbour itself is not evidence of an old OCR split.
+    // Two separate requests can share a timestamp. A real pending answer
+    // or a third student in the same read rules out the old split heuristic.
     let independent: bool = tx.query_row(
         "SELECT COUNT(*) FILTER (WHERE student=?2 AND status IN
              ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED','SENDING'))>0
@@ -86,6 +87,11 @@ pub(super) fn collecting_ticket(
          WHERE group_name=?1 AND student IN (?2,?3)
            AND (q.created_at=?4 OR (q.student=?2 AND q.status IN
                ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','SENDING'))
+             OR (q.student=?2 AND q.status='ANSWERED' AND (
+                 COALESCE(q.answer,'')<>'' OR COALESCE(q.answer_messages,'')<>''
+                 OR EXISTS (SELECT 1 FROM screen_messages m WHERE m.group_name=?1
+                    AND m.seen_at=q.created_at AND m.side='left' AND m.role='student'
+                    AND m.sender NOT IN (?2,?3,'') )))
              OR NOT EXISTS (SELECT 1 FROM questions twin WHERE twin.group_name=?1 AND twin.id<>?5
                AND twin.student IN (?2,?3) AND twin.student<>q.student
                AND twin.created_at=q.created_at AND q.created_at<>''))",

@@ -418,6 +418,15 @@ fn select_view(
                 ack,
                 truthy(&saved["resynced"]),
             );
+            if pages == 0 && screen_tail.is_some()
+                && let (Some(pair), Some(i)) = (reactions, anchor)
+                && let Some(earlier) = crate::cursor::navigation::reactions::repeated_tail(
+                    pair, saved, &visible, r.at, i,
+                )
+            {
+                anchor = Some(earlier);
+                candidate_changes = read_anchor::Changes::default();
+            }
         }
         // A fallback match on a new copy of the old question and reaction
         // cannot overrule the unread count or a conflicting timestamp.

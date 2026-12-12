@@ -1940,6 +1940,10 @@ mod paging {
         repeated[6].text = "谢谢\n00".into();
         repeated[6].fingerprint = text_key(&repeated[6].text);
         repeated.extend_from_slice(&history[5..]);
+        for (i, row) in repeated.iter_mut().enumerate().skip(7) {
+            let top = i as i32 * 120;
+            row.bounds = [20, top, 120, top + 100];
+        }
         let unchanged = wrap(repeated.clone(), 0);
         request.latest = &unchanged;
         let got = view(
@@ -1980,20 +1984,18 @@ mod paging {
         changed[1].fingerprint = text_key(&changed[1].text);
         let changed = wrap(changed, 0);
         request.latest = &changed;
-        request.expected = 2;
-        let (rows, _) = view(
-            store.connection_mut(),
-            &request,
-            &mut pages,
-            &mut Changes::default(),
-        )
-        .unwrap();
-        assert!(
-            rows.iter()
-                .map(|m| m.slot)
-                .collect::<Vec<_>>()
-                .ends_with(&[7, 8])
-        );
+        for expected in [0, 2] {
+            request.expected = expected;
+            let (rows, first) = view(
+                store.connection_mut(),
+                &request,
+                &mut pages,
+                &mut Changes::default(),
+            )
+            .unwrap();
+            assert!(!first);
+            assert_eq!(rows.iter().map(|m| m.slot).collect::<Vec<_>>(), [7, 8]);
+        }
         repeated[4].text = "0:49".into();
         let conflict = wrap(repeated, 0);
         request.latest = &conflict;

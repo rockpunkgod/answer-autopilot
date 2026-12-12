@@ -2150,6 +2150,35 @@ fn fs_ticket_047_adjacent_sender_variant() {
     .unwrap();
     assert_eq!(restored[0]["status"], "COLLECTING");
     assert!(restored[0]["answer"].is_null());
+    // The other student's original same-second ticket has since been sent.
+    // A new adjacent ticket must not steal the outstanding student's upload.
+    for pending in ["", "已生成的合成答案"] {
+        same_second
+            .connection()
+            .execute(
+                "UPDATE questions SET status='SENT' WHERE student='甲' AND status='COLLECTING'",
+                [],
+            )
+            .unwrap();
+        same_second
+            .connection()
+            .execute(
+                "UPDATE questions SET status='ANSWERED',answer=? WHERE id=?",
+                params![pending, own],
+            )
+            .unwrap();
+        let time = if pending.is_empty() {
+            "2026-01-15T10:00:03+09:00"
+        } else {
+            "2026-01-15T10:00:04+09:00"
+        };
+        let fresh = post(&mut same_second, "甲", "text", "另外一套合成练习", time);
+        assert_ne!(fresh, other);
+        assert_eq!(
+            post(&mut same_second, "甲Q", "image", "补充练习", time),
+            own
+        );
+    }
 
     for (owner, count, incoming, other_count, status, merge) in [
         ("甲", 2, "甲Q", 2, "IGNORED", false), // similar frequency

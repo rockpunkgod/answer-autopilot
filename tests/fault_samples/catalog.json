@@ -1805,7 +1805,7 @@
       "reproducible_offline": true,
       "suite": "regression_tickets",
       "test_name": "fs_ticket_047_adjacent_sender_variant",
-      "historical_ref": "1.1.16 后同屏昵称波动审查。AA-117、AA-119 补充工作台导入图及同秒建单后本人待发时的独立补图，全部为合成数据"
+      "historical_ref": "1.1.16 后同屏昵称波动审查。AA-117、AA-119、AA-120 补充工作台导入图、同秒建单后本人待发时的独立补图及邻单已完成再开单，全部为合成数据"
     },
     {
       "case_id": "FS-TICKET-048",
@@ -2629,7 +2629,7 @@
       "requires_feature": "native-ocr",
       "suite": "regression_reading",
       "test_name": "paging::fs_read_070_scroll_stop_and_animated_fallback_cannot_clear_unread",
-      "historical_ref": "AA-116、AA-118、AA-119，未读未补齐、同一分钟有无角标的相同问题与致谢接连出现、时钟冲突"
+      "historical_ref": "AA-116、AA-118、AA-119、AA-120，未读未补齐、同一分钟有无角标的相同问题与致谢接连出现、时钟冲突和旧讲解正文变化"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

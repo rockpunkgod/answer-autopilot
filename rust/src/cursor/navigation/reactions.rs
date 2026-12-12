@@ -225,6 +225,67 @@ pub(crate) fn anchor(
     (found == 2 && landmarks.len() >= 2).then(|| old.len() - 1)
 }
 
+/// A re-read of an older teacher paragraph can invalidate the full prefix.
+/// If the generic match then lands on a *later* copy of the same two student
+/// messages, prefer the matching question and reaction at the motion site.
+pub(crate) fn repeated_tail(
+    pair: [Rect; 2],
+    saved: &Value,
+    visible: &[Value],
+    at: &str,
+    candidate: usize,
+) -> Option<usize> {
+    let old = saved["cursor_state"]["observations"].as_array()?;
+    let [.., question, reply] = old.as_slice() else {
+        return None;
+    };
+    let end = visible
+        .get(..candidate.checked_sub(1)?)?
+        .iter()
+        .position(|m| serde_json::from_value(m["box"].clone()).is_ok_and(|b| covers(pair[1], b)))?;
+    let observed = state::observations(visible, at, 0);
+    let clean = |m: &Value| {
+        m["side"] == "left"
+            && m["kind"] == "text"
+            && m["sender"] == reply["sender"]
+            && m["cut"] != true
+            && m["sender_cut"] != true
+    };
+    if reply["clock"].as_str()?.is_empty()
+        || reply["sender"].as_str()?.is_empty()
+        || !clean(question)
+        || !clean(reply)
+        || question["fingerprint"].as_str()?.is_empty()
+        || crate::intake_text::bare_ack(question["text"].as_str()?)
+    {
+        return None;
+    }
+    let label = words(reply["text"].as_str()?)?;
+    let matches = |rows: &[Value]| {
+        let [q, ack] = rows else {
+            return false;
+        };
+        clean(q)
+            && clean(ack)
+            && q["clock"] == question["clock"]
+            && ack["clock"] == reply["clock"]
+            && q["text"] == question["text"]
+            && q["fingerprint"] == question["fingerprint"]
+            && ack["text"].as_str().and_then(words).as_ref() == Some(&label)
+    };
+    // If the saved screen already contained both copies, moving its
+    // boundary back to the first one would re-ingest the second.
+    if old[..old.len() - 1].windows(2).any(matches) {
+        return None;
+    }
+    for last in [end, candidate] {
+        if !matches(observed.get(last.checked_sub(1)?..=last)?) {
+            return None;
+        }
+    }
+    Some(end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +406,19 @@ mod tests {
         let (_, mut jump) = frame(true);
         jump.jump = true;
         assert!(!stationary(pair, &old, &jump));
+        let mut short = records(&old);
+        short[last - 1] = json!({"sender":"甲","side":"left","kind":"text","text":"第几题","fingerprint":"第几题","box":[55,410,154,450]});
+        let original = json!({"cursor_state":state::captured(&short,AT,&[])});
+        short.extend_from_within(last - 1..=last);
+        short[last + 1]["box"] = json!([55, 580, 154, 610]);
+        short[last + 2]["box"] = json!([55, 620, 154, 660]);
+        assert_eq!(
+            repeated_tail(pair, &original, &short, AT, last + 2),
+            Some(last)
+        );
+        let both = json!({"cursor_state":state::captured(&short,AT,&[])});
+        assert!(repeated_tail(pair, &both, &short, AT, last + 2).is_none());
+        short[last + 1]["sender"] = json!("乙");
+        assert!(repeated_tail(pair, &original, &short, AT, last + 2).is_none());
     }
 }
