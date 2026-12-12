@@ -2555,6 +2555,16 @@
       "historical_ref": "AA-112，合成照片气泡及旧版文字指纹"
     },
     {
+      "case_id": "FS-TICKET-071",
+      "domain": "ticket",
+      "title": "引用追问通用语法规则时保留对应引文的结构和学生问题，不串入其他题或检索答案",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "brain::conversation::fs_ticket_071_rule_followup_uses_only_its_own_quote",
+      "historical_ref": "AA-113，第 724 单。使用合成引文、独立问题、未匹配历史原文与缺失引文"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",
