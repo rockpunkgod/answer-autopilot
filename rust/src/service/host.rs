@@ -220,6 +220,12 @@ pub(crate) struct SystemHost<'a> {
     pub upstream: &'a mut dyn Host,
 }
 impl Host for SystemHost<'_> {
+    #[cfg(windows)]
+    fn wecom_window_present(&self) -> Option<bool> {
+        // Read-only. Never activate, restore, capture or send to a window.
+        Some(crate::cursor::wecom::find_main_window().is_ok())
+    }
+
     fn execute(
         &mut self,
         op: HostOperation,

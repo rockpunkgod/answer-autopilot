@@ -132,6 +132,9 @@ Invoke-RestMethod http://127.0.0.1:8770/api/overview
 
 ### 6.2 只读查询数据库与业务指标
 
+自 1.1.59 起，生产 L4 同时检查工作进程和收题可用性。运行 `cargo aa verify --tier L4 --db "$env:LOCALAPPDATA\AnswerAutopilot\autopilot.db" --source-kind live_production`。本机只读查询 `/api/overview?check_intake=1` 额外返回企微主窗口是否存在和轮询间隔，不截图、不激活窗口。普通查询及手机请求不增加窗口枚举。
+
+工作进程有心跳仍可能缺窗。缺窗或当前启用群存在读群错误，收题检查失败。暂停、手机接管、测试模式、没有启用群、旧版本没有窗口证据或本次启动后尚未完成各群读取时，收题证据不足。每个群须有最近一次成功读取，时刻在服务启动后且不晚于当前时间。观测范围取最长错误退避 300 秒与实际轮询间隔的较大值。此检查仅报告近期读取证据，不触发重试、切换开关或升级回滚。仍需通过自然来单验证真实收发。
 ```powershell
 # 统一业务健康与四项核心指标（严格只读，使用 ?mode=ro）
 cargo aa metrics --db "$env:LOCALAPPDATA\AnswerAutopilot\autopilot.db" --data-dir "$env:LOCALAPPDATA\AnswerAutopilot"

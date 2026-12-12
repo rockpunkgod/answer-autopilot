@@ -653,7 +653,7 @@
       "suite": null,
       "test_name": null,
       "historical_ref": "真实 Windows 桌面句柄失效与混合 DPI 渲染",
-      "evidence_gap": "FS-INFRA-024 在私有窗口实测最小化、恢复、不同 DPI、销毁与旧帧隔离。未对真实企微进程做破坏性退出或跨屏操作，客户端特有渲染待现场观察。"
+      "evidence_gap": "FS-INFRA-024 在私有窗口实测最小化、恢复、不同 DPI、销毁与旧帧隔离。FS-INFRA-039 覆盖位图选入和还原失败。已被动观察企微自然退出、抓图失败和读群退避，仍缺少崩溃转储以及客户端跨屏混合 DPI 的连续渲染证据。"
     },
     {
       "case_id": "FS-VISION-009",
@@ -3064,6 +3064,52 @@
       "suite": "lib",
       "test_name": "cursor::reader::context::tests::fs_read_100_context_reads_second_photo_before_ending_split_turn",
       "historical_ref": "AA-143 在拆分轮次的首个小步提前结束会漏掉后面的图片。"
+    },
+    {
+      "case_id": "FS-READ-101",
+      "domain": "reading",
+      "title": "仅在两屏都确认完整成对表情、消息与锚点未变时接受局部动画",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::reactions::tests::fs_read_101_partial_animation_requires_two_proven_frames_and_matching_landmarks",
+      "historical_ref": "AA-144 静止会话中的局部动画引起反复滚到底部，保留新增消息、不同边缘和未读提示。"
+    },
+    {
+      "case_id": "FS-READ-102",
+      "domain": "reading",
+      "title": "收题定位到底时第一次滚轮失败就让出窗口重新确认，其他路径保持原步数",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::wecom::tests::fs_read_102_stalled_intake_seek_yields_before_rechecking_the_viewport",
+      "historical_ref": "AA-146 会话无响应时一轮可能累积 60 次超时。"
+    },
+    {
+      "case_id": "FS-INFRA-038",
+      "domain": "infrastructure",
+      "title": "工作进程存活时核对本次启动后读群与企微缺窗证据",
+      "reproducible_offline": true,
+      "suite": "maintain_bin",
+      "test_name": "verify::observe::tests::fs_infra_038_worker_heartbeat_does_not_prove_intake",
+      "historical_ref": "AA-145 客户端离线、服务仍有心跳时 L4 误报通过。"
+    },
+    {
+      "case_id": "FS-INFRA-039",
+      "domain": "infrastructure",
+      "title": "私有位图选入和恢复失败时拒绝无效截图，失败后归还句柄",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::wecom::tests::fs_infra_039_rejects_unselected_capture_and_frees_bitmap_after_restore_failure",
+      "historical_ref": "AA-146 独立内存 DC 验证成功路径、选入冲突、恢复失败、资源释放和其他位图不受影响。"
+    },
+    {
+      "case_id": "FS-INFRA-040",
+      "domain": "infrastructure",
+      "title": "工作台区分后台存活、企微断开、部分群失败与恢复",
+      "reproducible_offline": true,
+      "suite": "workbench_status",
+      "test_name": "fs_infra_040_workbench_distinguishes_client_outage_and_worker_liveness",
+      "historical_ref": "AA-145 模拟工作台页面核对断线状态以及暂停和手机接管的优先级。"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

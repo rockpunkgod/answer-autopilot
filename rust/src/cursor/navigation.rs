@@ -414,15 +414,21 @@ impl NativeNavigation {
         )))
     }
     fn scroll(&mut self, d: &mut DesktopWindow, s: &Screen, notches: i32) -> Result<bool> {
+        self.scroll_batch(d, s, notches, false)
+    }
+    fn scroll_batch(
+        &mut self, d: &mut DesktopWindow, s: &Screen, notches: i32, stop_on_failure: bool,
+    ) -> Result<bool> {
         let b = s.layout.chat;
         d.window
-            .scroll(
+            .scroll_batch(
                 &s.frame,
                 (
                     ((b.left + b.right) / 2) as f64,
                     ((b.top + b.bottom) / 2) as f64,
                 ),
                 notches,
+                stop_on_failure,
             )
             .map_err(err)
     }
@@ -505,7 +511,7 @@ impl NativeNavigation {
             let (mut same, mut stable, mut sent) = (false, false, false);
             for _ in 0..25 {
                 self.beat();
-                sent = self.scroll(d, &f, -60)?;
+                sent = self.scroll_batch(d, &f, -60, intake)?;
                 timeouts = if sent { 0 } else { timeouts + 1 };
                 rounds += 1;
                 wait(350);
@@ -518,9 +524,10 @@ impl NativeNavigation {
                         && self.continuous(d, &mut f, &mut next, false)?;
                 if !stable && inspect_reactions && sent && same_window
                     && f.layout.chat == next.layout.chat && f.layout.composer == next.layout.composer
-                    && let Some(pair) = reactions::motion(&f.bitmap, &next.bitmap, f.layout.chat)
-                    && let (Ok(a), Ok(b)) = (f.parse_plain(d), next.parse_plain(d))
-                    && reactions::stationary(pair, a, b)
+                    && let Some(changes) = reactions::motion(&f.bitmap, &next.bitmap, f.layout.chat)
+                    && f.parse_plain(d).is_ok() && next.parse_plain(d).is_ok()
+                    && let (Some(a), Some(b)) = (&f.plain, &next.plain)
+                    && let Some(pair) = reactions::verified_motion(changes, &f.bitmap, &next.bitmap, a, b)
                 {
                     next.reactions = Some(pair);
                     stable = true;

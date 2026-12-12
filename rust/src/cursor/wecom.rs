@@ -157,18 +157,48 @@ struct CaptureResources {
     bitmap: HBITMAP,
     previous: HGDIOBJ,
 }
+impl CaptureResources {
+    fn select_bitmap(&mut self) -> Result<()> {
+        // SAFETY: both handles are owned by this capture and checked at allocation.
+        self.previous = unsafe { SelectObject(self.memory, self.bitmap) };
+        if self.previous.is_null() {
+            return Err("CAPTURE_PIXELS_UNAVAILABLE");
+        }
+        Ok(())
+    }
+
+    fn deselect_bitmap(&mut self) -> Result<()> {
+        // A failed restore leaves the bitmap selected. Keep the old handle
+        // for Drop and never pass a selected bitmap to GetDIBits.
+        if self.previous.is_null() {
+            return Err("CAPTURE_PIXELS_UNAVAILABLE");
+        }
+        // SAFETY: previous is the object returned by the successful selection.
+        let replaced = unsafe { SelectObject(self.memory, self.previous) };
+        if replaced.is_null() {
+            return Err("CAPTURE_PIXELS_UNAVAILABLE");
+        }
+        self.previous = ptr::null_mut();
+        if replaced != self.bitmap {
+            return Err("CAPTURE_PIXELS_UNAVAILABLE");
+        }
+        Ok(())
+    }
+}
+
 impl Drop for CaptureResources {
     fn drop(&mut self) {
-        // SAFETY: handles are acquired only by capture(); the old selection is restored before deletion.
+        if !self.previous.is_null() {
+            let _ = self.deselect_bitmap();
+        }
+        // SAFETY: release the owned memory DC before the bitmap, even when
+        // restoring its prior selection failed. The window DC is borrowed.
         unsafe {
-            if !self.previous.is_null() {
-                SelectObject(self.memory, self.previous);
+            if !self.memory.is_null() {
+                DeleteDC(self.memory);
             }
             if !self.bitmap.is_null() {
                 DeleteObject(self.bitmap);
-            }
-            if !self.memory.is_null() {
-                DeleteDC(self.memory);
             }
             if !self.dc.is_null() {
                 ReleaseDC(self.hwnd, self.dc);
@@ -318,7 +348,7 @@ impl Window {
             if res.memory.is_null() || res.bitmap.is_null() {
                 return Err("PRINTWINDOW_FAILED");
             }
-            res.previous = SelectObject(res.memory, res.bitmap);
+            res.select_bitmap()?;
             DwmFlush();
             if PrintWindow(hwnd, res.memory, 2) == 0 {
                 return Err("PRINTWINDOW_FAILED");
@@ -334,8 +364,7 @@ impl Window {
                 .and_then(|s| s.checked_mul(4))
                 .ok_or("CAPTURE_PIXELS_UNAVAILABLE")?;
             let mut dib = vec![0u8; size];
-            SelectObject(res.memory, res.previous);
-            res.previous = ptr::null_mut();
+            res.deselect_bitmap()?;
             if GetDIBits(
                 res.memory,
                 res.bitmap,
@@ -432,6 +461,16 @@ impl Window {
     }
 
     pub fn scroll(&mut self, frame: &Frame, point: (f64, f64), notches: i32) -> Result<bool> {
+        self.scroll_batch(frame, point, notches, false)
+    }
+
+    pub(super) fn scroll_batch(
+        &mut self,
+        frame: &Frame,
+        point: (f64, f64),
+        notches: i32,
+        stop_on_failure: bool,
+    ) -> Result<bool> {
         let hwnd = self.bound(Some(frame.window))?;
         let mut pt = POINT {
             x: (point.0 * frame.pixels.scale_x) as i32,
@@ -445,11 +484,10 @@ impl Window {
         }
         let lp = (((pt.y as u32 & 0xffff) << 16) | (pt.x as u32 & 0xffff)) as isize;
         let wp = ((if notches > 0 { 120i32 } else { -120 }) as u32 & 0xffff) << 16;
-        let mut all = true;
-        for _ in 0..notches.unsigned_abs() {
+        let all = wheel_steps(notches.unsigned_abs(), stop_on_failure, || {
             self.bound(Some(frame.window))?;
             let mut result = 0;
-            if unsafe {
+            let sent = unsafe {
                 SendMessageTimeoutW(
                     hwnd,
                     WM_MOUSEWHEEL,
@@ -459,13 +497,116 @@ impl Window {
                     1000,
                     &mut result,
                 )
-            } == 0
-            {
-                all = false;
-            }
+            } != 0;
             wait(50);
-        }
+            Ok(sent)
+        })?;
         wait(400);
         Ok(all)
+    }
+}
+
+// Intake seeks recheck the viewport after each batch. A failed wheel
+// cannot confirm the bottom and need not hold the window for 59 more
+// timeouts. Other callers keep their original full-distance behaviour.
+fn wheel_steps(
+    count: u32,
+    stop_on_failure: bool,
+    mut send: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
+    let mut all = true;
+    for _ in 0..count {
+        if !send()? {
+            all = false;
+            if stop_on_failure {
+                break;
+            }
+        }
+    }
+    Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_infra_039_rejects_unselected_capture_and_frees_bitmap_after_restore_failure() {
+        let make = || {
+            // SAFETY: use private memory DCs and tiny monochrome bitmaps.
+            let resources = unsafe {
+                CaptureResources {
+                    hwnd: ptr::null_mut(),
+                    dc: ptr::null_mut(),
+                    memory: CreateCompatibleDC(ptr::null_mut()),
+                    bitmap: CreateBitmap(16, 16, 1, 1, ptr::null()),
+                    previous: ptr::null_mut(),
+                }
+            };
+            assert!(!resources.memory.is_null() && !resources.bitmap.is_null());
+            resources
+        };
+        let mut owner = make();
+        owner.select_bitmap().unwrap();
+        let mut capture = make();
+        // A bitmap selected in a different DC cannot be selected again.
+        let original = std::mem::replace(&mut capture.bitmap, owner.bitmap);
+        let failed = capture.select_bitmap();
+        capture.bitmap = original;
+        assert_eq!(failed, Err("CAPTURE_PIXELS_UNAVAILABLE"));
+        assert!(capture.previous.is_null());
+        capture.select_bitmap().unwrap();
+        capture.deselect_bitmap().unwrap();
+        assert!(capture.previous.is_null());
+        capture.select_bitmap().unwrap();
+        capture.previous = owner.bitmap;
+        assert_eq!(capture.deselect_bitmap(), Err("CAPTURE_PIXELS_UNAVAILABLE"));
+        assert_eq!(capture.previous, owner.bitmap);
+        // A type query can return OBJ_BITMAP even after deletion. Ask GDI
+        // to fill a real BITMAP, checking both the positive and negative cases.
+        let readable = |handle| {
+            let mut info = BITMAP::default();
+            // SAFETY: GDI validates the opaque handle. Storage fits a BITMAP.
+            unsafe {
+                GetObjectW(
+                    handle,
+                    std::mem::size_of::<BITMAP>() as i32,
+                    (&raw mut info).cast(),
+                ) != 0
+            }
+        };
+        assert!(readable(original));
+        drop(capture);
+        assert!(!readable(original));
+        assert!(readable(owner.bitmap));
+        owner.deselect_bitmap().unwrap();
+    }
+
+    #[test]
+    fn fs_read_102_stalled_intake_seek_yields_before_rechecking_the_viewport() {
+        for (stop, fail_at, expected, ok) in [
+            (true, 1, 1, false),
+            (true, 8, 8, false),
+            (true, 61, 60, true),
+            (false, 1, 60, false),
+            (false, 61, 60, true),
+        ] {
+            let mut calls = 0;
+            let result = wheel_steps(60, stop, || {
+                calls += 1;
+                Ok(calls != fail_at)
+            })
+            .unwrap();
+            assert_eq!((calls, result), (expected, ok));
+        }
+        for stop in [false, true] {
+            let mut calls = 0;
+            let result = wheel_steps(60, stop, || {
+                calls += 1;
+                Err("WECOM_NOT_RUNNING")
+            });
+            assert_eq!(result, Err("WECOM_NOT_RUNNING"));
+            assert_eq!(calls, 1);
+        }
     }
 }

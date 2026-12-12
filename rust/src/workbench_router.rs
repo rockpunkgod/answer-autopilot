@@ -71,6 +71,9 @@ pub enum HostOperation {
     StopService,
 }
 pub trait Host {
+    fn wecom_window_present(&self) -> Option<bool> {
+        None
+    }
     fn original_text(&mut self, path: &Path) -> std::result::Result<String, String> {
         #[cfg(feature = "native-ocr")]
         { crate::answer_flow::evidence::original_text(path) }
@@ -259,11 +262,16 @@ impl Workbench {
                 cache_photos::require_local(device)?;
                 cache_photos::get(self, query, path == cache_photos::THUMB)
             }
-            "/api/overview" => Ok(Reply::json(overview(
-                self.store.connection(),
-                &self.settings,
-                rt,
-            )?)),
+            "/api/overview" => {
+                let mut body = overview(self.store.connection(), &self.settings, rt)?;
+                if device["id"] == "local" && query == "check_intake=1" {
+                    body["intake_probe"] = json!({
+                        "window_present": host.wecom_window_present(),
+                        "poll_seconds": self.settings.values["poll_seconds"],
+                    });
+                }
+                Ok(Reply::json(body))
+            }
             "/api/remote/state" => Ok(Reply::json(remote_state(
                 self.store.connection(),
                 string(device, "id"),

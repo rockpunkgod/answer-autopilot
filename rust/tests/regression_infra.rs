@@ -354,6 +354,9 @@ impl Actions for MockKeeperActions {
 
 struct MockHost;
 impl Host for MockHost {
+    fn wecom_window_present(&self) -> Option<bool> {
+        Some(false)
+    }
     fn original_text(&mut self, path: &std::path::Path) -> Result<String, String> {
         assert!(path.is_file());
         assert!(path.parent().unwrap().ends_with("originals"));
@@ -1200,6 +1203,17 @@ fn fs_infra_004_workbench_local_api_and_lan_sensitive_route_blocking() {
     let body: Value = serde_json::from_slice(&reply.bytes).unwrap();
     assert_eq!(body["service"]["worker_alive"], true);
     assert_eq!(body["service"]["heartbeat_age"], 7);
+    assert!(body.get("intake_probe").is_none());
+    let target = "/api/overview?check_intake=1";
+    for (id, local) in [("local", true), ("remote-device", false)] {
+        let reply = app.get(target, &json!({"id": id}), &rt, &mut host).unwrap();
+        let body: Value = serde_json::from_slice(&reply.bytes).unwrap();
+        assert_eq!(body.get("intake_probe").is_some(), local);
+        if local {
+            assert_eq!(body["intake_probe"]["window_present"], false);
+            assert!(body["intake_probe"]["poll_seconds"].is_number());
+        }
+    }
     // In a standalone snapshot a file written after the simulated clock
     // change cannot show a negative interval.
     fs::write(dir.path().join("heartbeat"), b"synthetic").unwrap();

@@ -55,11 +55,17 @@ async function refreshShell() {
   try { overview = await api('/api/overview'); }
   catch { $('#pill').className = 'pill bad'; $('#pill').textContent = '后台未响应'; return; }
   const o = overview, pill = $('#pill');
+  const active = o.groups.filter(g => g.active ?? g.enabled);
+  const broken = active.filter(g => g.last_error);
+  const offline = active.length > 0 && active.every(g => g.last_error === 'WECOM_NOT_RUNNING');
   let text = '运行中', cls = 'ok';
   if (!o.service.worker_alive) { text = '工作进程重启中'; cls = 'warn'; }
   else if (o.paused) { text = '已暂停'; cls = 'warn'; }
   else if (o.remote) { text = '手机接管中'; cls = 'warn'; }
   else if (o.test_mode) { text = '测试模式'; cls = 'warn'; }
+  else if (offline) { text = '企微未连接，收题中断'; cls = 'bad'; }
+  else if (broken.length && broken.length === active.length) { text = '读群异常，正在重试'; cls = 'bad'; }
+  else if (broken.length) { text = '部分群读取异常'; cls = 'warn'; }
   else if (!o.duty.active) { text = '作答时段外，照常收题'; cls = 'info'; }
   pill.className = 'pill ' + cls; pill.textContent = text;
   $('#pauseBtn').textContent = o.paused ? '恢复运行' : '暂停全部';
@@ -73,8 +79,8 @@ async function refreshShell() {
   if (o.writing_vision?.available === false) banners.push(['warn', '作文模型未读出自检图，当前使用文字识别。', '#/settings', '查看设置']);
   if (!o.key_configured) banners.push(['bad', '还没有配置 DeepSeek Key，题目会停在“待分析”。', '#/settings', '去设置']);
   if (o.archive_needs_directory) banners.push(['warn', '自动归档正在等待设置本机归档目录。', '#/settings', '去设置']);
-  const broken = o.groups.filter(g => g.enabled && g.last_error);
-  if (broken.length) banners.push(['warn', `${broken.map(g => g.name).join('、')} 读取出错，正在自动重试：${human(broken[0].last_error)}`, '#/groups', '查看']);
+  if (offline) banners.push(['bad', '无法连接企业微信。请检查客户端是否已打开并登录。', '#/groups', '查看']);
+  else if (broken.length) banners.push(['warn', `${broken.map(g => g.name).join('、')} 读取出错，正在自动重试：${human(broken[0].last_error)}`, '#/groups', '查看']);
   if (o.service.heartbeat_age != null && o.service.heartbeat_age > 180 && o.service.worker_alive)
     banners.push(['warn', `工作进程 ${o.service.heartbeat_age} 秒没有心跳，超过 10 分钟会自动重启。`]);
   $('#banners').innerHTML = banners.map(([c, t, href, label]) =>

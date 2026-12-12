@@ -241,7 +241,7 @@ fn render(report: &Value, verdict: &Verdict, steps: &[Step], counts: Counts) -> 
         "- 完整发布验收需要另行完成授权的测试群实机收发和受控模型抽检。\n",
         "- 本地结果记录本次运行。远程 GitHub Actions CI 使用独立运行记录。\n",
         "- 故障样本目录内标为 `reproducible_offline: false` 的项目需按 `docs/smoke-test-wechat.md` 完成受控验收。\n",
-        "- `aa-maintain metrics` 读取生产数据、账单与独立人工抽检。当前生产 L4 验收还要求只读探针确认该服务在线。\n",
+        "- `aa-maintain metrics` 读取生产数据、账单与独立人工抽检。生产 L4 还检查工作进程和各启用群在本次服务启动后的最近读取结果。成功读群不代表已有真实来单或已确认答案正确。\n",
     ));
     out
 }

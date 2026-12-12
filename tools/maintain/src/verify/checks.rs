@@ -168,6 +168,7 @@ pub(super) fn run(runner: &mut Runner) {
         "--test",
         "--test-reporter=tap",
         "tests/balance_worker.test.cjs",
+        "tests/workbench_status.test.cjs",
     ]);
     runner.run_check(
         "js_balance_worker_tests",

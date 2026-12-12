@@ -232,6 +232,37 @@ pub(super) fn stationary(pair: [Rect; 2], a: &ParsedChat, b: &ParsedChat) -> boo
     found == 2 && landmarks.len() >= 2
 }
 
+/// A partial animation may change only an inset of the artwork. Require
+/// independently verified twins in both captures and an exact match for
+/// all other messages. Never use this to decide a send receipt.
+pub(super) fn verified_motion(
+    changes: [Rect; 2],
+    old: &RgbImage,
+    new: &RgbImage,
+    a: &ParsedChat,
+    b: &ParsedChat,
+) -> Option<[Rect; 2]> {
+    if stationary(changes, a, b) {
+        return Some(changes);
+    }
+    if a.unread_above.is_some() || b.unread_above.is_some() || a.chat != b.chat {
+        return None;
+    }
+    let prior = still(old, a.chat, a)?;
+    let current = still(new, b.chat, b)?;
+    let inside = |pair: [Rect; 2]| {
+        // motion uses a half-open range, still proves both inclusive edges.
+        pair[1].top - pair[0].top == changes[1].top - changes[0].top
+            && changes.iter().zip(pair).all(|(area, full)| {
+                area.left >= full.left
+                    && area.top >= full.top
+                    && area.right - 1 <= full.right
+                    && area.bottom - 1 <= full.bottom
+            })
+    };
+    ((inside(prior) || inside(current)) && stationary(current, a, b)).then_some(current)
+}
+
 /// Two identical scroll captures can sample the same frame of an animation.
 /// Use only two full, pixel-identical square reactions on an already confirmed
 /// screen. This cannot establish that scrolling has finished.
@@ -576,6 +607,65 @@ mod tests {
             };
             (screen, window(&a))
         }
+    }
+
+    #[test]
+    fn fs_read_101_partial_animation_requires_two_proven_frames_and_matching_landmarks() {
+        let (base, a) = frame(true);
+        let (mut next, mut b) = frame(true);
+        for y in (128..199).chain(428..499) {
+            for x in 20..91 {
+                next.put_pixel(x, y, Rgb([201, 32, 80]));
+            }
+        }
+        let pair = motion(&base, &next, CHAT).unwrap();
+        assert!(!stationary(pair, &a, &b));
+        let expected = still(&next, CHAT, &b).unwrap();
+        b.messages[2].text = "谢谢".into();
+        b.messages[6].text = "谢谢".into();
+        assert_eq!(verified_motion(pair, &base, &next, &a, &b), Some(expected));
+        let backwards = motion(&next, &base, CHAT).unwrap();
+        assert_eq!(
+            verified_motion(backwards, &next, &base, &b, &a),
+            Some(expected)
+        );
+
+        let check = |chat: &ParsedChat| verified_motion(pair, &base, &next, &a, chat).is_none();
+        b.jump = true;
+        assert!(check(&b));
+        b.jump = false;
+        b.unread_above = Some(1);
+        assert!(check(&b));
+        b.unread_above = None;
+        b.messages[2].cut = true;
+        assert!(check(&b));
+        b.messages[2].cut = false;
+        b.messages[2].sender = "乙".into();
+        assert!(check(&b));
+        b.messages[2].sender = "甲".into();
+        b.messages[6].text = "谢谢？".into();
+        assert!(check(&b));
+        b.messages[6].text = "谢谢".into();
+        b.messages[1].text.push('新');
+        assert!(check(&b));
+        b.messages[1].text.pop();
+        assert!(!check(&b));
+
+        // Identical changes outside both proven squares must not be ignored.
+        let mut outside = next.clone();
+        for y in [125, 425] {
+            outside.put_pixel(19, y, Rgb([9, 9, 9]));
+        }
+        let larger = motion(&base, &outside, CHAT).unwrap();
+        assert!(verified_motion(larger, &base, &outside, &a, &b).is_none());
+        // One nonidentical pixel at an unchanged corner invalidates the pair.
+        let mut damaged = base.clone();
+        damaged.put_pixel(120, 200, Rgb([22, 22, 22]));
+        next.put_pixel(120, 200, Rgb([22, 22, 22]));
+        let unchanged = motion(&damaged, &next, CHAT).unwrap();
+        assert!(verified_motion(unchanged, &damaged, &next, &a, &b).is_none());
+        next.put_pixel(259, 290, Rgb([11, 11, 11]));
+        assert!(motion(&base, &next, CHAT).is_none());
     }
 
     #[test]

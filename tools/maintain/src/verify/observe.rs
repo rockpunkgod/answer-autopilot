@@ -107,8 +107,10 @@ pub(super) fn run(runner: &mut Runner) -> bool {
     }
     let t = Instant::now();
     let port = runner.options.port;
-    let health_step = match live_worker_alive(port) {
-        Ok(alive) => {
+    let observed = live_overview(port);
+    let health_step = match &observed {
+        Ok(body) => {
+            let alive = body["service"]["worker_alive"] == true;
             let step = Step::new(
                 "l4_live_service_health_probe",
                 command_status(alive),
@@ -133,7 +135,13 @@ pub(super) fn run(runner: &mut Runner) -> bool {
     };
     let live = health_step.status == Status::Passed;
     runner.push(health_step);
-    consistent && metrics_ok && live
+    let Ok(body) = observed else {
+        return false;
+    };
+    let intake = intake_probe(&body, chrono::Utc::now().timestamp());
+    let ready = intake.status == Status::Passed;
+    runner.push(intake);
+    consistent && metrics_ok && live && ready
 }
 
 fn collect_metrics(runner: &Runner, database: &Path) -> Result<Value> {
@@ -179,19 +187,21 @@ fn collect_metrics(runner: &Runner, database: &Path) -> Result<Value> {
     Ok(document)
 }
 
-fn live_worker_alive(port: u16) -> Result<bool> {
+fn live_overview(port: u16) -> Result<Value> {
     let http = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()?;
     let response = http
-        .get(format!("http://127.0.0.1:{port}/api/overview"))
+        .get(format!(
+            "http://127.0.0.1:{port}/api/overview?check_intake=1"
+        ))
         .send()?
         .error_for_status()?;
     let body: Value =
         serde_json::from_reader(response).context("invalid workbench overview JSON")?;
-    Ok(body["service"]["worker_alive"].as_bool().unwrap_or(false))
+    Ok(body)
 }
 
 fn field(value: &Value) -> String {
@@ -199,4 +209,151 @@ fn field(value: &Value) -> String {
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| value.to_string())
+}
+
+// A running worker may still be unable to read a single group. Use the
+// same local overview sample for both probes. Never copy raw group errors,
+// titles or chat contents to a report.
+fn intake_probe(body: &Value, now: i64) -> Step {
+    const NAME: &str = "l4_live_intake_probe";
+    let start = Instant::now();
+    let parse = |value: &Value| chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok();
+    let started = parse(&body["service"]["started_at"]);
+    // A read older than the maximum error backoff no longer describes
+    // current intake. Honour installations using a longer polling period.
+    let probe = &body["intake_probe"];
+    let horizon = probe["poll_seconds"]
+        .as_f64()
+        .unwrap_or_default()
+        .max(300.)
+        .ceil() as i64;
+    let window = probe["window_present"].as_bool();
+    let mut active = 0;
+    let mut ready = 0;
+    let mut errors = 0;
+    let mut offline = 0;
+    for group in body["groups"].as_array().into_iter().flatten() {
+        if group["active"] != true {
+            continue;
+        }
+        active += 1;
+        if let Some(error) = group["last_error"].as_str().filter(|s| !s.is_empty()) {
+            errors += 1;
+            offline += u64::from(error == "WECOM_NOT_RUNNING");
+        } else if let (Some(last), Some(since)) = (parse(&group["last_ok_at"]), started)
+            && last >= since
+            && (now.saturating_sub(horizon)..=now).contains(&last.timestamp())
+        {
+            ready += 1;
+        }
+    }
+    let details = format!(
+        "active={active}, recent_since_start={ready}, errors={errors}, client_offline={offline}, window_present={window:?}, horizon_seconds={horizon}"
+    );
+    let limited = |reason: &str| {
+        Step::new(NAME, Status::EnvLimited, elapsed(start), active, &details).failure(reason)
+    };
+    if body["paused"] == true || body["remote"].as_str().is_some_and(|v| !v.is_empty()) {
+        return limited("automatic intake is paused or under manual control");
+    }
+    if body["test_mode"].is_object() {
+        return limited("test mode cannot verify production intake");
+    }
+    if active == 0 {
+        return limited("no active groups available for live intake observation");
+    }
+    if window == Some(false) {
+        return Step::new(NAME, Status::Failed, elapsed(start), active, details)
+            .failure("no matching WeCom main window in the worker session");
+    }
+    if errors > 0 {
+        return Step::new(NAME, Status::Failed, elapsed(start), active, details).failure(
+            if offline == active {
+                "WECOM_NOT_RUNNING on all active groups"
+            } else {
+                "active group read errors remain"
+            },
+        );
+    }
+    if window.is_none() {
+        return limited("service did not provide a local WeCom window observation");
+    }
+    if ready != active {
+        return limited(
+            "awaiting a recent successful read of each active group since service startup",
+        );
+    }
+    Step::new(NAME, Status::Passed, elapsed(start), active, details)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn inspect(body: &Value) -> Step {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:10Z")
+            .unwrap()
+            .timestamp();
+        intake_probe(body, now)
+    }
+
+    #[test]
+    fn fs_infra_038_worker_heartbeat_does_not_prove_intake() {
+        let mut body = json!({
+            "service":{"worker_alive":true,"started_at":"2026-01-01T09:00:00+09:00"},
+            "test_mode":null, "paused":false, "intake_probe":{"window_present":true, "poll_seconds":15},
+            "groups":[
+                {"active":true,"name":"synthetic","last_ok_at":"2025-12-31T23:59:59Z","last_error":"WECOM_NOT_RUNNING"},
+                {"active":false,"last_error":"WECOM_NOT_RUNNING"}
+            ]
+        });
+        let absent = inspect(&body);
+        assert_eq!(absent.status, Status::Failed);
+        assert_eq!(absent.sample_count, 1);
+        assert!(absent.details.contains("client_offline=1"));
+        body["groups"][0]["last_error"] = Value::Null;
+        assert_eq!(inspect(&body).status, Status::EnvLimited);
+        body["groups"][0]["last_ok_at"] = json!("2026-01-01T00:00:02Z");
+        assert_eq!(inspect(&body).status, Status::Passed);
+        let mut issue = body.clone();
+        issue["intake_probe"]["window_present"] = Value::Null;
+        assert_eq!(inspect(&issue).status, Status::EnvLimited);
+        issue["intake_probe"]["window_present"] = json!(false);
+        assert_eq!(inspect(&issue).status, Status::Failed);
+        issue["groups"][0]["last_error"] = json!("GROUP_CHANGED_WHILE_READING:WECOM_NOT_RUNNING");
+        issue["intake_probe"]["window_present"] = json!(true);
+        let error = inspect(&issue);
+        assert_eq!(error.status, Status::Failed);
+        assert!(error.details.contains("client_offline=0"));
+        let mut stale = body.clone();
+        stale["groups"][0]["last_ok_at"] = json!("2026-01-01T00:00:11Z");
+        assert_eq!(inspect(&stale).status, Status::EnvLimited);
+        stale["service"]["started_at"] = json!("2025-12-31T23:00:00Z");
+        stale["groups"][0]["last_ok_at"] = json!("2025-12-31T23:55:09Z");
+        assert_eq!(inspect(&stale).status, Status::EnvLimited);
+        stale["intake_probe"]["poll_seconds"] = json!(600);
+        assert_eq!(inspect(&stale).status, Status::Passed);
+        body["groups"][1]["active"] = json!(true);
+        body["groups"][1]["last_error"] = json!("GROUP_CHANGED_WHILE_READING:synthetic");
+        assert_eq!(inspect(&body).status, Status::Failed);
+        assert!(
+            !serde_json::to_string(&inspect(&body))
+                .unwrap()
+                .contains("synthetic")
+        );
+        body["groups"][1]["active"] = json!(false);
+        for (key, value) in [
+            ("test_mode", json!({"on":true})),
+            ("paused", json!(true)),
+            ("remote", json!("synthetic")),
+        ] {
+            let mut held = body.clone();
+            held[key] = value;
+            assert_eq!(inspect(&held).status, Status::EnvLimited);
+        }
+        body["groups"][0]["active"] = json!(false);
+        assert_eq!(inspect(&body).status, Status::EnvLimited);
+        assert_eq!(inspect(&Value::Null).status, Status::EnvLimited);
+    }
 }
