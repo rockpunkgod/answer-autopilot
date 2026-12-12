@@ -2415,6 +2415,16 @@
       "suite": "vision_lib",
       "test_name": "ink::tests::fs_vision_041_overlapping_red_correction_keeps_blue_student_ink",
       "historical_ref": "AA-108，关联 FS-VISION-GAP-001"
+    },
+    {
+      "case_id": "FS-INFRA-GAP-003",
+      "domain": "infrastructure",
+      "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",
+      "reproducible_offline": false,
+      "suite": null,
+      "test_name": null,
+      "historical_ref": "AA-109，1.1.38 第 716 单归题期间服务离线",
+      "evidence_gap": "2026-12-12 13:46:50 最后心跳，未发现对应正常停止事件、应用崩溃记录和转储。重新启动同版程序后恢复。需有进程退出码或系统终止事件才能归因，不能据工作进程看护测试推断外层服务退出原因。"
     }
   ]
 }
