@@ -162,14 +162,14 @@ pub(crate) fn anchor(
 ) -> Option<usize> {
     let old = saved["cursor_state"]["observations"].as_array()?;
     let prefix = visible.get(..old.len())?;
-    // A badge that independently confirms the exact suffix can account for
-    // a reflowed teacher paragraph. Student rows and times must still align.
-    let suffix_confirmed = expected > 0
-        && visible[old.len()..]
-            .iter()
-            .filter(|m| m["side"] == "left")
-            .count()
-            == expected;
+    // Appending a student message may reflow a previous teacher paragraph
+    // while the group is open (no badge). All student rows, times, text
+    // and both motion-proven reaction positions must still match.
+    let added = visible[old.len()..]
+        .iter()
+        .filter(|m| m["side"] == "left")
+        .count();
+    let suffix_confirmed = added > 0 && (expected == 0 || added == expected);
     let current = state::observations(prefix, at, 0);
     let mut found = 0;
     let mut landmarks = std::collections::BTreeSet::new();

@@ -1950,8 +1950,8 @@ mod paging {
         )
         .unwrap();
         assert_eq!(got.0.len(), 2);
-        // Moving the prefix prevents the specialized match. A weaker
-        // fallback must not consume the new, identical pair at the bottom.
+        // An unchanged teacher bubble may be drawn at a different height.
+        // Even without a badge, keep the genuine repeated pair at the bottom.
         repeated[1].bounds[1] += 18;
         let moved = wrap(repeated.clone(), 0);
         request.latest = &moved;
@@ -1963,6 +1963,37 @@ mod paging {
         )
         .unwrap();
         assert_eq!(rows.iter().map(|m| m.slot).collect::<Vec<_>>(), [7, 8]);
+        request.expected = 0;
+        let (rows, first) = view(
+            store.connection_mut(),
+            &request,
+            &mut pages,
+            &mut Changes::default(),
+        )
+        .unwrap();
+        assert!(!first);
+        assert_eq!(rows.iter().map(|m| m.slot).collect::<Vec<_>>(), [7, 8]);
+        // An actual content change rules out the animation-only shortcut.
+        // A generic fallback must also preserve both new messages.
+        let mut changed = repeated.clone();
+        changed[1].text.push('新');
+        changed[1].fingerprint = text_key(&changed[1].text);
+        let changed = wrap(changed, 0);
+        request.latest = &changed;
+        request.expected = 2;
+        let (rows, _) = view(
+            store.connection_mut(),
+            &request,
+            &mut pages,
+            &mut Changes::default(),
+        )
+        .unwrap();
+        assert!(
+            rows.iter()
+                .map(|m| m.slot)
+                .collect::<Vec<_>>()
+                .ends_with(&[7, 8])
+        );
         repeated[4].text = "0:49".into();
         let conflict = wrap(repeated, 0);
         request.latest = &conflict;

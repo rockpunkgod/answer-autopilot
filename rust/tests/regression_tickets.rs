@@ -2126,6 +2126,30 @@ fn fs_ticket_047_adjacent_sender_variant() {
         post(&mut same_second, "甲Q", "image", "第一题续页", NEXT_READ),
         own
     );
+    let later = "2026-01-15T10:00:02+09:00";
+    same_second
+        .connection()
+        .execute(
+            "UPDATE questions SET status='ANSWERED', answer='之前的合成答案' WHERE id=?",
+            [own],
+        )
+        .unwrap();
+    assert_eq!(
+        post(&mut same_second, "甲", "image", "第三题末页", later),
+        other
+    );
+    assert_eq!(
+        post(&mut same_second, "甲Q", "image", "第一题末页", later),
+        own
+    );
+    let restored = rows(
+        same_second.connection(),
+        "SELECT status,answer FROM questions WHERE id=?",
+        [own],
+    )
+    .unwrap();
+    assert_eq!(restored[0]["status"], "COLLECTING");
+    assert!(restored[0]["answer"].is_null());
 
     for (owner, count, incoming, other_count, status, merge) in [
         ("甲", 2, "甲Q", 2, "IGNORED", false), // similar frequency
