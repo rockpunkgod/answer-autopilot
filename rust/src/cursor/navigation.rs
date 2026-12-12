@@ -462,7 +462,16 @@ impl NativeNavigation {
         g: &str,
         old: &mut Screen,
     ) -> Result<Screen> {
-        let mut new = self.capture(d, g)?;
+        self.verify_page(d, g, old, None)
+    }
+    fn verify_page(
+        &mut self,
+        d: &mut DesktopWindow,
+        g: &str,
+        old: &mut Screen,
+        repaint: Option<&mut bool>,
+    ) -> Result<Screen> {
+        let mut new = self.capture_page(d, g, repaint)?;
         if self.read_cursor_mode == "active" && !self.continuous(d, old, &mut new, true)? {
             self.record_failure(d, g, "viewport_changed", None);
             return Err(viewport("CHAT_MOVED_WHILE_READING"));
@@ -493,7 +502,7 @@ impl NativeNavigation {
     ) -> Result<(Screen, BottomEvidence)> {
         let mut f = self.capture(d, g)?;
         let inspect_reactions = intake && self.read_cursor_mode == "shadow";
-        let mut repainted = false;
+        let mut repainted = intake.then_some(false);
         let active = self.read_cursor_mode == "active";
         let mut rounds = 0;
         let mut timeouts = 0;
@@ -506,15 +515,7 @@ impl NativeNavigation {
                 timeouts = if sent { 0 } else { timeouts + 1 };
                 rounds += 1;
                 wait(350);
-                let mut next = self.capture(d, g)?;
-                if intake {
-                    next = repaint::refresh(next, &mut repainted, |bad| {
-                        self.beat();
-                        d.window.request_repaint(&bad.frame).map_err(viewport)?;
-                        wait(160);
-                        self.capture(d, g)
-                    })?;
-                }
+                let mut next = self.capture_page(d, g, repainted.as_mut())?;
                 let same_window = f.frame.window == next.frame.window;
                 same = same_window && f.same(&next);
                 stable = same
@@ -600,7 +601,16 @@ impl NativeNavigation {
         old: &mut Screen,
         page_notches: i32,
     ) -> Result<Option<Screen>> {
-        self.history_page(|nav| nav.read_older(d, g, old, page_notches))
+        self.history_page(|nav| nav.read_older(d, g, old, page_notches, None))
+    }
+    pub(crate) fn older_for_read(
+        &mut self,
+        d: &mut DesktopWindow,
+        g: &str,
+        old: &mut Screen,
+        page_notches: i32,
+    ) -> Result<Option<Screen>> {
+        self.history_page(|nav| nav.read_older(d, g, old, page_notches, Some(false)))
     }
     // Only a completed window operation is a liveness signal. A stalled
     // capture or OCR must still be caught by the normal supervisor timeout.
@@ -620,10 +630,11 @@ impl NativeNavigation {
         g: &str,
         old: &mut Screen,
         page_notches: i32,
+        mut repainted: Option<bool>,
     ) -> Result<Option<Screen>> {
         let page_notches = page_notches.max(1);
         let active = self.read_cursor_mode == "active";
-        let base = self.verify_view(d, g, old)?;
+        let base = self.verify_page(d, g, old, repainted.as_mut())?;
         let height = base.layout.chat.bottom - base.layout.chat.top;
         let known = self.notch.get(g).map(|n| n.0);
         let mut notches = if known.is_none_or(|p| p * page_notches as f64 <= height as f64 * 0.8) {
@@ -649,7 +660,7 @@ impl NativeNavigation {
         let mut unsettled = None;
         for ms in [0, 800, 1500] {
             wait(ms);
-            let mut page = self.capture(d, g)?;
+            let mut page = self.capture_page(d, g, repainted.as_mut())?;
             if base.same(&page) {
                 continue;
             }
@@ -673,7 +684,7 @@ impl NativeNavigation {
                 if back > 0 {
                     self.scroll(d, &page, -back)?;
                     wait(400);
-                    page = self.capture(d, g)?;
+                    page = self.capture_page(d, g, repainted.as_mut())?;
                     self.observe_shift(g, &base, &page, notches - back);
                 }
                 return Ok(Some(page));

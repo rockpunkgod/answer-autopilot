@@ -2898,6 +2898,64 @@
       "historical_ref": "AA-137 合成反例中覆盖 301/600 行，四行取样只命中 74 行，整体平移一行影响判定。"
     },
     {
+      "case_id": "FS-INFRA-036",
+      "domain": "infrastructure",
+      "title": "前台升级入口只同步传递指定更新命令，不能添加部署确认或切换子命令",
+      "reproducible_offline": true,
+      "suite": "aa_update",
+      "test_name": "tests::fs_infra_036_foreground_update_is_one_fixed_command_and_never_grants_consent",
+      "historical_ref": "AA-138 真实升级链路中 Cargo 内层作业遮住启动器的回收策略。"
+    },
+    {
+      "case_id": "FS-INFRA-037",
+      "domain": "infrastructure",
+      "title": "仅在固定别名和当前检出下运行更新，遵循外层作业对独立启动的许可",
+      "reproducible_offline": true,
+      "suite": "aa_update",
+      "test_name": "tests::fs_infra_037_update_keeps_the_fixed_alias_and_respects_the_outer_job",
+      "historical_ref": "AA-138 核对别名文件，覆盖 dry-run、受限作业和访问拒绝。"
+    },
+    {
+      "case_id": "FS-READ-086",
+      "domain": "reading",
+      "title": "同列三段气泡被切断并有反向窄条伸到右边，识别断帧且排除分离短线",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::repaint::tests::fs_read_086_three_short_cuts_reach_the_edge_across_one_foreign_strip",
+      "historical_ref": "AA-139 残留窄条遮住完整消息，实测反例包括短段取样相位和不连通的蓝色线条。"
+    },
+    {
+      "case_id": "FS-READ-087",
+      "domain": "reading",
+      "title": "历史翻页在测位移前重验参考帧和新帧，重绘共用一次且发送回读保持原路径",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::repaint::tests::fs_read_087_history_rechecks_before_measuring_shift_and_leaves_receipts_untouched",
+      "historical_ref": "AA-139 回翻偶遇相邻会话局部残影，位移估算和读位比对需要使用同一有效页。"
+    },
+    {
+      "case_id": "FS-READ-088",
+      "domain": "reading",
+      "title": "客户端重新出现后只提前唤醒离线期间失败的群一次，保留十秒下限及其他错误退避",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::schedule::tests::fs_read_088_reopened_client_releases_only_the_missing_window_backoff_once",
+      "historical_ref": "AA-140 窗口消失六次后等待五分钟，恢复时未及时重读。覆盖进程重启和禁用群。"
+    },
+    {
+      "case_id": "FS-READ-089",
+      "domain": "reading",
+      "title": "重绘期间窗口消失后按视口失败计数还原重试时间，重启和校准保留最短间隔",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::schedule::tests::fs_read_089_missing_during_repaint_uses_the_viewport_failure_time",
+      "historical_ref": "AA-140 视口错误不会清空上次普通失败计数，重启后只看普通计数会把同一个窗口错误提前十秒。"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

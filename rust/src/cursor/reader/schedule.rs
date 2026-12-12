@@ -29,6 +29,7 @@ pub(super) struct Schedule {
     tasks: BTreeMap<String, Task>,
     sent_at: HashMap<String, f64>,
     last_scan: f64,
+    client_ready_since: Option<f64>,
     badges: BTreeMap<String, Option<u32>>,
     missing_badges: BTreeSet<String>,
 }
@@ -66,8 +67,19 @@ impl ReadJob {
 }
 const MIN_READ_INTERVAL: f64 = 10.;
 
-fn viewport_delay(count: u64) -> f64 {
+fn retry_delay(count: u64) -> f64 {
     (10u64 << count.saturating_sub(1).min(5)).min(300) as f64
+}
+
+impl Schedule {
+    fn client_available(&mut self, when: f64) {
+        self.client_ready_since.get_or_insert(when);
+    }
+
+    fn client_missing(&mut self) {
+        self.client_ready_since = None;
+        self.animation = None;
+    }
 }
 
 impl Task {
@@ -87,6 +99,7 @@ impl Task {
         group: &Value,
         when: f64,
         calibrate: bool,
+        client_ready_since: Option<f64>,
     ) -> Result<f64> {
         let retry = group["retry_at"].as_f64().unwrap_or(0.);
         let floor = if self.runs > 0 {
@@ -94,29 +107,43 @@ impl Task {
         } else {
             0.
         };
-        if calibrate {
-            return Ok(floor);
-        }
         let signaled = !self.note.is_empty();
         if retry <= 0. {
-            return Ok(if signaled {
+            return Ok(if calibrate || signaled {
                 floor
             } else {
                 floor.max(self.release)
             });
         }
         let name = s(group, "name");
-        let mut due = retry;
-        if let Some(count) = ledger::kv(db, &format!("viewport_retries:{name}"))?
+        // Losing the window during repaint is a viewport error. That path
+        // leaves an older error_count in place, so use its own retry counter.
+        let viewport_count = ledger::kv(db, &format!("viewport_retries:{name}"))?
             .and_then(|v| v.as_u64())
-            .filter(|&n| n > 0)
+            .filter(|&n| n > 0);
+        let failed_at = viewport_count
+            .or_else(|| group["error_count"].as_u64().filter(|&n| n > 0))
+            .map(|n| retry - retry_delay(n));
+        let earliest = if self.runs == 0 {
+            failed_at.map_or(floor, |t| t + MIN_READ_INTERVAL)
+        } else {
+            floor
+        };
+        if calibrate {
+            return Ok(earliest);
+        }
+        // A valid sidebar after a missing window releases only failures from
+        // before that recovery. Repeated good frames must not cancel a new retry.
+        if group["last_error"] == "WECOM_NOT_RUNNING"
+            && let (Some(since), Some(failed)) = (client_ready_since, failed_at)
+            && since > failed
+            && since > self.last_run
+            && since <= when
         {
-            // After a restart, recover the time of the failure from its persisted backoff.
-            let earliest = if self.runs == 0 {
-                retry - viewport_delay(count) + MIN_READ_INTERVAL
-            } else {
-                floor
-            };
+            return Ok(floor.max(failed + MIN_READ_INTERVAL));
+        }
+        let mut due = retry;
+        if viewport_count.is_some() {
             if signaled {
                 due = earliest;
             }
@@ -164,7 +191,7 @@ pub fn record_read(
     let msg = e.to_string();
     if matches!(e, Error::Viewport(_)) {
         let n = ledger::kv(db, &key)?.and_then(|r| r.as_u64()).unwrap_or(0) + 1;
-        let delay = viewport_delay(n);
+        let delay = retry_delay(n);
         put(db, &key, &json!(n))?;
         db.execute(
             "UPDATE groups SET last_error=?,retry_at=? WHERE name=?",
@@ -187,13 +214,13 @@ pub fn record_read(
             [g],
             |row| row.get::<_, u64>(0),
         )?;
-        let delay = (10u64 << count.saturating_sub(1).min(5)).min(300);
+        let delay = retry_delay(count);
         db.execute(
             "UPDATE groups SET last_error=?,error_count=?,retry_at=? WHERE name=?",
             params![
                 msg.chars().take(300).collect::<String>(),
                 count,
-                when + delay as f64,
+                when + delay,
                 g
             ],
         )?;
@@ -433,8 +460,13 @@ impl Reader {
             return Ok(());
         }
         let previous_scan = std::mem::replace(&mut self.scheduling.last_scan, when);
-        let Ok(f) = d.window.capture() else {
-            return Ok(());
+        let f = match d.window.capture() {
+            Ok(f) => f,
+            Err("WECOM_NOT_RUNNING") => {
+                self.scheduling.client_missing();
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
         };
         let Ok(l) = layout::detect(&f.pixels) else {
             return Ok(());
@@ -468,6 +500,9 @@ impl Reader {
         } else {
             false
         };
+        if sidebar_checked {
+            self.scheduling.client_available(when);
+        }
         let g = &self.scheduling.current;
         if groups.contains(g) {
             self.scan_view(
@@ -494,7 +529,7 @@ impl Reader {
             .collect::<BTreeSet<_>>();
         let groups = rows(
             db,
-            "SELECT name,enabled,retry_at,last_error FROM groups ORDER BY name",
+            "SELECT name,enabled,retry_at,last_error,error_count FROM groups ORDER BY name",
             [],
         )?
         .into_iter()
@@ -529,7 +564,14 @@ impl Reader {
             } else {
                 task.release = task.release.min(when + poll)
             }
-            task.wake = task.wake_at(db, st, g, when, calibrate)?;
+            task.wake = task.wake_at(
+                db,
+                st,
+                g,
+                when,
+                calibrate,
+                self.scheduling.client_ready_since,
+            )?;
             if task.wake > when {
                 task.ready_since = 0.;
                 continue;
@@ -800,6 +842,76 @@ mod tests {
         reader.scheduling.animation = ReactionView::from_read(GROUP, &read);
         reader.set_read_view(GROUP, None);
         assert!(reader.scheduling.animation.is_none());
+    }
+
+    #[test]
+    fn fs_read_088_reopened_client_releases_only_the_missing_window_backoff_once() {
+        let (_dir, store, st, mut reader) = fixture();
+        let db = store.connection();
+        let failure = Error::Navigation("WECOM_NOT_RUNNING".into());
+        db.execute("UPDATE groups SET error_count=5", []).unwrap();
+        record_read(db, GROUP, Some(&failure), START, "fixture").unwrap();
+        assert!(!dispatched(&mut reader, db, &st, START + 30.));
+        reader.scheduling.client_available(START + 31.);
+        assert!(dispatched(&mut reader, db, &st, START + 31.));
+        start_read(&mut reader, START + 31.);
+        record_read(db, GROUP, Some(&failure), START + 32., "fixture").unwrap();
+        reader.scheduling.client_available(START + 60.);
+        assert!(!dispatched(&mut reader, db, &st, START + 60.));
+        reader.scheduling.client_missing();
+        assert!(!dispatched(&mut reader, db, &st, START + 61.));
+        reader.scheduling.client_available(START + 62.);
+        assert!(dispatched(&mut reader, db, &st, START + 62.));
+
+        // A restarted worker has no in-memory last_run. The persisted error
+        // still enforces the ten-second floor before advancing the retry.
+        let mut restarted = Reader::default();
+        restarted.scheduling.client_available(START + 33.);
+        assert!(!dispatched(&mut restarted, db, &st, START + 41.));
+        assert!(dispatched(&mut restarted, db, &st, START + 42.));
+        db.execute("UPDATE groups SET enabled=0", []).unwrap();
+        assert!(!dispatched(&mut restarted, db, &st, START + 43.));
+        db.execute("UPDATE groups SET enabled=1", []).unwrap();
+        for error in [
+            Error::Navigation("GROUP_NOT_FOUND".into()),
+            Error::Navigation("WECOM_NOT_RESPONDING".into()),
+            Error::Viewport("unsettled".into()),
+        ] {
+            if matches!(error, Error::Viewport(_)) {
+                put(db, &format!("viewport_retries:{GROUP}"), &json!(5)).unwrap();
+            }
+            record_read(db, GROUP, Some(&error), START + 65., "fixture").unwrap();
+            reader.scheduling.client_missing();
+            reader.scheduling.client_available(START + 90.);
+            assert!(!dispatched(&mut reader, db, &st, START + 90.));
+        }
+    }
+
+    #[test]
+    fn fs_read_089_missing_during_repaint_uses_the_viewport_failure_time() {
+        let (_dir, store, st, mut reader) = fixture();
+        let db = store.connection();
+        db.execute("UPDATE groups SET error_count=2", []).unwrap();
+        let key = format!("viewport_retries:{GROUP}");
+        let failure = Error::Viewport("WECOM_NOT_RUNNING".into());
+        put(db, &key, &json!(0)).unwrap();
+        record_read(db, GROUP, Some(&failure), START, "fixture").unwrap();
+        reader.scheduling.client_available(START + 1.);
+        assert!(!dispatched(&mut reader, db, &st, START + 1.));
+        assert!(dispatched(&mut reader, db, &st, START + 10.));
+
+        // A longer viewport retry may wake once after a real recovery.
+        put(db, &key, &json!(5)).unwrap();
+        record_read(db, GROUP, Some(&failure), START + 20., "fixture").unwrap();
+        reader.scheduling.client_missing();
+        reader.scheduling.client_available(START + 21.);
+        assert!(!dispatched(&mut reader, db, &st, START + 29.));
+        assert!(dispatched(&mut reader, db, &st, START + 30.));
+
+        let mut restarted = Reader::default();
+        put(db, &format!("calibrate:{GROUP}"), &json!(true)).unwrap();
+        assert!(!dispatched(&mut restarted, db, &st, START + 29.));
+        assert!(dispatched(&mut restarted, db, &st, START + 30.));
     }
 
     #[test]

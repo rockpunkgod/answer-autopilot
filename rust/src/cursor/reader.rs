@@ -114,7 +114,7 @@ impl history::History for WindowHistory<'_> {
         let last = self.older.as_mut().unwrap_or(&mut *self.latest);
         self.started = true;
         self.scrolled = true;
-        let Some(mut p) = self.nav.older(self.d, self.g, last, self.step)? else {
+        let Some(mut p) = self.nav.older_for_read(self.d, self.g, last, self.step)? else {
             return Ok(None);
         };
         if self.nav.read_cursor_mode == "shadow" {

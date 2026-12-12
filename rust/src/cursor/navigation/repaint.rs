@@ -89,6 +89,72 @@ fn crossed_seam(image: &RgbImage, x: usize, bg: [u8; 3], long_returns: bool) -> 
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Stretches {
+    last: usize,
+    run: usize,
+    bands: usize,
+    end: usize,
+    rows: usize,
+}
+
+impl Stretches {
+    fn observe(&mut self, y: usize) {
+        self.run = if y == self.last + 1 { self.run + 1 } else { 1 };
+        self.last = y;
+        if self.run < 5 {
+            return;
+        }
+        if self.run == 5 {
+            if self.bands == 0 || y - 4 > self.end + 24 {
+                self.bands += 1;
+                self.end = y;
+            }
+            self.rows += 4;
+        } else if self.end + 1 == y {
+            // Extend only a counted band. An intervening short fragment
+            // must not move the separation point for the next full band.
+            self.end = y;
+        }
+        self.rows += 1;
+    }
+}
+
+// A foreign strip can cover almost all of the right-hand bubbles, leaving
+// only narrow gaps between them. Check both sides of the seam: three cuts
+// all the way to the margin, and multiple blue bands sharing a far edge.
+fn interrupted_strip(image: &RgbImage, x: usize, margin: usize, bg: [u8; 3]) -> bool {
+    let w = image.width() as usize;
+    let mut right_edges = vec![Stretches::default(); w - margin];
+    let mut cuts = Stretches::default();
+    for (y, row) in image.as_raw().chunks_exact(w * 3).enumerate() {
+        let pixels = row.as_chunks::<3>().0;
+        if pixels[x] == bg
+            && pixels[x - 12..x].iter().all(|p| blue(p))
+            && pixels[x..].iter().all(|&p| p == bg)
+        {
+            cuts.observe(y);
+        } else if blue(&pixels[x])
+            && pixels[x - 12..x].iter().all(|&p| p == bg)
+            && pixels[x..x + 12].iter().all(|p| blue(p))
+            && let Some(end) = pixels[margin..]
+                .iter()
+                .rposition(|&p| p != bg)
+                .map(|edge| margin + edge + 1)
+            && end < w
+            && end >= x + 24
+            && pixels[end - 12..end].iter().all(|p| blue(p))
+            && !pixels[x + 12..end - 12].contains(&bg)
+        {
+            right_edges[end - margin - 1].observe(y);
+        }
+    }
+    cuts.bands >= 3
+        && right_edges
+            .iter()
+            .any(|b| b.bands >= 2 && b.rows >= (image.height() as usize).div_ceil(40).max(15))
+}
+
 /// Sample horizontal seams inside the right third, excluding the normal chat
 /// margin. A matching right edge alone is ordinary right alignment.
 pub(super) fn damaged(image: &RgbImage, bg: [u8; 3]) -> bool {
@@ -123,6 +189,9 @@ pub(super) fn damaged(image: &RgbImage, bg: [u8; 3]) -> bool {
         {
             return true;
         }
+        if starts.total >= 3 && ends.total >= 3 && interrupted_strip(image, from + n, end, bg) {
+            return true;
+        }
         // A missing strip cuts several bubbles at the exact same column,
         // followed by solid background all the way to the edge on every row.
         ends.separated
@@ -133,6 +202,36 @@ pub(super) fn damaged(image: &RgbImage, bg: [u8; 3]) -> bool {
 }
 
 const RETRY: &str = "聊天画面右侧未绘制完整，保留读位等待重绘";
+
+impl super::NativeNavigation {
+    pub(super) fn capture_page(
+        &mut self,
+        d: &mut super::DesktopWindow,
+        group: &str,
+        attempted: Option<&mut bool>,
+    ) -> Result<Screen> {
+        let page = self.capture(d, group)?;
+        check_page(page, attempted, |bad| {
+            self.beat();
+            d.window.request_repaint(&bad.frame).map_err(viewport)?;
+            super::wait(160);
+            self.capture(d, group)
+        })
+    }
+}
+
+// Intake shares one repaint across the reference, new page and any scroll
+// correction. Delivery uses its unchanged captures for ledger readback.
+fn check_page(
+    page: Screen,
+    attempted: Option<&mut bool>,
+    recapture: impl FnOnce(&Screen) -> Result<Screen>,
+) -> Result<Screen> {
+    match attempted {
+        Some(tried) => refresh(page, tried, recapture),
+        None => Ok(page),
+    }
+}
 
 /// The callback must recheck the title and capture a whole new frame. A
 /// failed repaint uses the existing viewport retry, never a guessed boundary.
@@ -269,6 +368,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fs_read_086_three_short_cuts_reach_the_edge_across_one_foreign_strip() {
+        let fixture = |phase: u32,
+                       fills: &[(u32, u32)],
+                       cuts: usize,
+                       ragged: bool,
+                       clutter: bool,
+                       stripes: bool| {
+            RgbImage::from_fn(800, 600, |x, y| {
+                let z = y + phase;
+                let border = if ragged { 780 - z % 20 } else { 784 };
+                let leading = (680..border).contains(&x)
+                    && fills.iter().any(|&(a, b)| (a..b).contains(&z))
+                    && (!stripes || z % 4 == 0);
+                let trailing = (450..680).contains(&x)
+                    && [122, 300, 502]
+                        .into_iter()
+                        .take(cuts)
+                        .any(|top| (top..top + 5).contains(&z));
+                Rgb(if leading || trailing {
+                    BLUE
+                } else if clutter && x == 765 {
+                    [10; 3]
+                } else {
+                    BG
+                })
+            })
+        };
+        for phase in 0..4 {
+            for pairs in [
+                &[(36, 46), (76, 86)][..],
+                &[(36, 46), (56, 61), (76, 86)][..],
+            ] {
+                assert!(
+                    damaged(&fixture(phase, pairs, 3, false, false, false), BG),
+                    "phase {phase}, bands {pairs:?}"
+                );
+            }
+            let minimum = [(36, 46), (216, 226)];
+            assert!(damaged(
+                &fixture(phase, &minimum, 3, false, false, false),
+                BG
+            ));
+            for fill in [
+                &[(36, 46), (216, 226), (392, 402), (556, 566)],
+                &[(0, 104), (150, 276), (335, 468), (530, 590)],
+            ] {
+                assert!(
+                    damaged(&fixture(phase, fill, 3, false, false, false), BG),
+                    "phase {phase}"
+                );
+            }
+        }
+        let fill = &[(36, 46), (216, 226), (392, 402), (556, 566)];
+        for gap_end in [783, 768] {
+            let mut split = fixture(0, fill, 3, false, false, false);
+            for y in 0..split.height() {
+                for x in 692..gap_end {
+                    split.put_pixel(x, y, Rgb(BG));
+                }
+            }
+            assert!(!damaged(&split, BG));
+        }
+        for (cuts, ragged, clutter, stripes) in [
+            (2, false, false, false),
+            (3, true, false, false),
+            (3, false, true, false),
+            (3, false, false, true),
+        ] {
+            assert!(!damaged(
+                &fixture(0, fill, cuts, ragged, clutter, stripes),
+                BG
+            ));
+        }
+    }
+
     fn screen(kind: &str) -> Screen {
         let image = RgbImage::from_fn(800, 480, |x, y| {
             let band = (32..88).contains(&y) || (144..220).contains(&y) || (284..336).contains(&y);
@@ -323,6 +498,44 @@ mod tests {
             reactions: None,
             label_group: None,
         }
+    }
+
+    #[test]
+    fn fs_read_087_history_rechecks_before_measuring_shift_and_leaves_receipts_untouched() {
+        use crate::cursor::delivery::Error;
+        for damaged_at in 0..3 {
+            let mut tried = false;
+            let mut count = 0;
+            for step in 0..3 {
+                let sample = if step == damaged_at {
+                    "stale"
+                } else {
+                    "normal"
+                };
+                let fresh = check_page(screen(sample), Some(&mut tried), |_| {
+                    count += 1;
+                    Ok(screen("normal"))
+                })
+                .unwrap();
+                assert!(fresh.same(&screen("normal")));
+            }
+            assert_eq!(count, 1);
+            assert!(matches!(
+                check_page(screen("partial"), Some(&mut tried), |_| panic!(
+                    "second repaint"
+                )),
+                Err(Error::Viewport(_))
+            ));
+        }
+        assert!(matches!(
+            check_page(screen("stale"), Some(&mut false), |_| Ok(screen("blank"))),
+            Err(Error::Viewport(_))
+        ));
+        let raw = check_page(screen("stale"), None, |_| {
+            panic!("receipt must not repaint")
+        })
+        .unwrap();
+        assert!(raw.same(&screen("stale")));
     }
 
     #[test]

@@ -53,6 +53,20 @@ cargo aa ops package `
 
 ## 3. 安全更新协议（生产连续性优先）
 
+### Windows 本机前台升级入口
+
+从临时启动器升级时，先在已验收的干净检出根目录构建以下入口，直接运行生成的可执行文件。用 `cargo run` 启动这个入口会让 Cargo 自己的作业对象先于入口生效，无法检查最初启动器的关闭策略。下面的命令仅预检，四个路径变量沿用本次更新的已核对值。
+
+```powershell
+cargo build --locked --manifest-path tools/maintain/Cargo.toml --target-dir target/aa-maintain --example aa_update --quiet
+if ($LASTEXITCODE -ne 0) { throw "构建升级入口失败" }
+& '.\target\aa-maintain\debug\examples\aa_update.exe' --package $package --home $aaHome --install-dir $install --backup-root $backupRoot
+```
+
+入口核对检出目录与 Cargo 别名，按原参数同步运行一次 `cargo aa ops update` 并返回其退出码。只有获得本次部署授权且前置检查通过后才在末尾追加 `--confirm-deploy`。值守中切换另需 `--allow-during-duty`。只有确认部署且宿主作业明确允许时才申请独立运行。启动后仍等待更新和可能的自动回退结束。若结果不明，先查运行版本、维护锁和备份，再决定如何处理。后台主服务无需该入口。该方式不增加计划任务，也不负责启动或登录企业微信。
+
+### 更新过程
+
 执行 `cargo aa ops update --package <候选包目录> --confirm-deploy` 时，脚本强制执行以下闭环：
 
 ### 更新前检查（`cargo aa ops preflight`）

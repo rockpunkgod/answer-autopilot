@@ -17,23 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Args)]
-pub(super) struct Update {
-    #[arg(long)]
-    pub package: PathBuf,
-    #[arg(long)]
-    pub home: PathBuf,
-    #[arg(long)]
-    pub install_dir: PathBuf,
-    #[arg(long)]
-    pub backup_root: PathBuf,
-    #[arg(long, default_value_t = 8770)]
-    pub port: u16,
-    #[arg(long)]
-    pub allow_during_duty: bool,
-    #[arg(long)]
-    pub confirm_deploy: bool,
-}
+#[path = "update_args.rs"]
+mod update_args;
+pub(super) use update_args::Update;
+
 struct Api {
     client: Client,
     port: u16,
