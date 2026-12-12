@@ -68,10 +68,17 @@ impl DesktopWindow {
     }
 
     pub fn inspect_current(&mut self, group: &str) -> Result<&VerifiedView> {
-        let frame = self
-            .window
-            .capture()
-            .map_err(|e| Error::Navigation(e.into()))?;
+        self.inspect_window(group, false)
+    }
+
+    fn inspect_window(&mut self, group: &str, continuing: bool) -> Result<&VerifiedView> {
+        let previous = self.current.take();
+        let frame = if continuing {
+            let (prior, _) = previous.as_ref().ok_or_else(|| Error::Navigation("尚未核对目标群".into()))?;
+            self.window.recapture(prior)
+        } else {
+            self.window.capture()
+        }.map_err(|e| Error::Navigation(e.into()))?;
         let mut ocr = self
             .ocr
             .lock()
@@ -215,7 +222,7 @@ impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
         if open_group {
             self.navigation.open_group(&mut self.desktop, group)?;
         }
-        let state = self.desktop.inspect_current(group)?.composer;
+        let state = self.desktop.inspect_window(group, !open_group)?.composer;
         Ok(super::delivery::Composer {
             blank: state.blank,
             enabled: state.enabled,

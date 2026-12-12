@@ -64,8 +64,186 @@ fn fs_infra_023_stage_and_publish_cache_in_the_resolved_folder() {
     assert_eq!(fs::read(&logical).unwrap(), b"existing");
     assert_eq!(fs::read_dir(&physical).unwrap().count(), 2);
     assert_eq!(fs::read_dir(&preview).unwrap().count(), 1);
+    // Replay through the real lookup journal, using a synthetic response.
+    // Reopen via the physical directory and fail if a second request is made.
+    let query = b"synthetic-image";
+    let result = json!({"metadata":{"imageSha256":journal::sha(query),
+        "protocolVersion":journal::PROTOCOL},"decoded":{},"summary":{"matchCount":0}});
+    let (first, receipt) = journal::call_once(&link, query, false, |_| Ok(result.clone())).unwrap();
+    assert_eq!(receipt["reused"], false);
+    for dir in [&physical, &link] {
+        let (stored, proof) =
+            journal::call_once(dir, query, false, |_| panic!("unexpected lookup")).unwrap();
+        assert_eq!(stored, first);
+        assert_eq!(proof["reused"], true);
+        assert_eq!(proof["response_sha256"], receipt["response_sha256"]);
+    }
     fs::remove_dir(&link).unwrap();
     assert!(physical.join("lookup.json").is_file());
+}
+
+/// Only private offscreen windows are used. Never discover a desktop chat window.
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_infra_024_private_window_restore_and_stale_frame() {
+    use answer_autopilot::cursor::wecom::{Window, physical_dpi};
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        Graphics::Gdi::{
+            GetStockObject, PatBlt, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+            WHITE_BRUSH, WHITENESS,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::*,
+    };
+
+    unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+        // SAFETY: WM_PRINT supplies the destination DC. All other messages
+        // are forwarded unchanged to the default window procedure.
+        unsafe {
+            if msg == WM_PRINT || msg == WM_PRINTCLIENT {
+                PatBlt(w as _, 0, 0, 480, 360, WHITENESS);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+    }
+
+    struct Private(HWND);
+    impl Drop for Private {
+        fn drop(&mut self) {
+            // SAFETY: the test owns the HWND and destroys it on the creating thread.
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+    physical_dpi();
+    let class: Vec<u16> = "AnswerPrivateCaptureTest\0".encode_utf16().collect();
+    // SAFETY: class name lives longer than the windows, procedure is static.
+    let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(paint),
+        hInstance: instance,
+        lpszClassName: class.as_ptr(),
+        hbrBackground: unsafe { GetStockObject(WHITE_BRUSH) },
+        ..Default::default()
+    };
+    assert_ne!(unsafe { RegisterClassW(&wc) }, 0);
+    let create = || {
+        // SAFETY: private window, offscreen and nonactivating.
+        let h = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                -16000,
+                -16000,
+                480,
+                360,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            )
+        };
+        assert!(!h.is_null());
+        Private(h)
+    };
+    let first = create();
+    let mut window = Window::fixed(first.0 as isize);
+    // SAFETY: only the private test window is minimized.
+    unsafe {
+        ShowWindow(first.0, SW_SHOWMINNOACTIVE);
+        assert_ne!(IsIconic(first.0), 0);
+    }
+    window.ensure_visible().unwrap();
+    // This isolated window runs on the test thread, so drive its first paint
+    // synchronously instead of waiting for an application message loop.
+    unsafe {
+        assert_eq!(IsIconic(first.0), 0);
+        assert_ne!(
+            RedrawWindow(
+                first.0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW
+            ),
+            0
+        );
+    }
+    let shot = window.capture().unwrap();
+    assert_eq!(shot.window, first.0 as isize);
+    assert_eq!((shot.pixels.width, shot.pixels.height), (480, 360));
+    assert!(shot.pixels.rgb.iter().all(|&v| v == 255));
+    assert!(window.recapture(&shot).is_ok());
+    // An invisible, click-through window can exercise both outer monitors
+    // without obscuring applications or taking input.
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let center = GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN) / 2;
+        SetWindowLongW(
+            first.0,
+            GWL_EXSTYLE,
+            (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as i32,
+        );
+        assert_ne!(SetLayeredWindowAttributes(first.0, 0, 0, LWA_ALPHA), 0);
+        for left in [x + 20, x + GetSystemMetrics(SM_CXVIRTUALSCREEN) - 500] {
+            assert_ne!(
+                SetWindowPos(
+                    first.0,
+                    std::ptr::null_mut(),
+                    left,
+                    center - 180,
+                    480,
+                    360,
+                    SWP_NOACTIVATE | SWP_NOZORDER
+                ),
+                0
+            );
+            assert_ne!(
+                RedrawWindow(
+                    first.0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW
+                ),
+                0
+            );
+            let dpi = GetDpiForWindow(first.0);
+            assert!(dpi > 0);
+            let frame = window.recapture(&shot).unwrap();
+            assert_eq!((frame.pixels.width, frame.pixels.height), (480, 360));
+            assert_eq!(frame.pixels.click_lparam((240., 180.)), (180 << 16) | 240);
+            eprintln!("private PrintWindow test at {dpi} DPI");
+        }
+    }
+    let second = create();
+    let mut new_window = Window::fixed(second.0 as isize);
+    assert!(new_window.recapture(&shot).is_err());
+    assert!(new_window.click(&shot, (12., 24.), false).is_err());
+    assert!(new_window.scroll(&shot, (12., 24.), 1).is_err());
+    drop(first);
+    assert!(window.capture().is_err());
+    assert!(window.recapture(&shot).is_err());
+    assert!(window.type_text("x").is_err());
+    assert!(window.key("back", 1).is_err());
+    drop(second);
+    // SAFETY: both private windows have been destroyed.
+    assert_ne!(unsafe { UnregisterClassW(class.as_ptr(), instance) }, 0);
+
+    // Change the logical client size without changing the captured pixels.
+    use answer_autopilot::cursor::pixels::Pixels;
+    let bgrx = vec![255; 960 * 720 * 4];
+    for (w, h) in [(960, 720), (768, 576), (640, 480), (480, 360)] {
+        let p = Pixels::from_bgrx(&bgrx, 960, 720, (w, h)).unwrap();
+        assert_eq!(
+            p.click_lparam((480., 360.)),
+            ((h as isize / 2) << 16) | (w as isize / 2)
+        );
+    }
 }
 
 struct MockKeeperActions {

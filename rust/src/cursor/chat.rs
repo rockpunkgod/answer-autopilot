@@ -297,11 +297,11 @@ fn parse_content_rows(
         .any(|(b, s, _)| !top_pill(*b, w, h) && JUMP.is_match(s.trim()));
     let rows: Vec<_> = raw
         .iter()
-        .filter(|r| !NOISE.is_match(&r.1))
         .filter_map(|r| {
             let text = r.1.replace("转换完成", "");
             let text = text.trim();
-            (!text.is_empty()).then(|| (r.0, text.to_string(), r.2))
+            // A duration and its transcription status can arrive in a single OCR row.
+            (!text.is_empty() && !NOISE.is_match(text)).then(|| (r.0, text.to_string(), r.2))
         })
         .collect();
     let pill = region::pill(crop, &diff, raw)?;

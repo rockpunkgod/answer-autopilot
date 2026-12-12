@@ -289,6 +289,49 @@ fn v4_cache_matched_strip_preserves_only_its_former_text_boundary() {
 }
 
 #[test]
+fn fs_read_057_transcription_status_does_not_turn_duration_into_a_question() {
+    use answer_autopilot::intake_text::question_numbers;
+
+    let background = [245, 247, 250];
+    let layout = Layout {
+        chat: Rect {
+            left: 0,
+            top: 0,
+            right: 360,
+            bottom: 200,
+        },
+        header: Rect::default(),
+        sidebar: Rect::default(),
+        composer: Rect::default(),
+        background,
+    };
+    let mut frame = RgbImage::from_pixel(360, 200, Rgb(background));
+    for y in 40..98 {
+        for x in 18..190 {
+            frame.put_pixel(x, y, Rgb([226, 226, 226]));
+        }
+    }
+    let read = |first: &str| {
+        let rows: [Row; 2] = [
+            ([25, 45, 150, 60], first.into(), 0.98),
+            ([25, 71, 155, 89], "请讲第25题".into(), 0.98),
+        ];
+        let parsed = parse_rows(&frame, &layout, &rows, &mut |_| None, None, 0).unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        parsed.messages[0].text.clone()
+    };
+    for status in ["））12'转换完成", "转换完成 12″", "12’ 转换完成", "12'"] {
+        let text = read(status);
+        assert_eq!(text, "请讲第25题");
+        assert_eq!(question_numbers(&text).unwrap(), [25].into());
+    }
+    // A short, unmarked number could itself be the student's request.
+    for genuine in ["12", "12转换完成", "第12题转换完成"] {
+        assert_eq!(question_numbers(&read(genuine)).unwrap(), [12, 25].into());
+    }
+}
+
+#[test]
 fn fs_read_022_bordered_record_card_reads_title_first_on_every_view() {
     use answer_autopilot::cursor::fingerprint::text_key;
 

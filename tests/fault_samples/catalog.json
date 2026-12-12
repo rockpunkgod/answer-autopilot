@@ -170,11 +170,11 @@
       "case_id": "FS-READ-GAP-001",
       "domain": "reading",
       "title": "动图导致的企业微信画面视觉不稳定与超长图片跨屏拼接",
-      "reproducible_offline": false,
-      "suite": null,
-      "test_name": null,
-      "historical_ref": "真实桌面端动图闪烁及超长图片多屏滚动",
-      "evidence_gap": "需在受控测试群录制脱敏连续帧序列或构建合成长图像素夹具；当前仓库无脱敏帧样本，禁止虚构通过"
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_sequence",
+      "test_name": "fs_read_055_animated_patch_and_long_photo_keep_the_measured_overlap",
+      "historical_ref": "AA-108，FS-READ-055。合成 16 屏长图及局部闪动，验证位移累计、片段匹配和多处变化不采信。保留原目录编号。"
     },
     {
       "case_id": "FS-TICKET-001",
@@ -386,7 +386,7 @@
       "suite": null,
       "test_name": null,
       "historical_ref": "真实卷面蓝色订正与学生蓝笔区分、物理拍糊与跨页装订裁边",
-      "evidence_gap": "真实学生试卷原图含隐私禁止进仓，需在本地私有视觉样本集配合 ONNX 权重执行 L3 回归"
+      "evidence_gap": "FS-VISION-041 验证红笔覆盖与相邻蓝笔保留，另在本地用 ONNX 权重回放六张历史原图。仍缺蓝笔订正与蓝笔作答同色且经独立标注的样本。"
     },
     {
       "case_id": "FS-VERIFY-001",
@@ -653,7 +653,7 @@
       "suite": null,
       "test_name": null,
       "historical_ref": "真实 Windows 桌面句柄失效与混合 DPI 渲染",
-      "evidence_gap": "依赖本机真实企业微信桌面进程与物理显示配置，保留在受控本地 L3 实机验证，不进无头 CI"
+      "evidence_gap": "FS-INFRA-024 在私有窗口实测最小化、恢复、不同 DPI、销毁与旧帧隔离。未对真实企微进程做破坏性退出或跨屏操作，客户端特有渲染待现场观察。"
     },
     {
       "case_id": "FS-VISION-009",
@@ -1500,7 +1500,7 @@
       "suite": null,
       "test_name": null,
       "historical_ref": "第399单",
-      "evidence_gap": "同次读取长文本出现多行而发送账本一次，缺连续滚动及原始气泡边界，不能辨别同一气泡多读或真实消息重复。"
+      "evidence_gap": "FS-READ-056 验证可测位移下同文分离、重叠去重及同位冲突。第 399 单没有原始连续帧，仍无法断定历史消息实际发送次数。"
     },
     {
       "case_id": "FS-READ-GAP-003",
@@ -1510,7 +1510,7 @@
       "suite": null,
       "test_name": null,
       "historical_ref": "第411单",
-      "evidence_gap": "短字符出现在候选题号但未进入最终计划，无语音及转文字区域的脱敏读屏，按文字全局过滤可能丢真实题号。"
+      "evidence_gap": "FS-READ-057 验证转换状态与时长连写及裸题号保留。第 411 单没有音频气泡边框及转写连续帧，不能把所有短数字都当作时长。"
     },
     {
       "case_id": "FS-READ-GAP-004",
@@ -1520,7 +1520,7 @@
       "suite": null,
       "test_name": null,
       "historical_ref": "AA-045 测试群第450单",
-      "evidence_gap": "1.1.5 实机两次报“翻页无法唯一衔接”；读取失败时不保存记录窗口截图，没有可离线复现的页面帧，禁止按猜测虚构修复或测试。"
+      "evidence_gap": "FS-READ-058 用三页合成像素验证最小重叠、两张原图和歧义拒接。第 450 单未存失败帧，无法认定当时的具体原因。"
     },
     {
       "case_id": "FS-VERIFY-GAP-001",
@@ -1530,7 +1530,7 @@
       "suite": null,
       "test_name": null,
       "historical_ref": "第399、414单",
-      "evidence_gap": "仅有回复无判定的事件，没有原始投票回复，无法判定是 JSON、题号、答案、引文还是理由缺失。不得放宽有效原文证据要求。"
+      "evidence_gap": "FS-VERIFY-020、027 分别覆盖丢票分类、题号、答案及逐字引文约束。第 399、414 单未存原始投票，不能归因于某个具体字段。"
     },
     {
       "case_id": "FS-READ-035",
@@ -2192,7 +2192,7 @@
       "suite": null,
       "test_name": null,
       "historical_ref": "AA-107，现场看图与搜题记录出现 too many temporary files exist",
-      "evidence_gap": "离线测试能验证实际目录暂存策略，无法稳定触发原机系统错误。需自然来单观察保存及再次命中。"
+      "evidence_gap": "FS-INFRA-023 实测跨盘暂存、覆盖、同一响应通过物理路径与联接重新命中且不二次发起请求。原机临时文件错误仍未稳定触发，真实来单缓存复用待观察。"
     },
     {
       "case_id": "FS-INFRA-022",
@@ -2338,6 +2338,83 @@
       "suite": "vision_lib",
       "test_name": "localized_print::margin::tests::fs_vision_040_only_a_stroke_reaching_the_printed_row_counts",
       "historical_ref": "AA-103，合成阅读题行与页边笔迹"
+    },
+    {
+      "case_id": "FS-READ-056",
+      "domain": "reading",
+      "title": "已知位移下同文气泡与同位置冲突的区分",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_sequence",
+      "test_name": "fs_read_056_long_text_distinguishes_scroll_overlap_from_real_repetition",
+      "historical_ref": "AA-108，关联 FS-READ-GAP-002"
+    },
+    {
+      "case_id": "FS-READ-057",
+      "domain": "reading",
+      "title": "语音时长合并转换状态后不进题号，保留未标注数字",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_chat",
+      "test_name": "fs_read_057_transcription_status_does_not_turn_duration_into_a_question",
+      "historical_ref": "AA-108，关联 FS-READ-GAP-003"
+    },
+    {
+      "case_id": "FS-READ-058",
+      "domain": "reading",
+      "title": "固定页脚不影响转发图片最小重叠翻页",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::records::window::tests::fs_read_058_record_pages_at_minimum_overlap_preserve_both_photos",
+      "historical_ref": "AA-108，关联 FS-READ-GAP-004"
+    },
+    {
+      "case_id": "FS-VERIFY-027",
+      "domain": "verification",
+      "title": "复核票不得合并多个题号、接纳结构化伪答案或引用另一篇原文",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_027_vote_number_and_source_are_independent_requirements",
+      "historical_ref": "AA-108，关联 FS-VERIFY-GAP-001"
+    },
+    {
+      "case_id": "FS-DELIVERY-026",
+      "domain": "delivery",
+      "title": "恢复已输入的草稿需比对全文和复查摘要",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_026_prepared_draft_must_still_match_before_click",
+      "historical_ref": "AA-108，模拟输入后恢复时草稿被改动、识别不全或人工移除"
+    },
+    {
+      "case_id": "FS-DELIVERY-027",
+      "domain": "delivery",
+      "title": "已输入的草稿消失后优先核验库内回读并遵守两次缺席间隔",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_027_empty_prepared_draft_respects_reader_evidence_and_absence_window",
+      "historical_ref": "AA-108，合成窗口、19 秒和 20 秒边界及新回读"
+    },
+    {
+      "case_id": "FS-INFRA-024",
+      "domain": "infrastructure",
+      "title": "恢复私有窗口，核对跨屏坐标并拒绝旧窗口输入",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_infra",
+      "test_name": "fs_infra_024_private_window_restore_and_stale_frame",
+      "historical_ref": "AA-108，关联 FS-INFRA-GAP-001"
+    },
+    {
+      "case_id": "FS-VISION-041",
+      "domain": "vision_text",
+      "title": "红笔交叉覆盖时保留旁边蓝笔笔迹",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "ink::tests::fs_vision_041_overlapping_red_correction_keeps_blue_student_ink",
+      "historical_ref": "AA-108，关联 FS-VISION-GAP-001"
     }
   ]
 }

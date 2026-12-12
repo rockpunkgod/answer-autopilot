@@ -19,6 +19,7 @@ use image::RgbImage;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 pub use shift::content_shift;
+pub(crate) use shift::history_content_shift;
 use std::{
     collections::HashMap,
     path::PathBuf,

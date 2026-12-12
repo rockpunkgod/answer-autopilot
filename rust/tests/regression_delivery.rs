@@ -26,6 +26,7 @@ struct MockWindow {
     editor: Vec<u16>,
     edit_on_inspect: Option<usize>,
     unreadable_draft: bool,
+    missing_digest: bool,
     erasures: Vec<usize>,
     typed: Vec<String>,
     sent_clicks: usize,
@@ -51,6 +52,7 @@ impl MockWindow {
             editor: vec![],
             edit_on_inspect: None,
             unreadable_draft: false,
+            missing_digest: false,
             erasures: vec![],
             typed: vec![],
             sent_clicks: 0,
@@ -105,7 +107,7 @@ impl WindowDelivery for MockWindow {
         }))
     }
     fn draft_digest(&self) -> Option<String> {
-        (!self.editor.is_empty()).then(|| format!("{:?}", self.editor))
+        (!self.missing_digest && !self.editor.is_empty()).then(|| format!("{:?}", self.editor))
     }
     fn draft_text_matches(&self, body: &str) -> bool {
         !self.unreadable_draft && self.editor.iter().copied().eq(body.encode_utf16())
@@ -227,6 +229,162 @@ fn fs_delivery_025_resume_only_unchanged_draft_after_interrupted_click() {
         }
         assert_eq!(ui.typed.len(), 1);
         assert!(ui.erasures.is_empty());
+    }
+}
+
+#[test]
+fn fs_delivery_026_prepared_draft_must_still_match_before_click() {
+    for case in [
+        "unchanged",
+        "changed",
+        "late edit",
+        "unreadable",
+        "missing digest",
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let group = "合成练习群";
+        let q = seed_answered(&store, group, "学生甲", "ANSWERED", "SENT", "合成讲解。");
+        let key = journal::pending_key(q);
+        let mut ui = MockWindow::new(2000.0);
+        let blank = Composer {
+            blank: true,
+            enabled: false,
+        };
+        ui.views.extend([
+            Ok(blank),
+            Ok(blank),
+            Err(Error::Navigation("打字后窗口关闭".into())),
+        ]);
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap_err();
+        let pending = store.get(&key).unwrap().unwrap();
+        assert_eq!(pending["phase"], "prepared");
+        assert_eq!(pending["composer_posted"], true);
+        assert_eq!(ui.typed.len(), 1);
+        assert_eq!(ui.sent_clicks, 0);
+
+        ui.now += 5.0;
+        ui.recovered.push_back(Some(false));
+        if case == "unchanged" {
+            ui.recovered.push_back(Some(true));
+        } else if case == "changed" {
+            ui.editor = "老师另写的草稿".encode_utf16().collect();
+        }
+        let mut previous = ui.editor.clone();
+        if case == "late edit" {
+            // Open for recovery, inspect for submission, recheck after OCR.
+            ui.edit_on_inspect = Some(ui.inspections.len() + 3);
+            previous.extend("老师草稿".encode_utf16());
+        }
+        ui.unreadable_draft = case == "unreadable";
+        ui.missing_digest = case == "missing digest";
+        let result = delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None);
+        assert_eq!(ui.typed.len(), 1);
+        assert!(ui.erasures.is_empty());
+        if case == "unchanged" {
+            result.unwrap();
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("COMPOSER_DRAFT_PRESERVED"),
+                "{case}"
+            );
+            assert_eq!(ui.sent_clicks, 0);
+            assert_eq!(ui.editor, previous);
+            assert_eq!(store.get(&key).unwrap().unwrap()["composer_posted"], true);
+            assert!(
+                ledger::recent(store.connection(), group, 10)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Once the user removes the draft and readback confirms no send,
+            // a fresh attempt must be able to finish the same part exactly once.
+            ui.editor.clear();
+            ui.now += 25.0;
+            ui.recovered.push_back(Some(false));
+            delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap_err();
+            assert_eq!(ui.sent_clicks, 0);
+            assert_eq!(ui.typed.len(), 1);
+            assert_eq!(store.get(&key).unwrap().unwrap()["absent_at"], ui.now);
+            ui.now += 20.0;
+            ui.recovered.extend([Some(false), Some(true)]);
+            delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+            assert_eq!(ui.typed.len(), 2);
+            assert_eq!(ui.typed[0], ui.typed[1]);
+        }
+        assert_eq!(ui.sent_clicks, 1);
+        assert!(ui.erasures.is_empty());
+        assert!(store.get(&key).unwrap().is_none());
+        let receipts = ledger::recent(store.connection(), group, 10).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["text"], pending["text"]);
+    }
+}
+
+#[test]
+fn fs_delivery_027_empty_prepared_draft_respects_reader_evidence_and_absence_window() {
+    let group = "合成回读群";
+    let body = "这段合成讲解在窗口中断后已由人工发出，请确认不会重复发送。";
+    for read_after in [false, true] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let ticket = seed_answered(&store, group, "学生甲", "ANSWERED", "SENT", body);
+        let key = journal::pending_key(ticket);
+        let mut ui = MockWindow::new(2000.0);
+        let blank = Composer {
+            blank: true,
+            enabled: false,
+        };
+        ui.views.extend([
+            Ok(blank),
+            Ok(blank),
+            Err(Error::Navigation("输入完成后窗口中断".into())),
+        ]);
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap_err();
+        let pending = store.get(&key).unwrap().unwrap();
+        assert_eq!(pending["phase"], "prepared");
+        assert_eq!(pending["composer_posted"], true);
+        ui.editor.clear();
+
+        // The first empty frame is not permission to type again.
+        ui.now += 2.0;
+        ui.recovered.push_back(Some(false));
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap_err();
+        assert_eq!(store.get(&key).unwrap().unwrap()["absent_at"], ui.now);
+        assert_eq!((ui.typed.len(), ui.sent_clicks), (1, 0));
+        if read_after {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO messages(group_name,side,kind,text,role,seen_at)
+                 VALUES(?,'right','text',?,'self',?)",
+                    params![group, pending["text"].as_str().unwrap(), ui.now_iso()],
+                )
+                .unwrap();
+            assert!(
+                store.connection().last_insert_rowid()
+                    > pending["reader_after_id"].as_i64().unwrap()
+            );
+        } else {
+            ui.now += 19.0;
+            ui.recovered.push_back(Some(false));
+            delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap_err();
+            assert_eq!((ui.typed.len(), ui.sent_clicks), (1, 0));
+        }
+        ui.now = 2022.0;
+        ui.recovered.push_back(Some(false));
+        if !read_after {
+            ui.recovered.push_back(Some(true));
+        }
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+        assert_eq!(ui.sent_clicks, usize::from(!read_after));
+        assert_eq!(ui.typed.len(), 1 + usize::from(!read_after));
+        assert!(ui.erasures.is_empty());
+        assert!(store.get(&key).unwrap().is_none());
+        let receipts = ledger::recent(store.connection(), group, 10).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["text"], pending["text"]);
     }
 }
 

@@ -22,6 +22,7 @@ pub struct Bubble {
     // The original bounds stay valid for recording. The offset is used only while stitching.
     coordinate_page: usize,
     offset: i32,
+    retained_conflict: bool,
     pinned: bool,
     pixels: Option<[u8; 32]>,
 }
@@ -63,6 +64,7 @@ pub fn wrap(messages: Vec<ChatMessage>, page: usize) -> Vec<Bubble> {
             slot,
             coordinate_page: page,
             offset: 0,
+            retained_conflict: false,
             pinned: false,
             pixels: None,
             message: Arc::new(m),
@@ -387,6 +389,24 @@ pub fn join(mut older: Vec<Bubble>, newer: &[Bubble], shift: Option<i32>) -> Vec
                 && (0..n).all(|j| {
                     let i = older.len() - n + j;
                     let (a, b) = (&older[i], &newer[j]);
+                    // A repeated message can straddle the page overlap. When the screen
+                    // displacement is known, two disjoint text boxes cannot be one bubble.
+                    // Preserve the existing wording match for unmeasured and tall crops.
+                    if a.kind == "text"
+                        && b.kind == "text"
+                        && !a.cut
+                        && !b.cut
+                        && a.extra.get("tall").is_none()
+                        && b.extra.get("tall").is_none()
+                        && b.coordinate_page.checked_add(1) == Some(a.page)
+                        && let Some(d) = shift.filter(|&d| d >= 0)
+                    {
+                        let dy = d + b.offset;
+                        if a.bounds[3] + 6 < b.bounds[1] + dy || b.bounds[3] + dy + 6 < a.bounds[1]
+                        {
+                            return false;
+                        }
+                    }
                     if pinned {
                         return same_pinned_bubble(a, b);
                     }
@@ -473,8 +493,44 @@ pub fn fresh_join(
     };
     let k = older.len() - n;
     if n <= all.len() {
-        merge(&mut older[k..], &all[..n], shift);
-        older.extend_from_slice(&all[n..]);
+        // A measured displacement establishes the slots, not the identity of
+        // their contents. Keep a conflicting text without duplicating its
+        // neighbours. Put a cropped sender first for the usual OCR tolerance.
+        let mut extra = vec![];
+        let mut consumed = 0;
+        for i in 0..n {
+            // Prior joins can have retained a second text between two slots.
+            while all.get(consumed)?.retained_conflict {
+                extra.push((k + i, all[consumed].clone()));
+                consumed += 1;
+            }
+            let b = &all[consumed];
+            consumed += 1;
+            if shift.is_some() {
+                let a = &older[k + i];
+                if a.kind != "text"
+                    || b.kind != "text"
+                    || a.cut
+                    || b.cut
+                    || a.extra.get("tall").is_some()
+                    || b.extra.get("tall").is_some()
+                    || a.fingerprint == b.fingerprint && a.name() == b.name()
+                {
+                    continue;
+                }
+                let (first, second) = if b.name_cut() { (b, a) } else { (a, b) };
+                if !receipts::same(&first.record(), &second.record()) {
+                    let mut keep = b.clone();
+                    keep.retained_conflict = true;
+                    extra.push((k + i + 1, keep));
+                }
+            }
+        }
+        merge(&mut older[k..], &newer[..n], shift);
+        for (index, bubble) in extra.into_iter().rev() {
+            older.insert(index, bubble);
+        }
+        older.extend_from_slice(&all[consumed..]);
     }
     Some(older)
 }

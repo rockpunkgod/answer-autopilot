@@ -184,7 +184,15 @@ pub struct Frame {
 
 pub struct Window {
     cached: Option<WindowId>,
+    owner: Option<(u32, u32)>,
     fixed: bool,
+}
+
+fn owner(id: WindowId) -> Option<(u32, u32)> {
+    let mut pid = 0;
+    // SAFETY: the query accepts a numeric HWND and writes to a live u32.
+    let tid = unsafe { GetWindowThreadProcessId(id as HWND, &mut pid) };
+    (tid != 0 && pid != 0).then_some((pid, tid))
 }
 
 impl Default for Window {
@@ -198,6 +206,7 @@ impl Window {
         physical_dpi();
         Self {
             cached: None,
+            owner: None,
             fixed: false,
         }
     }
@@ -207,21 +216,30 @@ impl Window {
         physical_dpi();
         Self {
             cached: Some(window),
+            owner: owner(window),
             fixed: true,
         }
     }
 
+    // Only a fresh capture may discover a replacement window. An existing
+    // frame, keystroke or click must stay with the window we inspected.
+    fn bound(&self, expected: Option<WindowId>) -> Result<HWND> {
+        let id = self.cached.ok_or("WECOM_NOT_RUNNING")?;
+        if expected.is_some_and(|h| h != id) || self.owner.is_none() || owner(id) != self.owner {
+            return Err("WECOM_NOT_RUNNING");
+        }
+        Ok(id as HWND)
+    }
+
     fn handle(&mut self) -> Result<HWND> {
-        // SAFETY: IsWindow accepts an arbitrary numeric window handle.
-        if let Some(h) = self.cached
-            && unsafe { IsWindow(h as HWND) } != 0
-        {
-            return Ok(h as HWND);
+        if let Ok(hwnd) = self.bound(None) {
+            return Ok(hwnd);
         }
         if self.fixed {
             return Err("WECOM_NOT_RUNNING");
         }
         let h = find_main_window()?;
+        self.owner = Some(owner(h).ok_or("WECOM_NOT_RUNNING")?);
         self.cached = Some(h);
         Ok(h as HWND)
     }
@@ -235,19 +253,30 @@ impl Window {
                 wait(800);
             }
         }
+        self.bound(Some(hwnd as WindowId))?;
         Ok(hwnd as WindowId)
     }
 
     pub fn capture(&mut self) -> Result<Frame> {
         let id = self.ensure_visible()?;
-        let hwnd = id as HWND;
+        self.capture_bound(id)
+    }
+
+    pub fn recapture(&self, previous: &Frame) -> Result<Frame> {
+        self.capture_bound(previous.window)
+    }
+
+    fn capture_bound(&self, id: WindowId) -> Result<Frame> {
+        let hwnd = self.bound(Some(id))?;
         let mut rect = RECT::default();
         // SAFETY: all Win32 outputs point at initialized storage; the GDI handles are released by Drop.
         unsafe {
             if IsHungAppWindow(hwnd) != 0 {
                 return Err("WECOM_NOT_RESPONDING");
             }
-            GetWindowRect(hwnd, &mut rect);
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return Err("WECOM_NOT_RUNNING");
+            }
             let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
             if w < 300 || h < 300 {
                 return Err("WECOM_WINDOW_TOO_SMALL");
@@ -299,7 +328,10 @@ impl Window {
                 return Err("CAPTURE_PIXELS_UNAVAILABLE");
             }
             let mut client = RECT::default();
-            GetClientRect(hwnd, &mut client);
+            if GetClientRect(hwnd, &mut client) == 0 || client.right <= 0 || client.bottom <= 0 {
+                return Err("CAPTURE_PIXELS_UNAVAILABLE");
+            }
+            self.bound(Some(id))?;
             Ok(Frame {
                 window: id,
                 pixels: Pixels::from_bgrx(
@@ -313,7 +345,7 @@ impl Window {
     }
 
     fn post(&mut self, message: u32, wparam: usize, lparam: isize) -> Result<()> {
-        let hwnd = self.handle()?;
+        let hwnd = self.bound(None)?;
         // SAFETY: all message parameters here are numeric and contain no pointers.
         if unsafe { PostMessageW(hwnd, message, wparam, lparam) } == 0 {
             Err("POST_MESSAGE_FAILED")
@@ -323,6 +355,7 @@ impl Window {
     }
 
     pub fn click(&mut self, frame: &Frame, point: (f64, f64), double: bool) -> Result<()> {
+        self.bound(Some(frame.window))?;
         let lp = frame.pixels.click_lparam(point);
         self.post(WM_MOUSEMOVE, 0, lp)?;
         wait(20);
@@ -378,19 +411,22 @@ impl Window {
     }
 
     pub fn scroll(&mut self, frame: &Frame, point: (f64, f64), notches: i32) -> Result<bool> {
-        let hwnd = self.handle()?;
+        let hwnd = self.bound(Some(frame.window))?;
         let mut pt = POINT {
             x: (point.0 * frame.pixels.scale_x) as i32,
             y: (point.1 * frame.pixels.scale_y) as i32,
         };
         // SAFETY: the point and per-message result live until the synchronous calls return.
         unsafe {
-            ClientToScreen(hwnd, &mut pt);
+            if ClientToScreen(hwnd, &mut pt) == 0 {
+                return Err("WECOM_NOT_RUNNING");
+            }
         }
         let lp = (((pt.y as u32 & 0xffff) << 16) | (pt.x as u32 & 0xffff)) as isize;
         let wp = ((if notches > 0 { 120i32 } else { -120 }) as u32 & 0xffff) << 16;
         let mut all = true;
         for _ in 0..notches.unsigned_abs() {
+            self.bound(Some(frame.window))?;
             let mut result = 0;
             if unsafe {
                 SendMessageTimeoutW(

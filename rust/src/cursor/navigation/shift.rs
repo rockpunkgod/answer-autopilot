@@ -45,6 +45,27 @@ pub fn content_shift(
     new: &RgbImage,
     new_chat: Rect,
 ) -> Option<i32> {
+    measured(old, old_chat, new, new_chat, false)
+}
+
+/// Only a history read may use an exact match around one changing patch.
+/// Delivery, receipt search and navigation keep their original pixel checks.
+pub(crate) fn history_content_shift(
+    old: &RgbImage,
+    old_chat: Rect,
+    new: &RgbImage,
+    new_chat: Rect,
+) -> Option<i32> {
+    measured(old, old_chat, new, new_chat, true)
+}
+
+fn measured(
+    old: &RgbImage,
+    old_chat: Rect,
+    new: &RgbImage,
+    new_chat: Rect,
+    history: bool,
+) -> Option<i32> {
     if old_chat != new_chat || old.dimensions() != new.dimensions() || old.width() == 0 {
         return None;
     }
@@ -104,9 +125,38 @@ pub fn content_shift(
         .filter(|(i, _)| i.abs_diff(best) > 6)
         .map(|(_, e)| *e)
         .fold(f32::INFINITY, f32::min);
-    if errors[best] > 1.5 || other < errors[best] * 2. + 1. {
+    if other < errors[best] * 2. + 1. {
         None
-    } else {
+    } else if errors[best] <= 1.5
+        || history && best > 0 && isolated_patch(&a[..h - best], &b[best..], &drawn[..h - best])
+    {
         Some(best as i32)
+    } else {
+        None
     }
+}
+
+// Require matching ink above and below the patch and an exact match in
+// every other sample. Do not infer a scroll from a blank or redrawn page.
+fn isolated_patch(a: &[[u8; 64]], b: &[[u8; 64]], drawn: &[bool]) -> bool {
+    let (mut left, mut right, mut top, mut bottom) = (64, 0, a.len(), 0);
+    for (y, (old, new)) in a.iter().zip(b).enumerate() {
+        if old == new {
+            continue;
+        }
+        top = top.min(y);
+        bottom = y + 1;
+        for (x, (p, q)) in old.iter().zip(new).enumerate() {
+            if p != q {
+                left = left.min(x);
+                right = right.max(x + 1);
+            }
+        }
+        if right - left > 16 || bottom - top > a.len() / 4 {
+            return false;
+        }
+    }
+    top < bottom
+        && drawn[..top].iter().filter(|&&v| v).count() >= 8
+        && drawn[bottom..].iter().filter(|&&v| v).count() >= 8
 }

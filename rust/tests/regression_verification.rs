@@ -681,6 +681,83 @@ fn fs_verify_020_semantic_quote() {
 }
 
 #[test]
+fn fs_verify_027_vote_number_and_source_are_independent_requirements() {
+    use answer_autopilot::{answer_flow::evidence::supporting_quote, brain::verdict::parse};
+
+    let printed = "The birds flew south before winter";
+    let other = "The boats sailed east at sunrise";
+    let mut task = json!({"type":"阅读理解","targets":"39","images":[1],
+        "_semantic_items":{"39":{"passage":printed},"40":{"passage":other}}});
+    let ours = [(39, "B".to_owned())].into();
+    let quoted = [39].into();
+    let row = json!({"answer":"C","reason":"synthetic_reason","quote":printed});
+    let ballot = |reply: Value| parse(&reply.to_string(), &task, &ours, &quoted, supporting_quote);
+    for label in ["39", "第39题", "Q39", "第３９题", "第３9题"] {
+        let vote = ballot(json!({(label):row}));
+        assert_eq!(vote["39"][0], "C");
+        assert_eq!(vote["39"][2], printed);
+    }
+    for label in ["3、9", "3-9", "第3题第9空", "40", "３39", "３、39", "٣、39"] {
+        assert_eq!(
+            ballot(json!({(label):row})),
+            json!({"_dropped":["缺所问题号"]})
+        );
+    }
+    for answer in [json!(["C"]), json!({"choice":"C"}), json!(true)] {
+        let mut invalid = row.clone();
+        invalid["answer"] = answer;
+        assert_eq!(
+            ballot(json!({"39":invalid})),
+            json!({"_dropped":["答案格式无效"]})
+        );
+    }
+    assert_eq!(
+        ballot(json!({"39":{"reason":"synthetic_reason"}})),
+        json!({"_dropped":["没给答案"]})
+    );
+    for quote in [other, "The birds flew", "The birds south before winter"] {
+        let mut invalid = row.clone();
+        invalid["quote"] = json!(quote);
+        assert_eq!(
+            ballot(json!({"39":invalid})),
+            json!({"_dropped":["引文在原文里找不到"]})
+        );
+    }
+    let expanded = "word ".repeat(49);
+    assert!(supporting_quote(&json!({"passage":expanded}), &expanded).is_empty());
+    assert!(
+        supporting_quote(
+            &json!({"passage":"The birds […] flew south before winter"}),
+            printed
+        )
+        .is_empty()
+    );
+
+    let wrong_number = ballot(json!({"3、9":row}));
+    with_review(|ctx| {
+        let dispute = json!({"39":{"letter":"C","reason":"鸟群向南飞。","quote":printed}});
+        let mut model = MockModels::new(vec![Ok(wrong_number)], vec![]);
+        assert!(
+            verdict::check(
+                ctx,
+                &mut model,
+                &json!({}),
+                &mut task,
+                "选 B。",
+                "39 B",
+                &dispute
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!((model.verdict_calls, model.answer_calls), (1, 0));
+        let message = warning(ctx);
+        assert!(message.contains("复核没给出判定（缺所问题号）"));
+        assert!(!message.contains("synthetic_reason"));
+    });
+}
+
+#[test]
 fn fs_verify_021_correction_majority() {
     for (kind, answer, quoted, reason, usable) in [
         (

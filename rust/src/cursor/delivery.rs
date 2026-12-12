@@ -282,10 +282,8 @@ fn submit(
     if !*posted && !state.blank && state.enabled
         && let Some(expected) = intent["retry_draft"].as_str().filter(|s| !s.is_empty())
         && ui.draft_digest().as_deref() == Some(expected)
-        && ui.draft_text_matches(body)
     {
-        // This is the same draft that was on screen immediately before the
-        // interrupted click. The caret position is no longer known.
+        // A click may have been interrupted. Only consider the original draft.
         *posted = true;
         reuse = Some(expected.to_owned());
     }
@@ -312,7 +310,12 @@ fn submit(
             ui.wait(200);
         }
     }
-    if let Some(expected) = reuse {
+    if *posted {
+        // A prepared entry proves typing once succeeded, not what is in the
+        // editor now. Read the whole draft and recheck the pixels after OCR.
+        let expected = reuse.or_else(|| ui.draft_digest())
+            .filter(|digest| !digest.is_empty() && ui.draft_text_matches(body))
+            .ok_or_else(|| nav("COMPOSER_DRAFT_PRESERVED：无法确认输入框内仍是完整原稿"))?;
         let current = ui.inspect(group, false)?;
         if current.blank || !current.enabled || ui.draft_digest().as_deref() != Some(&expected) {
             return Err(nav("COMPOSER_DRAFT_PRESERVED：恢复发送前草稿已变化"));
@@ -553,15 +556,15 @@ pub fn send_due(
     if posted {
         found = ui.recover(group, &body, &pending["before"])?;
         if found != Some(true) && ui.inspect(group, true)?.blank {
-            if found.is_none() {
-                match recorded_evidence(db, ui, row, &body, &pending, found)? {
-                    Recovery::Confirmed => found = Some(true),
-                    Recovery::Retry => found = Some(false),
-                    _ => return Ok(()),
+            // The draft could have been sent or cleared while we were away.
+            // Check reader evidence and require the usual retry settlement.
+            match recorded_evidence(db, ui, row, &body, &pending, found)? {
+                Recovery::Confirmed => found = Some(true),
+                Recovery::Retry => {
+                    found = Some(false);
+                    posted = false;
                 }
-            }
-            if found == Some(false) {
-                posted = false;
+                _ => return Ok(()),
             }
         }
     } else if existing && pending["phase"] != "prepared" {

@@ -740,6 +740,22 @@ mod tests {
     const LAVENDER: [u8; 3] = [188, 185, 199];
 
     #[test]
+    fn fs_vision_041_overlapping_red_correction_keeps_blue_student_ink() {
+        let mut img = RgbImage::from_pixel(640, 480, Rgb([244, 244, 242]));
+        let blue = [32, 65, 180];
+        stroke(&mut img, line((80., 180.), (320., 180.)), blue);
+        stroke(&mut img, line((136., 136.), (224., 224.)), [204, 26, 39]);
+        stroke(&mut img, line((136., 224.), (224., 136.)), [204, 26, 39]);
+        let ink = detect(&img).unwrap();
+        assert_eq!(ink.colour, "红");
+        assert_ne!(ink.mask.get_pixel(180, 180)[0], 0);
+        assert_eq!(ink.mask.get_pixel(260, 180)[0], 0);
+        let (student, _) = super::separate(&img, &ink.mask).unwrap();
+        assert_eq!(student.get_pixel(260, 180).0, blue);
+        assert_ne!(student.get_pixel(180, 180).0, [204, 26, 39]);
+    }
+
+    #[test]
     fn fs_vision_010_gold_correction_letters_count_as_marking_ink() {
         let mut img = page(|_| LAVENDER);
         let gold = [196, 191, 145];

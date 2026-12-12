@@ -138,10 +138,15 @@ pub fn parse(
     let mut dropped = BTreeSet::new();
     for (number, item) in parsed {
         if number.starts_with('_') { continue; }
-        let digits = number
+        // Keep labels such as 第39题, but never join two separate numbers
+        // (e.g. 3、9) into a vote for an unrelated question on the same page.
+        let digits: String = number.trim_matches(|c: char| !c.is_numeric())
             .chars()
-            .filter(char::is_ascii_digit)
-            .collect::<String>();
+            .map(|c| match c {
+                '０'..='９' => (b'0' + (c as u32 - '０' as u32) as u8) as char,
+                _ => c,
+            })
+            .collect();
         let Ok(n) = digits.parse::<u32>() else {
             continue;
         };
@@ -149,6 +154,10 @@ pub fn parse(
             continue;
         }
         missing.remove(&n);
+        if matches!(item["answer"], Value::Array(_) | Value::Object(_) | Value::Bool(_)) {
+            dropped.insert("答案格式无效");
+            continue;
+        }
         let raw_answer = crate::config::spelling(&item["answer"]);
         let answer = raw_answer.trim();
         if !crate::config::truthy(&item["answer"]) || answer.is_empty() {
@@ -183,7 +192,7 @@ pub fn parse(
             json!([a, format!("“{quote}” {reason}"), quote])
         };
     }
-    if !missing.is_empty() { dropped.insert("没给答案"); }
+    if !missing.is_empty() { dropped.insert("缺所问题号"); }
     if !dropped.is_empty() { out["_dropped"] = json!(dropped); }
     out
 }

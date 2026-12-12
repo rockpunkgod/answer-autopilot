@@ -397,12 +397,11 @@ pub fn read_record(
 mod tests {
     use super::*;
 
-    /// A record window whose pages share nothing, so no scroll offset joins one to the next.
-    struct Unjoinable {
-        pages: Vec<RgbImage>,
+    struct Replay {
+        pages: Vec<(RgbImage, Vec<Row>)>,
         shown: usize,
     }
-    impl RecordWindow for Unjoinable {
+    impl RecordWindow for Replay {
         fn alive(&mut self) -> bool {
             true
         }
@@ -412,8 +411,7 @@ mod tests {
         }
         fn wait(&mut self, _: u64) {}
         fn capture(&mut self) -> Result<(RgbImage, Vec<Row>)> {
-            let image = self.pages[self.shown.min(self.pages.len() - 1)].clone();
-            Ok((image, vec![([20, 10, 200, 30], "记录标题".into(), 0.9)]))
+            Ok(self.pages[self.shown.min(self.pages.len() - 1)].clone())
         }
         fn position(&mut self) -> Option<ScrollPosition> {
             None
@@ -434,9 +432,69 @@ mod tests {
     }
 
     #[test]
+    fn fs_read_058_record_pages_at_minimum_overlap_preserve_both_photos() {
+        // The left 200 columns are empty. Both photos cross a page seam and
+        // the last two rows of each viewport are fixed window decoration.
+        let mut document = RgbImage::from_pixel(400, 1040, image::Rgb([255; 3]));
+        let spans = [(90, 510), (570, 935)];
+        for (top, bottom) in spans {
+            let texture = noise(top);
+            for y in top..bottom {
+                for x in 210..380 {
+                    let v = texture.get_pixel(x, y - top)[0].min(235);
+                    document.put_pixel(x, y, image::Rgb([v; 3]));
+                }
+            }
+        }
+        let mut pages = vec![];
+        for offset in [0, 320, 640] {
+            let shot = RgbImage::from_fn(400, 459, |x, y| match y {
+                0..59 => image::Rgb([255; 3]),
+                457.. => image::Rgb([60; 3]),
+                _ => *document.get_pixel(x, offset + y - 59),
+            });
+            let mut rows = vec![([20, 10, 200, 54], "聊天记录".into(), 0.99)];
+            for (y, label) in [(25, "甲@微信 12:00"), (530, "乙@微信 12:01")] {
+                if (offset..offset + 400).contains(&y) {
+                    let top = (y - offset + 59) as i32;
+                    rows.push(([20, top, 190, top + 18], label.into(), 0.99));
+                }
+            }
+            pages.push((shot, rows));
+        }
+        let mut trace = vec![];
+        let mut window = Replay { pages, shown: 0 };
+        let entries = read_pages_traced(&mut window, 3, &mut trace).unwrap();
+        assert_eq!(trace.len(), 5);
+        for (page, shift) in trace[1..].iter().zip([320, 320, 0, 0]) {
+            assert_eq!(page.detail["shift"]["chosen"], shift);
+        }
+        assert_eq!(entries.len(), 2);
+        for ((entry, (top, bottom)), sender) in entries.iter().zip(spans).zip(["甲", "乙"]) {
+            let expected = crop(&document, [211, top as i32 + 1, 379, bottom as i32 - 1]);
+            assert_eq!(entry.sender, sender);
+            assert!(entry.crop.as_ref() == Some(&expected));
+        }
+        // Repeated bands still have several possible offsets and must not be joined.
+        let stripes = |start: u32| {
+            RgbImage::from_fn(400, 400, |_, y| {
+                image::Rgb([((y + start) % 20 * 10) as u8; 3])
+            })
+        };
+        assert_eq!(page_shift(&stripes(0), &stripes(4), None).unwrap(), None);
+    }
+
+    #[test]
     fn aa_045_failed_record_read_keeps_its_screenshots_locally() {
-        let mut window = Unjoinable {
-            pages: vec![noise(1), noise(2)],
+        let mut window = Replay {
+            pages: [1, 2]
+                .map(|seed| {
+                    (
+                        noise(seed),
+                        vec![([20, 10, 200, 30], "记录标题".into(), 0.9)],
+                    )
+                })
+                .into(),
             shown: 0,
         };
         let mut trace = vec![];

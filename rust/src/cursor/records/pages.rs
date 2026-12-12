@@ -49,13 +49,17 @@ pub fn page_shift(
     }
     let minimum = 48.max(h / 5);
     let mut scores = vec![0.; h - minimum + 1];
+    // The exact comparison below ignores the top and bottom five rows. At the
+    // largest allowed scroll the template would otherwise include the old
+    // window's fixed bottom edge and discard the only valid alignment. Shorten
+    // both inputs equally so the search still covers exactly h - minimum + 1 shifts.
     if unsafe {
         aa_record_scores(
             a.as_ptr(),
             b.as_ptr(),
             w,
-            h as i32,
-            minimum as i32,
+            h as i32 - 5,
+            minimum as i32 - 5,
             scores.as_mut_ptr(),
         )
     } < 0
@@ -64,7 +68,7 @@ pub fn page_shift(
     }
     let mut match_at = None;
     for (offset, &score) in scores.iter().enumerate() {
-        if score > ((minimum - 5) * stride * 3) as f32
+        if score > ((minimum - 10) * stride * 3) as f32
             || expected.is_some_and(|e| (offset as f64 - e).abs() > 2.0f64.max(e.abs() * 0.04))
         {
             continue;

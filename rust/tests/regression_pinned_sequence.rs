@@ -311,3 +311,150 @@ fn fs_read_024_pinned_scroll_keeps_one_copy_of_each_photo() {
     // A different picture in the same slot is not taken for the earlier photo.
     assert!(older("01010101").len() > 2);
 }
+
+fn synthetic_strip(height: u32) -> RgbImage {
+    RgbImage::from_fn(96, height, |x, y| {
+        let n = y.wrapping_mul(2_654_435_761) ^ (x / 3).wrapping_mul(374_761_393);
+        Rgb([((n ^ (n >> 17)) % 192) as u8; 3])
+    })
+}
+
+#[test]
+fn fs_read_055_animated_patch_and_long_photo_keep_the_measured_overlap() {
+    use answer_autopilot::cursor::navigation::content_shift;
+    use answer_vision::photo_fragments;
+
+    // Scroll a single tall photo from bottom to top, with a blinking overlay
+    // that changes on each capture. Only the actual viewport is passed to the reader.
+    let strip = synthetic_strip(1360);
+    let view = |top, phase| {
+        let mut im = image::imageops::crop_imm(&strip, 0, top, 96, 160).to_image();
+        for y in 58..66 {
+            for x in 10..18 {
+                im.put_pixel(x, y, Rgb([phase; 3]));
+            }
+        }
+        im
+    };
+    let mut current = view(1200, 0);
+    let blink = view(1200, 248);
+    assert_eq!(content_shift(&current, CHAT, &blink, CHAT), Some(0));
+    let mut position = 1200;
+    let mut rescued = 0;
+    for i in 1..=15 {
+        let prior = view(1200 - i * 80, if i % 2 == 1 { 248 } else { 0 });
+        let (_, shift) = history_page(
+            vec![],
+            i as usize,
+            (&current, CHAT, CHAT),
+            (&prior, CHAT, CHAT),
+        );
+        if content_shift(&current, CHAT, &prior, CHAT).is_none() {
+            rescued += 1;
+        }
+        assert_eq!(shift, Some(80));
+        position -= shift.unwrap();
+        assert!(photo_fragments::score(&prior, &strip).unwrap() > 0.97);
+        current = prior;
+    }
+    assert_eq!(position, 0);
+    assert!(rescued > 0, "must exercise the history-only patch check");
+    let mut changed = view(80, 248);
+    for x in 68..78 {
+        for y in 16..26 {
+            changed.put_pixel(x, y, Rgb([255; 3]));
+        }
+    }
+    let (_, uncertain) = history_page(vec![], 1, (&changed, CHAT, CHAT), (&current, CHAT, CHAT));
+    assert!(uncertain.is_none_or(|shift| shift < 0));
+    let blank = RgbImage::from_pixel(96, 160, Rgb([230; 3]));
+    assert_eq!(content_shift(&blank, CHAT, &blink, CHAT), None);
+    assert_eq!(photo_fragments::score(&blank, &strip).unwrap(), 0.0);
+}
+
+#[test]
+fn fs_read_056_long_text_distinguishes_scroll_overlap_from_real_repetition() {
+    let mut strip = synthetic_strip(240);
+    for top in [16, 126] {
+        for y in 0..44 {
+            for x in 6..90 {
+                let v = if (y % 11) < 6 && x % 7 < 4 { 30 } else { 208 };
+                strip.put_pixel(x, top + y, Rgb([v; 3]));
+            }
+        }
+    }
+    let view = |start| image::imageops::crop_imm(&strip, 0, start, 96, 160).to_image();
+    let (latest, overlap, older) = (view(80), view(70), view(0));
+    let body =
+        "第一段文字是重复出现的题干\n第二段文字解释这句话的语法\n第三段文字继续分析上下文关系";
+    for side in ["right", "left"] {
+        let row = |y| {
+            let mut m = message(y, 0, body, if side == "left" { "同学甲" } else { "" });
+            m.side = side;
+            m.bounds = [6, y, 89, y + 43];
+            m
+        };
+        let first = wrap_viewport(vec![row(46)], 0, (&latest, CHAT, CHAT));
+        for (im, y, shift, count) in [(&overlap, 56, 10, 1), (&older, 16, 80, 2)] {
+            let (rows, delta) =
+                history_page(vec![row(y)], 1, (&latest, CHAT, CHAT), (im, CHAT, CHAT));
+            assert_eq!(delta, Some(shift));
+            let fresh = fresh_join(rows.clone(), &first, &first, delta).unwrap();
+            for joined in [join(rows, &first, delta), fresh] {
+                assert_eq!(joined.len(), count);
+                assert!(joined.iter().all(|m| m.text == body && m.side == side));
+                if count == 2 {
+                    assert_eq!((joined[0].page, joined[1].page), (1, 0));
+                }
+            }
+        }
+    }
+
+    // Geometry alone cannot decide whether the text at a changed slot is
+    // the same message. A conflict does not invalidate nearby matched rows.
+    let collect = |text: &str, name: &str, clipped: bool| {
+        let mut newer = message(0, 0, text, name);
+        newer.sender_cut = clipped;
+        let first = wrap_viewport(
+            vec![newer, message(25, 0, "另一条消息", "同学甲")],
+            0,
+            (&latest, CHAT, CHAT),
+        );
+        let rows = wrap_viewport(
+            vec![
+                message(80, 0, body, "同学甲"),
+                message(105, 0, "另一条消息", "同学甲"),
+            ],
+            1,
+            (&older, CHAT, CHAT),
+        );
+        fresh_join(rows, &first, &first, Some(80)).unwrap()
+    };
+    let different = collect("请讲第39题", "同学甲", false);
+    assert_eq!(different.len(), 3);
+    assert_eq!(different[1].text, "请讲第39题");
+    assert_eq!(different[2].text, "另一条消息");
+    let prior = [different[0].clone(), different[2].clone()];
+    let next = wrap_viewport(
+        vec![
+            message(90, 0, body, "同学甲"),
+            message(115, 0, "另一条消息", "同学甲"),
+        ],
+        2,
+        (&older, CHAT, CHAT),
+    );
+    let revisited = fresh_join(next, &prior, &different, Some(10)).unwrap();
+    assert_eq!(revisited.len(), 3);
+    assert_eq!(revisited[1].text, "请讲第39题");
+    assert_eq!(revisited[2].text, "另一条消息");
+    let another = collect(body, "同学乙", false);
+    assert_eq!(another.len(), 3);
+    assert_eq!(another[1].name(), "同学乙");
+    assert_eq!(
+        collect(&body.replace("语法", "语珐"), "同学甲", false).len(),
+        2
+    );
+    let cropped = collect(body, "甲", true);
+    assert_eq!(cropped.len(), 2);
+    assert_eq!(cropped[0].name(), "同学甲");
+}
