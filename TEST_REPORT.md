@@ -7,8 +7,8 @@
 - **结论**  **隔离自动化门禁通过，实机与付费模型验收待授权（ISOLATED_PASS_PENDING_LIVE_ACCEPTANCE）**
 - **验收状态**  `automated_passed=true` | `full_release_accepted=false` | `live_production_verified=false`
 - **验证等级与特性**  `L3`，`native_ocr=true`
-- **版本与提交**  `1.1.40+548f7162a640`（branch `codex/aa-104-delivery-recovery`，dirty `false`）
-- **运行时间**  `2026-12-12T06:07:21+00:00`（总耗时 `203.278 s`，样本与用例 `1114`）
+- **版本与提交**  `1.1.58+ef019debe4b9`（branch `codex/aa-110-document-cards`，dirty `false`）
+- **运行时间**  `2026-12-12T23:32:22+00:00`（总耗时 `271.465 s`，样本与用例 `1249`）
 - **运行环境**  `Microsoft Windows [Version 10.0.26300.10251] (x86_64)` | `rustc 1.100.1 (20ddd0171 2026-11-25)` | `clippy 0.1.100 (20ddd01716 2026-11-25)` | Node `v24.19.0` | 维护工具 `0.1.0`
 - **统计汇总**  通过 `14` | 失败 `0` | 跳过 `0` | 未执行 `2` | 环境受限 `0`
 
@@ -16,20 +16,20 @@
 
 | 检查项 | 状态 | 样本/用例数 | 耗时 (s) | 说明 / 失败原因 |
 | --- | --- | ---: | ---: | --- |
-| `rustfmt_managed_files` | `passed` | 8 | 0.129 | checked 8 managed Rust files |
-| `rust_cargo_check` | `passed` | 0 | 3.434 | features=native-ocr |
-| `rust_clippy_static_analysis` | `passed` | 0 | 4.328 | compile_ok=true, existing_warnings=108 |
-| `rust_unit_tests` | `passed` | 109 | 36.121 | 108/109 unit tests passed, 1 ignored |
-| `rust_vision_unit_tests` | `passed` | 53 | 6.818 | 53/53 vision unit tests passed, 0 ignored |
-| `frontend_js_syntax` | `passed` | 1 | 0.044 | helpdesk/autopilot/ui/app.js syntax |
-| `js_balance_worker_tests` | `passed` | 2 | 0.125 | 2 tests passed (TAP) |
-| `rust_engineering_tests` | `passed` | 22 | 1.432 | 22/22 maintenance CLI tests passed, 0 ignored |
-| `privacy_and_secret_gate` | `passed` | 467 | 0.251 | scanned=467, findings=0, external=builtin |
-| `rust_fault_regression_suites` | `passed` | 179 | 31.696 | 179/179 integration and domain regression tests passed, 0 ignored |
-| `fault_sample_catalog_coverage` | `passed` | 254 | 0.002 | verified=254, feature_skipped=0, documented_evidence_gaps=8 |
-| `release_build_and_version_identity` | `passed` | 1 | 57.427 | display_version="1.1.40+548f7162a640", dirty=false |
-| `performance_benchmark_gate` | `passed` | 8 | 60.863 | 8 benchmarks vs baseline (PASS) |
-| `isolated_update_and_rollback_rehearsal` | `passed` | 10 | 0.590 | preflight_blocks_in_flight_ticket, preflight_passes_when_idle, dirty_tree_refused_for_formal_package, dev_package_marks_dirty_in_build_txt, package_manifest_and_quality_gate, tampered_package_rejected, online_sqlite_backup_and_layout_resolution, failed_update_quarantined_and_v1_restored_keeping_live_db, irreversible_schema_rollback_guard_enforced, deep_state_diff_blocks_same_id_or_ledger_mutation_until_disaster_auth |
+| `rustfmt_managed_files` | `passed` | 8 | 0.140 | checked 8 managed Rust files |
+| `rust_cargo_check` | `passed` | 0 | 10.574 | features=native-ocr |
+| `rust_clippy_static_analysis` | `passed` | 0 | 5.058 | compile_ok=true, existing_warnings=107 |
+| `rust_unit_tests` | `passed` | 142 | 31.232 | 141/142 unit tests passed, 1 ignored |
+| `rust_vision_unit_tests` | `passed` | 58 | 8.635 | 58/58 vision unit tests passed, 0 ignored |
+| `frontend_js_syntax` | `passed` | 1 | 0.042 | helpdesk/autopilot/ui/app.js syntax |
+| `js_balance_worker_tests` | `passed` | 2 | 0.103 | 2 tests passed (TAP) |
+| `rust_engineering_tests` | `passed` | 24 | 1.132 | 24/24 maintenance CLI tests passed, 0 ignored |
+| `privacy_and_secret_gate` | `passed` | 483 | 0.205 | scanned=483, findings=0, external=builtin |
+| `rust_fault_regression_suites` | `passed` | 199 | 42.049 | 199/199 integration and domain regression tests passed, 0 ignored |
+| `fault_sample_catalog_coverage` | `passed` | 313 | 0.003 | verified=313, feature_skipped=0, documented_evidence_gaps=8 |
+| `release_build_and_version_identity` | `passed` | 1 | 86.117 | display_version="1.1.58+ef019debe4b9", dirty=false |
+| `performance_benchmark_gate` | `passed` | 8 | 85.684 | 8 benchmarks vs baseline (PASS) |
+| `isolated_update_and_rollback_rehearsal` | `passed` | 10 | 0.476 | preflight_blocks_in_flight_ticket, preflight_passes_when_idle, dirty_tree_refused_for_formal_package, dev_package_marks_dirty_in_build_txt, package_manifest_and_quality_gate, tampered_package_rejected, online_sqlite_backup_and_layout_resolution, failed_update_quarantined_and_v1_restored_keeping_live_db, irreversible_schema_rollback_guard_enforced, deep_state_diff_blocks_same_id_or_ledger_mutation_until_disaster_auth |
 | `live_wecom_test_group_verification` | `not_executed` | 0 | 0.000 | 实机企业微信「测试」群收发验证需在测试群按授权单独执行。 |
 | `live_paid_model_evaluation` | `not_executed` | 0 | 0.000 | 真实付费模型的质量与延迟验证需单独授权。 |
 
