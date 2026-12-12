@@ -1982,7 +1982,8 @@ mod paging {
                 },
             );
             if case.ends_with("quote") {
-                reply.extra = json!({"quote":{"sender":"学生甲","text":"请讲解这道题的第二处错误"}});
+                reply.extra =
+                    json!({"quote":{"sender":"学生甲","text":"请讲解这道题的第二处错误"}});
             }
             fresh.push(reply);
             if case == "timeline" {

@@ -12,7 +12,7 @@ use std::{
 struct State {
     stop: bool,
     restart: bool,
-    child_alive: bool,
+    last_tick: Option<Instant>,
     restarts: u32,
 }
 
@@ -78,14 +78,13 @@ impl Control {
     }
     pub(super) fn supervisor_lost(&self) {
         let mut state = self.inner.lock().unwrap();
-        if state.child_alive {
+        if state.last_tick.take().is_some() {
             state.restarts = state.restarts.saturating_add(1);
-            state.child_alive = false;
         }
     }
-    pub(crate) fn worker(&self) -> (bool, u32) {
+    pub(crate) fn worker(&self) -> (Option<Duration>, u32) {
         let s = self.inner.lock().unwrap();
-        (s.child_alive, s.restarts)
+        (s.last_tick.map(|tick| tick.elapsed()), s.restarts)
     }
     fn wait_for_restart(&self, duration: Duration) -> bool {
         let s = self.inner.lock().unwrap();
@@ -141,14 +140,88 @@ fn kill_owned(child: &mut Child) {
         let _ = child.wait();
     }
 }
-fn heartbeat_stamp(home: &Path) -> Option<SystemTime> {
-    std::fs::metadata(home.join("heartbeat"))
-        .and_then(|m| m.modified())
-        .ok()
+fn heartbeat_stamp(home: &Path) -> std::io::Result<Option<SystemTime>> {
+    match std::fs::metadata(home.join("heartbeat")).and_then(|m| m.modified()) {
+        Ok(time) => Ok(Some(time)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn fresh_heartbeat(before: Option<SystemTime>, after: Option<SystemTime>) -> bool {
     after.is_some() && after != before
+}
+
+// File timestamps tell us whether the worker advanced. Only the elapsed
+// time since seeing that advance tells us how long the worker has been quiet.
+struct HeartbeatWatch {
+    stamp: Option<SystemTime>,
+    baseline_known: bool,
+    observed: bool,
+    tick: Instant,
+    inherited: Duration,
+}
+
+impl HeartbeatWatch {
+    fn new(sample: std::io::Result<Option<SystemTime>>, start: Instant, wall: SystemTime) -> Self {
+        let baseline_known = sample.is_ok();
+        let stamp = sample.ok().flatten();
+        let inherited = stamp
+            .and_then(|t| wall.duration_since(t).ok())
+            .unwrap_or_default();
+        Self {
+            stamp,
+            baseline_known,
+            observed: false,
+            tick: start,
+            inherited,
+        }
+    }
+
+    fn observe(&mut self, sample: std::io::Result<Option<SystemTime>>, now: Instant) -> bool {
+        let Ok(stamp) = sample else { return false };
+        if !self.baseline_known {
+            // A failed pre-spawn read cannot distinguish an old file from
+            // the first write. Establish a baseline before declaring ready.
+            self.baseline_known = true;
+            self.stamp = stamp;
+            return false;
+        }
+        if !fresh_heartbeat(self.stamp, stamp) {
+            return false;
+        }
+        self.stamp = stamp;
+        self.tick = now;
+        self.inherited = Duration::ZERO;
+        self.observed = true;
+        true
+    }
+
+    fn age(&self, now: Instant) -> Duration {
+        self.inherited
+            .saturating_add(now.saturating_duration_since(self.tick))
+    }
+
+    fn expired(&self, start: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(start) > Duration::from_secs(120)
+            && self.age(now) > Duration::from_secs(600)
+    }
+
+    // A single sharing error on the timeout poll could conceal a recovery
+    // that happened after the previous poll. Retry once without moving the
+    // deadline on repeated failures.
+    fn poll(
+        &mut self,
+        start: Instant,
+        now: Instant,
+        sample: std::io::Result<Option<SystemTime>>,
+        retry: impl FnOnce() -> std::io::Result<Option<SystemTime>>,
+    ) -> bool {
+        if !matches!(sample, Ok(Some(_))) && self.expired(start, now) {
+            return self.observe(retry(), now);
+        }
+        self.observe(sample, now)
+    }
 }
 
 pub(crate) fn start(
@@ -177,7 +250,8 @@ pub(crate) fn start(
                 log.write("INFO", "supervisor", "service: starting worker");
                 // Retain Child::stdin while polling with try_wait. Closing it
                 // is the lifetime signal for this run, not a service CLI flag.
-                let initial = heartbeat_stamp(&home);
+                let mut watch =
+                    HeartbeatWatch::new(heartbeat_stamp(&home), since, SystemTime::now());
                 let mut child = match command(&executable, &home, "run", false)
                     .arg("--supervised")
                     .stdin(Stdio::piped())
@@ -195,7 +269,7 @@ pub(crate) fn start(
                         continue;
                     }
                 };
-                let mut ready = false;
+                let mut pending_tick = None;
                 let trouble = loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {
@@ -215,11 +289,10 @@ pub(crate) fn start(
                     }
                     // A process handle alone can belong to a worker still opening
                     // SQLite or about to lose the worker mutex. Require its first tick.
-                    if !ready && fresh_heartbeat(initial, heartbeat_stamp(&home)) {
-                        ready = true;
-                        control.inner.lock().unwrap().child_alive = true;
+                    if let Some(tick) = pending_tick.take() {
+                        control.inner.lock().unwrap().last_tick = Some(tick);
                     }
-                    let interval = if ready || since.elapsed() > Duration::from_secs(30) {
+                    let interval = if watch.observed || since.elapsed() > Duration::from_secs(30) {
                         Duration::from_secs(5)
                     } else {
                         Duration::from_millis(200)
@@ -227,7 +300,7 @@ pub(crate) fn start(
                     let requested = control.wait_for_restart(interval);
                     if control.stopping() {
                         kill_owned(&mut child);
-                        control.inner.lock().unwrap().child_alive = false;
+                        control.inner.lock().unwrap().last_tick = None;
                         return;
                     }
                     if requested {
@@ -236,10 +309,16 @@ pub(crate) fn start(
                         backoff = 0;
                         break None;
                     }
-                    let age = heartbeat_stamp(&home)
-                        .map(|t| SystemTime::now().duration_since(t).unwrap_or_default())
-                        .unwrap_or_else(|| since.elapsed());
-                    if since.elapsed().as_secs_f64() > 120. && age.as_secs_f64() > 600. {
+                    let sample = heartbeat_stamp(&home);
+                    let now = Instant::now();
+                    if watch.poll(since, now, sample, || {
+                        thread::sleep(Duration::from_millis(100));
+                        heartbeat_stamp(&home)
+                    }) {
+                        pending_tick = Some(now);
+                    }
+                    if watch.expired(since, now) {
+                        let age = watch.age(now);
                         log.write(
                             "ERROR",
                             "supervisor",
@@ -257,7 +336,7 @@ pub(crate) fn start(
                 };
                 {
                     let mut s = control.inner.lock().unwrap();
-                    s.child_alive = false;
+                    s.last_tick = None;
                     if s.stop {
                         return;
                     }
@@ -304,16 +383,83 @@ mod tests {
     #[test]
     fn fs_infra_032_lost_supervisor_clears_health_until_next_heartbeat() {
         let control = Control::default();
-        control.inner.lock().unwrap().child_alive = true;
+        control.inner.lock().unwrap().last_tick = Some(Instant::now());
+        assert!(control.worker().0.is_some());
         control.supervisor_lost();
         control.supervisor_lost();
-        assert_eq!(control.worker(), (false, 1));
+        assert_eq!(control.worker(), (None, 1));
         assert!(!control.stopping());
+    }
+
+    #[test]
+    fn fs_infra_033_heartbeat_age_follows_elapsed_time_and_survives_metadata_errors() {
+        let t = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(5_000);
+        let secs = Duration::from_secs;
+        // A previous process left a stale file. Keep the startup grace period.
+        let old = Some(wall - secs(900));
+        let mut watch = HeartbeatWatch::new(Ok(old), t, wall);
+        assert!(!watch.expired(t, t + secs(120)));
+        assert!(watch.expired(t, t + secs(121)));
+        assert!(!watch.observed);
+        // The worker is healthy. A fast clock or a failed metadata read must
+        // not cause the supervisor to kill it during a message submission.
+        let tick = wall + secs(121);
+        watch.observe(Ok(Some(tick)), t + secs(121));
+        assert!(watch.observed);
+        assert_eq!(watch.age(t + secs(122)), secs(1));
+        let corrected = tick + secs(3_600);
+        assert!(corrected.duration_since(tick).unwrap() > secs(600));
+        assert!(!watch.expired(t, t + secs(122)));
+        watch.observe(Ok(Some(corrected)), t + secs(123));
+        watch.observe(Ok(Some(corrected + secs(700))), t + secs(823));
+        watch.observe(
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+            t + secs(824),
+        );
+        assert!(!watch.expired(t, t + secs(824)));
+        assert_eq!(watch.age(t + secs(824)), secs(1));
+        // Metadata returning after an error with the same stamp is not progress.
+        watch.observe(Ok(Some(corrected + secs(700))), t + secs(830));
+        assert_eq!(watch.age(t + secs(830)), secs(7));
+        // A real update can have a smaller wall timestamp. A frozen timestamp,
+        // even one in the future, must still time out at the usual threshold.
+        watch.observe(Ok(Some(wall)), t + secs(831));
+        assert_eq!(watch.age(t + secs(831)), Duration::ZERO);
+        watch.observe(Ok(Some(wall)), t + secs(1431));
+        assert!(!watch.expired(t, t + secs(1431)));
+        watch.observe(Ok(None), t + secs(1432));
+        assert!(watch.expired(t, t + secs(1432)));
+        let mut no_file = HeartbeatWatch::new(Ok(None), t, wall);
+        no_file.observe(Ok(None), t + secs(601));
+        assert!(!no_file.observed);
+        assert!(no_file.expired(t, t + secs(601)));
+        let denied = || Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(!no_file.poll(t, t + secs(601), denied(), denied));
+        assert!(no_file.expired(t, t + secs(601)));
+        assert!(no_file.poll(t, t + secs(602), denied(), || Ok(Some(tick))));
+        assert!(!no_file.expired(t, t + secs(602)));
+        assert!(!no_file.poll(t, t + secs(603), denied(), || panic!("unnecessary retry")));
+        let mut late = HeartbeatWatch::new(Ok(None), t, wall);
+        assert!(late.observe(Ok(Some(tick)), t + secs(604)));
+        assert!(!late.expired(t, t + secs(604)));
     }
 
     #[test]
     fn fs_infra_029_health_requires_worker_heartbeat_after_spawn() {
         let old = SystemTime::now();
+        let start = Instant::now();
+        let mut unknown =
+            HeartbeatWatch::new(Err(std::io::ErrorKind::PermissionDenied.into()), start, old);
+        assert!(!unknown.observe(Ok(Some(old)), start));
+        assert!(!unknown.observe(Ok(Some(old)), start));
+        assert!(!unknown.observed);
+        assert!(unknown.observe(
+            Ok(Some(old + Duration::from_secs(1))),
+            start + Duration::from_secs(1)
+        ));
+        let mut absent = HeartbeatWatch::new(Ok(None), start, old);
+        assert!(absent.observe(Ok(Some(old)), start));
         assert!(!fresh_heartbeat(None, None));
         assert!(!fresh_heartbeat(Some(old), None));
         assert!(!fresh_heartbeat(Some(old), Some(old)));

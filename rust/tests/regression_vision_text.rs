@@ -41,13 +41,19 @@ fn fs_vision_049_task_material_limits_local_grammar_review() {
     )
     .unwrap();
     assert_eq!(ok, json!({}));
-    for quoted in ["“an”","‘an’","「an」","\"an\""]{
-        let correct=format!("第18空，artist 前面不用加冠词，因为原文已经有{quoted}。");
-        assert_eq!(conflicts(&correct,"18 to be",&anchors,&Default::default()).unwrap(),json!({}));
+    for quoted in ["“an”", "‘an’", "「an」", "\"an\""] {
+        let correct = format!("第18空，artist 前面不用加冠词，因为原文已经有{quoted}。");
+        assert_eq!(
+            conflicts(&correct, "18 to be", &anchors, &Default::default()).unwrap(),
+            json!({})
+        );
     }
     q["grading"]["images"][0]["materials"][0]["items"][0]["number"] = json!(19);
     assert!(locate(&q)["18"].is_null());
-    q["grading"]["images"][0]["materials"].as_array_mut().unwrap().remove(0);
+    q["grading"]["images"][0]["materials"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
     assert!(locate(&q)["18"].is_null());
 }
 

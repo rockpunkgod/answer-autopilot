@@ -2779,6 +2779,15 @@
       "historical_ref": "AA-128，合成同文不同人、短名子串、未知引用人与上一接管对象"
     },
     {
+      "case_id": "FS-INFRA-033",
+      "domain": "infrastructure",
+      "title": "心跳看护按经过时长判定，系统校时与单次文件读取失败不得误杀工作进程",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::supervisor::tests::fs_infra_033_heartbeat_age_follows_elapsed_time_and_survives_metadata_errors",
+      "historical_ref": "AA-132，合成时钟前进后退、首个有效心跳、断续读取、超时临界点恢复与持续失联"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

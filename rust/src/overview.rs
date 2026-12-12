@@ -41,7 +41,7 @@ pub struct Runtime<'a> {
     pub started_at: &'a str,
     pub worker_alive: bool,
     pub worker_restarts: u32,
-    /// Most recent asynchronous local-model/search health results.
+    /// Local-model/search health and the current supervisor's heartbeat age.
     pub health: &'a Value,
 }
 
@@ -273,11 +273,15 @@ pub fn overview(db: &Connection, s: &Settings, rt: &Runtime) -> Result<Value> {
         has_key,
         &today,
     )?;
-    let heartbeat = fs::metadata(s.home.join("heartbeat"))
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|v| (now - v.as_secs_f64()).round_ties_even() as i64);
+    let heartbeat = match rt.health.get("heartbeat_age") {
+        Some(age) => age.as_u64(),
+        // Standalone/offline snapshots do not have a supervisor.
+        None => fs::metadata(s.home.join("heartbeat"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|v| (now - v.as_secs_f64()).max(0.).round_ties_even() as u64),
+    };
     Ok(json!({
         "service":{"pid":rt.pid,"started_at":rt.started_at,"worker_alive":rt.worker_alive,"worker_restarts":rt.worker_restarts,"heartbeat_age":heartbeat},
         "paused":paused,"remote":holder(db,now)?["name"],"duty":{"hours":s.values["duty_hours"],"weekend_start":s.values["weekend_duty_start"],"timezone":s.values["duty_timezone"],"active":duty},

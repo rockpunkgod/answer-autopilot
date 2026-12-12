@@ -1166,7 +1166,7 @@ fn fs_infra_004_workbench_local_api_and_lan_sensitive_route_blocking() {
     let dir = tempfile::tempdir().unwrap();
     let bundle = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../helpdesk/autopilot");
     let mut app = Workbench::open(dir.path(), &bundle).unwrap();
-    let health = json!({});
+    let health = json!({"heartbeat_age":7});
     let rt = Runtime {
         moment: DateTime::parse_from_rfc3339("2026-12-01T12:00:00+09:00")
             .unwrap()
@@ -1190,6 +1190,26 @@ fn fs_infra_004_workbench_local_api_and_lan_sensitive_route_blocking() {
     assert_eq!(reply.status, 200);
     let body: Value = serde_json::from_slice(&reply.bytes).unwrap();
     assert_eq!(body["service"]["worker_alive"], true);
+    assert_eq!(body["service"]["heartbeat_age"], 7);
+    // In a standalone snapshot a file written after the simulated clock
+    // change cannot show a negative interval.
+    fs::write(dir.path().join("heartbeat"), b"synthetic").unwrap();
+    let standalone = Runtime {
+        moment: DateTime::from_timestamp(1, 0).unwrap(),
+        health: &Value::Null,
+        ..rt
+    };
+    let reply = http::dispatch(&mut app, &req, &mut io::empty(), &standalone, &mut host).unwrap();
+    let body: Value = serde_json::from_slice(&reply.bytes).unwrap();
+    assert_eq!(body["service"]["heartbeat_age"], 0);
+    let no_tick = Runtime {
+        worker_alive: false,
+        health: &json!({"heartbeat_age":null}),
+        ..rt
+    };
+    let reply = http::dispatch(&mut app, &req, &mut io::empty(), &no_tick, &mut host).unwrap();
+    let body: Value = serde_json::from_slice(&reply.bytes).unwrap();
+    assert!(body["service"]["heartbeat_age"].is_null());
 
     // Non-local Host header must be rejected on local listener.
     let evil = LocalRequest {

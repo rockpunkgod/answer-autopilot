@@ -52,14 +52,18 @@ fn work(home: &Path) -> Result<i32, String> {
     let Some(_instance) = service::single_instance("run", home)? else {
         return Ok(0);
     };
-    fs::write(home.join("test-worker.pid"), std::process::id().to_string())
-        .map_err(|e| e.to_string())?;
+    let pid = std::process::id().to_string();
+    fs::write(home.join("test-worker.pid"), &pid).map_err(|e| e.to_string())?;
     loop {
         if fs::remove_file(home.join("test-worker-exit")).is_ok() {
             return Ok(7);
         }
-        fs::write(home.join("heartbeat"), chrono::Local::now().to_rfc3339())
-            .map_err(|e| e.to_string())?;
+        // Freeze a single synthetic generation for the real watchdog interval.
+        // Its replacement must start beating without any operator intervention.
+        if !fs::read_to_string(home.join("test-worker-hold")).is_ok_and(|v| v.trim() == pid) {
+            fs::write(home.join("heartbeat"), chrono::Local::now().to_rfc3339())
+                .map_err(|e| e.to_string())?;
+        }
         thread::sleep(Duration::from_millis(125));
     }
 }

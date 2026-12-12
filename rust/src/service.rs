@@ -223,11 +223,13 @@ impl LocalSession {
                 self.app.reload()?;
                 self.generation = latest;
             }
-            let (alive, restarts) = control.worker();
+            let (heartbeat_age, restarts) = control.worker();
             let health = if route == "/api/overview"
                 || (method == "POST" && (route == "/api/pause" || route.starts_with("/api/group/")))
             {
-                health::Cache::snapshot(&shared.health, &self.app.settings)
+                let mut snapshot = health::Cache::snapshot(&shared.health, &self.app.settings);
+                snapshot["heartbeat_age"] = serde_json::json!(heartbeat_age.map(|age| age.as_secs()));
+                snapshot
             } else {
                 serde_json::Value::Null
             };
@@ -235,7 +237,7 @@ impl LocalSession {
                 moment: Utc::now(),
                 pid: std::process::id(),
                 started_at: &self.started,
-                worker_alive: alive,
+                worker_alive: heartbeat_age.is_some(),
                 worker_restarts: restarts,
                 health: &health,
             };
