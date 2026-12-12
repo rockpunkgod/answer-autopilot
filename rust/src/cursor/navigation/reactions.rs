@@ -275,7 +275,20 @@ pub(crate) fn repeated_tail(
     };
     // If the saved screen already contained both copies, moving its
     // boundary back to the first one would re-ingest the second.
-    if old[..old.len() - 1].windows(2).any(matches) {
+    // Punctuation can change between OCR passes. For the veto we need
+    // only the normalized question and the same speaker, time and reaction.
+    if old[..old.len() - 1].windows(2).any(|rows| {
+        let (q, ack) = (&rows[0], &rows[1]);
+        q["side"] == "left"
+            && ack["side"] == "left"
+            && q["sender"] == question["sender"]
+            && ack["sender"] == reply["sender"]
+            && q["clock"] == question["clock"]
+            && ack["clock"] == reply["clock"]
+            && q["fingerprint"] == question["fingerprint"]
+            && (ack["fingerprint"] == reply["fingerprint"]
+                || ack["text"].as_str().and_then(words).as_ref() == Some(&label))
+    }) {
         return None;
     }
     for last in [end, candidate] {
@@ -418,6 +431,12 @@ mod tests {
         );
         let both = json!({"cursor_state":state::captured(&short,AT,&[])});
         assert!(repeated_tail(pair, &both, &short, AT, last + 2).is_none());
+        let mut punctuation = both.clone();
+        punctuation["cursor_state"]["observations"][last - 1]["text"] = json!("第几题？");
+        assert!(repeated_tail(pair, &punctuation, &short, AT, last + 2).is_none());
+        let mut noisy = short.clone();
+        noisy[last]["text"] = json!("谢谢\n00");
+        assert!(repeated_tail(pair, &punctuation, &noisy, AT, last + 2).is_none());
         short[last + 1]["sender"] = json!("乙");
         assert!(repeated_tail(pair, &original, &short, AT, last + 2).is_none());
     }

@@ -2046,10 +2046,12 @@ fn fs_ticket_047_adjacent_sender_variant() {
     }
 
     let mut store = fixture("甲", 16, "甲Q", 2, "IGNORED");
+    history_at(&store, GROUP, "丙", 1, "SENT", 4); // before both spellings
     for day in 4..7 {
         history_at(&store, GROUP, "甲", 1, "SENT", day);
         history_at(&store, GROUP, "甲Q", 1, "ANSWERED", day);
     }
+    history_at(&store, GROUP, "丙", 1, "SENT", 6); // after both spellings
     store
         .connection()
         .execute(

@@ -1805,7 +1805,7 @@
       "reproducible_offline": true,
       "suite": "regression_tickets",
       "test_name": "fs_ticket_047_adjacent_sender_variant",
-      "historical_ref": "1.1.16 后同屏昵称波动审查。AA-117、AA-119、AA-120 补充工作台导入图、同秒建单后本人待发时的独立补图及邻单已完成再开单，全部为合成数据"
+      "historical_ref": "1.1.16 后同屏昵称波动审查。AA-117、AA-119 至 AA-121 补充导入图、同秒建单交错顺序、待发时的独立补图及邻单已完成再开单，全部为合成数据"
     },
     {
       "case_id": "FS-TICKET-048",
@@ -2619,7 +2619,7 @@
       "requires_feature": "native-ocr",
       "suite": "lib",
       "test_name": "cursor::navigation::reactions::tests::fs_read_069_only_stationary_twin_reactions_can_match_saved_chat",
-      "historical_ref": "AA-118，合成双处动态致谢、附加像素、新问题、时间或发言人变化"
+      "historical_ref": "AA-118、AA-121，合成双处动态致谢、附加像素、新问题、时间或发言人变化及旧问题标点波动"
     },
     {
       "case_id": "FS-READ-070",
