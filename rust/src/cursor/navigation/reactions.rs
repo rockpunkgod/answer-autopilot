@@ -163,12 +163,12 @@ pub(super) fn still(image: &RgbImage, chat: Rect, parsed: &ParsedChat) -> Option
     }
     let mut candidates = parsed.messages.iter().filter(|m| {
         let [l, t, r, b] = m.bounds;
-        let (w, h) = (r - l, b - t);
+        let (w, h) = (r - l + 1, b - t + 1);
         m.side == "left"
             && m.kind == "text"
             && l >= chat.left
             && t >= chat.top
-            && b <= chat.bottom
+            && b < chat.bottom
             && r <= chat.left + image.width() as i32 / 2
             && (96..=360).contains(&w)
             && (96..=360).contains(&h)
@@ -199,10 +199,10 @@ pub(super) fn still(image: &RgbImage, chat: Rect, parsed: &ParsedChat) -> Option
     }
     let line = |row: i32| {
         let i = ((row - chat.top) as usize * image.width() as usize + (l - chat.left) as usize) * 3;
-        &image.as_raw()[i..i + (r - l) as usize * 3]
+        &image.as_raw()[i..i + (r - l + 1) as usize * 3]
     };
     let mut drawn = 0;
-    for row in t..b {
+    for row in t..=b {
         let a = line(row);
         if a != line(row + (y - t)) {
             return None;
@@ -483,9 +483,14 @@ mod tests {
         let same_frame = still(&b, CHAT, &new).unwrap();
         assert_eq!(anchor(same_frame, &saved, &view, AT, 0), Some(last));
         assert!(still(&a, CHAT, &old).is_none());
-        let mut changed = b.clone();
-        changed.put_pixel(42, 420, Rgb([7; 3]));
-        assert!(still(&changed, CHAT, &new).is_none());
+        for (x, y) in [(42, 420), (120, 420), (42, 500)] {
+            let mut changed = b.clone();
+            changed.put_pixel(x, y, Rgb([7; 3]));
+            assert!(still(&changed, CHAT, &new).is_none(), "{x},{y}");
+        }
+        let (_, mut outside) = frame(true);
+        outside.messages[last].bounds[3] = CHAT.bottom;
+        assert!(still(&b, CHAT, &outside).is_none());
         let (_, mut different) = frame(true);
         different.messages[last].sender = "乙".to_owned();
         assert!(still(&b, CHAT, &different).is_none());

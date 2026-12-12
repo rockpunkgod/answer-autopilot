@@ -399,6 +399,12 @@ fn select_view(
             }
             let prev_len = all.len();
             all = sequence::join(older.clone(), &all, page.shift);
+            if all.len() == prev_len + older.len()
+                && sequence::shared_slot(&older, &last_page, page.shift)
+            {
+                h.restore()?;
+                return Err(Error::Viewport(GAP.into()));
+            }
             if pages <= 15 {
                 replay.push(json!({"rows":state::observations(&sequence::records(&older),&page.at,pages),"overlap":older.len()+prev_len-all.len()}))
             }

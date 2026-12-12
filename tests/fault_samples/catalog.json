@@ -2649,7 +2649,7 @@
       "requires_feature": "native-ocr",
       "suite": "lib",
       "test_name": "cursor::navigation::reactions::tests::fs_read_072_uniform_vertical_drift_preserves_only_the_old_animated_prefix",
-      "historical_ref": "AA-123，合成整屏平移与右侧空格、学生文字或身份变化、分钟变化、局部位移、静止帧像素及新增问题"
+      "historical_ref": "AA-123、AA-125，合成整屏平移与右侧空格、学生文字或身份变化、分钟变化、局部位移、静止帧像素及末行末列、新增问题"
     },
     {
       "case_id": "FS-READ-073",
@@ -2660,6 +2660,16 @@
       "suite": "regression_pinned_sequence",
       "test_name": "fs_read_073_partial_ocr_cannot_count_the_same_slots_twice",
       "historical_ref": "AA-124，合成漏首条和中间条、完整重叠及不同位置的真实重复"
+    },
+    {
+      "case_id": "FS-READ-074",
+      "domain": "reading",
+      "title": "找到已读位置也要先检查翻页后遗漏的重叠气泡，保留真实的更早未读",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_074_old_anchor_does_not_validate_duplicate_projected_slots",
+      "historical_ref": "AA-125，合成有无角标、查回旧读位、翻屏漏识别后五条变七条及完整翻页"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

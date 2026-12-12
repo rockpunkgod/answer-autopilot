@@ -1542,6 +1542,7 @@ mod paging {
     }
     struct Pages {
         older: Vec<Vec<Bubble>>,
+        shift: Option<i32>,
         asked: usize,
         archive: CaseRecorder,
         reactions: Option<[answer_autopilot::cursor::controls::Rect; 2]>,
@@ -1555,7 +1556,7 @@ mod paging {
             self.archive.remember_page(None).unwrap();
             Ok(self.older.pop().map(|rows| Older {
                 rows,
-                shift: None,
+                shift: self.shift,
                 at: "2026-01-01T00:50:00+09:00".into(),
             }))
         }
@@ -1765,6 +1766,7 @@ mod paging {
         archive.remember_page(Some(png.get_ref())).unwrap();
         let mut pages = Pages {
             older,
+            shift: None,
             asked: 0,
             archive,
             reactions: None,
@@ -1859,12 +1861,102 @@ mod paging {
     }
 
     #[test]
+    fn fs_read_074_old_anchor_does_not_validate_duplicate_projected_slots() {
+        let at = "2026-01-01T00:50:00+09:00";
+        let (dir, mut store) = fixture(
+            &[("center", "0:42"), ("right", STORED)],
+            &[],
+            "2026-01-01T00:43:00+09:00",
+        );
+        let st = Settings::load(dir.path());
+        let row = |side, who, text: &str, y| {
+            let mut m = message(side, who, text);
+            m.bounds = [20, y, 120, y + 30];
+            m
+        };
+        let latest = wrap(
+            vec![
+                row("left", "甲", "先讲这道选择题", 20),
+                row("left", "甲", "再看看这里的语法", 80),
+                row("left", "甲", "第三句主语是什么", 140),
+                row("left", "甲", "最后是这个例句", 200),
+            ],
+            0,
+        );
+        let older = vec![
+            row("center", "", "0:42", 10),
+            row("right", "", STORED, 70),
+            row("left", "乙", "还漏了一道作文题", 130),
+            row("left", "甲", "先讲这道选择题", 200),
+            row("left", "甲", "再看看这里的语法", 260),
+            row("left", "甲", "第三句主语是什么", 320),
+        ];
+        let saved = json!({});
+        let state = json!({"initialized":1,"error_count":0});
+        for (omit, expected) in [(true, 5), (true, 0), (false, 5), (false, 0)] {
+            let mut page = older.clone();
+            if omit {
+                page.remove(3);
+            }
+            let mut pages = Pages {
+                older: vec![wrap(page, 1)],
+                shift: Some(180),
+                asked: 0,
+                archive: CaseRecorder::open(dir.path()).unwrap(),
+                reactions: None,
+            };
+            let request = Request {
+                st: &st,
+                group: GROUP,
+                latest: &latest,
+                at,
+                epoch: utc(at).timestamp() as f64,
+                expected,
+                signature: "",
+                bottom: BottomEvidence {
+                    confirmed: true,
+                    stable: true,
+                    jump: false,
+                    gap: Some(22),
+                    rounds: 1,
+                },
+                saved: &saved,
+                previous: 0,
+                group_state: &state,
+            };
+            let got = view(
+                store.connection_mut(),
+                &request,
+                &mut pages,
+                &mut Changes::default(),
+            );
+            assert_eq!(pages.asked, 1);
+            if omit {
+                assert!(
+                    matches!(
+                        got,
+                        Err(answer_autopilot::cursor::delivery::Error::Viewport(_))
+                    ),
+                    "duplicated suffix: {:?}",
+                    got.as_ref().ok().map(|r| r.0.len())
+                );
+            } else {
+                let (rows, first) = got.unwrap();
+                assert!(!first);
+                assert_eq!(rows.len(), 5);
+                assert_eq!(rows[0].name(), "乙");
+            }
+        }
+    }
+
+    #[test]
     fn fs_read_070_scroll_stop_and_animated_fallback_cannot_clear_unread() {
         use answer_autopilot::cursor::{controls::Rect, reader_data::save_boundary};
         let at = "2026-01-01T00:50:00+09:00";
         let (dir, mut store) = fixture(&[("right", STORED)], &[], "2025-12-31T12:00:00+09:00");
         let mut pages = Pages {
             older: vec![],
+            shift: None,
             asked: 0,
             archive: CaseRecorder::open(dir.path()).unwrap(),
             reactions: None,

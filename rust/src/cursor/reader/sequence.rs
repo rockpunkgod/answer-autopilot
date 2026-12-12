@@ -476,6 +476,25 @@ fn exact_text_overlap(older: &[Bubble], newer: &[Bubble]) -> Option<usize> {
     hits.next().filter(|_| hits.next().is_none())
 }
 
+/// A partial OCR result has no continuous overlap but contains a copy of
+/// a known message in the same measured slot. Neither history lookup nor
+/// unread recovery may treat concatenation as evidence of a complete batch.
+pub(super) fn shared_slot(older: &[Bubble], newer: &[Bubble], shift: Option<i32>) -> bool {
+    shift.is_some_and(|d| d > 0)
+        && !older.first().is_some_and(|m| m.pinned)
+        && older.iter().any(|a| {
+            a.side == "left"
+                && !a.fingerprint.is_empty()
+                && newer.iter().any(|b| {
+                    a.side == b.side
+                        && a.kind == b.kind
+                        && translated(a, b, shift)
+                        && (a.fingerprint == b.fingerprint
+                            || receipts::same(&a.record(), &b.record()))
+                })
+        })
+}
+
 pub fn fresh_join(
     mut older: Vec<Bubble>,
     newer: &[Bubble],
@@ -542,22 +561,7 @@ pub fn fresh_join(
             })
             .unwrap_or(0),
     };
-    // Missing a bubble can break suffix/prefix alignment even when the
-    // measured scroll proves that some messages occupy the very same slots.
-    // Counting both copies would end the unread search prematurely.
-    if n == 0
-        && older.iter().any(|a| {
-            a.side == "left"
-                && !a.fingerprint.is_empty()
-                && newer.iter().any(|b| {
-                    a.side == b.side
-                        && a.kind == b.kind
-                        && translated(a, b, shift)
-                        && (a.fingerprint == b.fingerprint
-                            || receipts::same(&a.record(), &b.record()))
-                })
-        })
-    {
+    if n == 0 && shared_slot(&older, newer, shift) {
         return None;
     }
     let k = older.len() - n;
