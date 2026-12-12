@@ -266,6 +266,27 @@ impl Window {
         self.capture_bound(previous.window)
     }
 
+    /// Invalidate only the already bound client and its children, without
+    /// activating the window or making a synchronous paint request.
+    pub fn request_repaint(&self, previous: &Frame) -> Result<()> {
+        let hwnd = self.bound(Some(previous.window))?;
+        // SAFETY: bound() verifies the original, live HWND and its owner.
+        // Never pass a null HWND (which would invalidate the desktop).
+        if hwnd.is_null()
+            || unsafe {
+                RedrawWindow(
+                    hwnd,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                )
+            } == 0
+        {
+            return Err("WECOM_REPAINT_FAILED");
+        }
+        Ok(())
+    }
+
     fn capture_bound(&self, id: WindowId) -> Result<Frame> {
         let hwnd = self.bound(Some(id))?;
         let mut rect = RECT::default();

@@ -179,6 +179,7 @@ impl Reader {
         g: &str,
         stop: &AtomicBool,
     ) -> Result<()> {
+        self.scheduling.animation = None;
         cancelled(stop)?;
         nav.chat_minimum = Some(st.min_chat_size());
         let key = format!("unread:{g}");
@@ -204,7 +205,9 @@ impl Reader {
         .next()
         .unwrap_or_else(|| json!({}));
         let calibrate = ledger::kv(db, &format!("calibrate:{g}"))?.unwrap_or(Value::Null);
-        if self.last_view.get(g) != Some(&sig)
+        let confirmed_pair = bottom.confirmed && frame.reactions.is_some();
+        let unread_count = expected.max(unread["above"].as_u64().unwrap_or(0) as usize);
+        if !self.same_read(g, &sig, unread_count)
             || !truthy(&group["initialized"])
             || truthy(&calibrate)
         {
@@ -396,6 +399,10 @@ impl Reader {
         records::intake::open_records(db, d, nav, g, &st.home, &thumbs, stop)?;
         if !scrolled {
             self.set_read_view(g, Some(sig));
+            if confirmed_pair && nav.read_cursor_mode == "shadow" {
+                self.scheduling.animation =
+                    super::navigation::reactions::ReactionView::from_read(g, &frame);
+            }
         }
         Ok(())
     }

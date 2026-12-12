@@ -1,9 +1,90 @@
 //! Detect two instances of the same animated reaction in an otherwise stationary chat.
-//! This evidence is local to a single intake scroll. Never use it for send receipts.
+//! Intake only. Never use this evidence for send receipts.
 use super::controls::Rect;
-use crate::cursor::{chat::ParsedChat, state};
+use super::{Frame, Layout, Screen};
+use crate::cursor::{
+    chat::{self, ParsedChat},
+    state,
+    wecom::WindowId,
+};
 use image::RgbImage;
 use serde_json::Value;
+use std::sync::Arc;
+
+/// A single successful bottom read can explain animation between sidebar scans.
+/// This is never a read signature, an anchor or evidence that a badge was read.
+pub(crate) struct ReactionView {
+    group: String,
+    window: WindowId,
+    layout: Layout,
+    scale: (f64, f64),
+    title: RgbImage,
+    image: Arc<RgbImage>,
+    pair: [Rect; 2],
+}
+
+impl ReactionView {
+    pub(crate) fn from_read(group: &str, screen: &Screen) -> Option<Self> {
+        let mut pair = screen.reactions?;
+        // still() proves both inclusive edges. Convert only when that exact
+        // box was independently verified, keeping motion() boxes half-open.
+        if screen
+            .plain
+            .as_ref()
+            .is_some_and(|parsed| still(&screen.bitmap, screen.layout.chat, parsed) == Some(pair))
+        {
+            for rect in &mut pair {
+                rect.right += 1;
+                rect.bottom += 1;
+            }
+        }
+        let pixels = &screen.frame.pixels;
+        Some(Self {
+            group: group.into(),
+            window: screen.frame.window,
+            layout: screen.layout,
+            scale: (pixels.scale_x, pixels.scale_y),
+            title: chat::frame_crop(pixels, screen.layout.header).ok()?,
+            image: screen.bitmap.clone(),
+            pair,
+        })
+    }
+
+    pub(crate) fn unchanged_or_animated(
+        &self,
+        group: &str,
+        frame: &Frame,
+        layout: Layout,
+        image: &RgbImage,
+    ) -> bool {
+        let pixels = &frame.pixels;
+        if group != self.group
+            || frame.window != self.window
+            || layout.chat != self.layout.chat
+            || layout.header != self.layout.header
+            || layout.composer != self.layout.composer
+            || layout.sidebar != self.layout.sidebar
+            || layout.background != self.layout.background
+            || (pixels.scale_x, pixels.scale_y) != self.scale
+            || !chat::frame_crop(pixels, layout.header).is_ok_and(|title| title == self.title)
+        {
+            return false;
+        }
+        if image == self.image.as_ref() {
+            return true;
+        }
+        // Match all changed rows at the original spacing without OCR tolerances.
+        motion(&self.image, image, layout.chat).is_some_and(|changes| {
+            changes[1].top - changes[0].top == self.pair[1].top - self.pair[0].top
+                && changes.into_iter().zip(self.pair).all(|(new, old)| {
+                    new.left >= old.left
+                        && new.right <= old.right
+                        && new.top >= old.top
+                        && new.bottom <= old.bottom
+                })
+        })
+    }
+}
 
 /// All changed pixels must have an identical copy at one vertical offset, in
 /// both frames. A newly arrived line, scrollbar or moved message invalidates it.
@@ -451,6 +532,106 @@ mod tests {
                 unread_above: None,
             },
         )
+    }
+
+    impl ReactionView {
+        pub(crate) fn sample() -> (Screen, Frame) {
+            let (a, old) = frame(false);
+            let (b, new) = frame(true);
+            let pair = motion(&a, &b, CHAT).unwrap();
+            assert!(stationary(pair, &old, &new));
+            let window = |im: &RgbImage| {
+                let mut pixels = RgbImage::new(480, 700);
+                image::imageops::replace(&mut pixels, im, CHAT.left.into(), CHAT.top.into());
+                Frame {
+                    window: 17,
+                    pixels: crate::cursor::pixels::Pixels {
+                        width: 480,
+                        height: 700,
+                        scale_x: 1.,
+                        scale_y: 1.,
+                        rgb: pixels.into_raw(),
+                    },
+                }
+            };
+            let screen = Screen {
+                frame: window(&b),
+                layout: Layout {
+                    chat: CHAT,
+                    header: Rect {
+                        top: 1,
+                        left: 35,
+                        right: 435,
+                        bottom: 70,
+                    },
+                    sidebar: Rect::default(),
+                    composer: Rect::default(),
+                    background: [200; 3],
+                },
+                bitmap: Arc::new(b),
+                plain: Some(new),
+                reactions: Some(pair),
+                label_group: None,
+            };
+            (screen, window(&a))
+        }
+    }
+
+    #[test]
+    fn fs_read_078_require_the_same_title_geometry_and_only_confirmed_pixels() {
+        let (mut read, mut scan) = ReactionView::sample();
+        let inclusive = ReactionView::from_read("fixture", &read).unwrap();
+        read.plain = None;
+        let view = ReactionView::from_read("fixture", &read).unwrap();
+        let layout = read.layout;
+        let image = chat::frame_crop(&scan.pixels, CHAT).unwrap();
+        let same = |f: &Frame, l, im: &RgbImage| view.unchanged_or_animated("fixture", f, l, im);
+        assert!(same(&scan, layout, &image));
+        assert!(!view.unchanged_or_animated("other", &scan, layout, &image));
+        scan.window += 1;
+        assert!(!same(&scan, layout, &image));
+        scan.window -= 1;
+        scan.pixels.scale_x = 1.25;
+        assert!(!same(&scan, layout, &image));
+        scan.pixels.scale_x = 1.;
+        let mut changed = layout;
+        changed.composer.top += 1;
+        assert!(!same(&scan, changed, &image));
+        let title = (scan.pixels.width * 30 + 45) * 3;
+        scan.pixels.rgb[title] ^= 1;
+        assert!(!same(&scan, layout, &image));
+        scan.pixels.rgb[title] ^= 1;
+        for (x, y) in [
+            (119, 199),
+            (120, 150),
+            (62, 200),
+            (6, 130),
+            (0, 0),
+            (399, 599),
+            (200, 350),
+        ] {
+            let mut changed = image.clone();
+            changed.put_pixel(x, y, Rgb([0; 3]));
+            assert!(!same(&scan, layout, &changed), "{x},{y}");
+        }
+        // Identical changes one pixel beyond both edges still invalidate the proof.
+        for (x, y) in [(120, 150), (42, 200), (19, 120), (28, 99)] {
+            let mut changed = image.clone();
+            for row in [y, y + 300] {
+                changed.put_pixel(x, row, Rgb([50; 3]));
+            }
+            assert!(motion(&read.bitmap, &changed, CHAT).is_some());
+            assert!(!same(&scan, layout, &changed));
+            assert_eq!(
+                inclusive.unchanged_or_animated("fixture", &scan, layout, &changed),
+                x == 120 || y == 200
+            );
+        }
+        let mut spaced = view;
+        spaced.pair[1].top -= 1;
+        assert!(!spaced.unchanged_or_animated("fixture", &scan, layout, &image));
+        read.reactions = None;
+        assert!(ReactionView::from_read("fixture", &read).is_none());
     }
 
     #[test]

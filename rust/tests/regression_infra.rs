@@ -155,8 +155,8 @@ fn fs_infra_024_private_window_restore_and_stale_frame() {
     use windows_sys::Win32::{
         Foundation::HWND,
         Graphics::Gdi::{
-            GetStockObject, PatBlt, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
-            WHITE_BRUSH, WHITENESS,
+            GetStockObject, GetUpdateRect, PatBlt, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+            RedrawWindow, ValidateRect, WHITE_BRUSH, WHITENESS,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::*,
@@ -243,6 +243,13 @@ fn fs_infra_024_private_window_restore_and_stale_frame() {
     assert_eq!((shot.pixels.width, shot.pixels.height), (480, 360));
     assert!(shot.pixels.rgb.iter().all(|&v| v == 255));
     assert!(window.recapture(&shot).is_ok());
+    // SAFETY: only invalidate our private window, without taking focus.
+    unsafe {
+        assert_ne!(ValidateRect(first.0, std::ptr::null()), 0);
+        assert_eq!(GetUpdateRect(first.0, std::ptr::null_mut(), 0), 0);
+        window.request_repaint(&shot).unwrap();
+        assert_ne!(GetUpdateRect(first.0, std::ptr::null_mut(), 0), 0);
+    }
     // An invisible, click-through window can exercise both outer monitors
     // without obscuring applications or taking input.
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -288,11 +295,13 @@ fn fs_infra_024_private_window_restore_and_stale_frame() {
     let second = create();
     let mut new_window = Window::fixed(second.0 as isize);
     assert!(new_window.recapture(&shot).is_err());
+    assert!(new_window.request_repaint(&shot).is_err());
     assert!(new_window.click(&shot, (12., 24.), false).is_err());
     assert!(new_window.scroll(&shot, (12., 24.), 1).is_err());
     drop(first);
     assert!(window.capture().is_err());
     assert!(window.recapture(&shot).is_err());
+    assert!(window.request_repaint(&shot).is_err());
     assert!(window.type_text("x").is_err());
     assert!(window.key("back", 1).is_err());
     drop(second);

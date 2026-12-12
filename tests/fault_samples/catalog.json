@@ -2404,7 +2404,7 @@
       "requires_feature": "native-ocr",
       "suite": "regression_infra",
       "test_name": "fs_infra_024_private_window_restore_and_stale_frame",
-      "historical_ref": "AA-108，关联 FS-INFRA-GAP-001"
+      "historical_ref": "AA-108、AA-134，关联 FS-INFRA-GAP-001，包含同一私有窗口异步重绘与拒绝旧句柄"
     },
     {
       "case_id": "FS-VISION-041",
@@ -2629,7 +2629,7 @@
       "requires_feature": "native-ocr",
       "suite": "regression_reading",
       "test_name": "paging::fs_read_070_scroll_stop_and_animated_fallback_cannot_clear_unread",
-      "historical_ref": "AA-116、AA-118、AA-119、AA-120，未读未补齐、同一分钟有无角标的相同问题与致谢接连出现、时钟冲突和旧讲解正文变化"
+      "historical_ref": "AA-116、AA-118、AA-119、AA-120、AA-133，未读未补齐、同一分钟有无角标的相同问题与致谢接连出现、时钟冲突、旧讲解正文变化及同一画面二次识别补齐角标"
     },
     {
       "case_id": "FS-READ-071",
@@ -2786,6 +2786,36 @@
       "suite": "lib",
       "test_name": "service::supervisor::tests::fs_infra_033_heartbeat_age_follows_elapsed_time_and_survives_metadata_errors",
       "historical_ref": "AA-132，合成时钟前进后退、首个有效心跳、断续读取、超时临界点恢复与持续失联"
+    },
+    {
+      "case_id": "FS-READ-078",
+      "domain": "reading",
+      "title": "双表情纯动画不打断轮询，角标及新增消息照常提前读取",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::schedule::tests::fs_read_078_animation_keeps_badges_deadlines_and_new_questions",
+      "historical_ref": "AA-133，合成每四秒交替双表情，验证标题、窗口、边缘像素、无角标新增问题、相同签名未读及已排队通知"
+    },
+    {
+      "case_id": "FS-READ-079",
+      "domain": "reading",
+      "title": "同一画面的旧角标保留上下文，追加的同文问题按原位置与未读数入库",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_079_recheck_same_frame_before_stale_fallback_or_duplicate_tail",
+      "historical_ref": "AA-133，合成三种模式的过期重同步、重试耗尽和两名学生同文重发，核对实际入库顺序与人数"
+    },
+    {
+      "case_id": "FS-READ-080",
+      "domain": "reading",
+      "title": "收题时多条消息的同列缺图或残影仅请求一次重绘，再次异常保留读位",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::repaint::tests::fs_read_080_repaint_damaged_strips_once_and_recheck_the_whole_frame",
+      "historical_ref": "AA-134，合成右侧竖向缺列、交叉残影、正常右对齐、重绘期间新提问与窗口或布局变化。FS-INFRA-024 另核对私有窗口重绘及旧句柄"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

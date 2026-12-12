@@ -2,6 +2,7 @@
 mod diagnostics;
 mod history_crop;
 pub(crate) mod reactions;
+mod repaint;
 mod shift;
 mod tall;
 use super::{
@@ -481,16 +482,18 @@ impl NativeNavigation {
         d: &mut DesktopWindow,
         g: &str,
     ) -> Result<(Screen, BottomEvidence)> {
-        self.find_latest(d, g, false, self.read_cursor_mode == "shadow")
+        self.find_latest(d, g, false, true)
     }
     fn find_latest(
         &mut self,
         d: &mut DesktopWindow,
         g: &str,
         delivery: bool,
-        inspect_reactions: bool,
+        intake: bool,
     ) -> Result<(Screen, BottomEvidence)> {
         let mut f = self.capture(d, g)?;
+        let inspect_reactions = intake && self.read_cursor_mode == "shadow";
+        let mut repainted = false;
         let active = self.read_cursor_mode == "active";
         let mut rounds = 0;
         let mut timeouts = 0;
@@ -504,6 +507,14 @@ impl NativeNavigation {
                 rounds += 1;
                 wait(350);
                 let mut next = self.capture(d, g)?;
+                if intake {
+                    next = repaint::refresh(next, &mut repainted, |bad| {
+                        self.beat();
+                        d.window.request_repaint(&bad.frame).map_err(viewport)?;
+                        wait(160);
+                        self.capture(d, g)
+                    })?;
+                }
                 let same_window = f.frame.window == next.frame.window;
                 same = same_window && f.same(&next);
                 stable = same

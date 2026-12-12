@@ -266,6 +266,63 @@ pub fn view(
     Ok((new, first))
 }
 
+// A badge can arrive before the new image, or the last pass may have
+// missed the bottom bubbles. Resolve only a saved, identical raw screen.
+const SAME_BADGE: &str = "角标已到，画面仍为上次已读内容，保留未读等待刷新";
+
+fn checked_reread(db: &Connection, r: &Request<'_>) -> Result<Option<usize>> {
+    let Some(old) = r.saved["cursor_state"]["observations"].as_array() else {
+        return Ok(None);
+    };
+    let Some(last) = old.iter().rfind(|m| m["side"] != "center") else {
+        return Ok(None);
+    };
+    let now = state::observations(&sequence::records(r.latest), r.at, 0);
+    let same = |a: &Value, b: &Value| {
+        ["side", "kind", "sender", "fingerprint", "text", "y", "cut", "sender_cut"]
+            .iter().all(|&k| a[k] == b[k])
+            && (a["clock"] == b["clock"] || b["side"] != "center" && b["clock"].is_null())
+    };
+    let complete = now.len() >= old.len()
+        && old.iter().rev().zip(now.iter().rev()).all(|(a, b)| same(a, b));
+    let mut prior = old.iter();
+    let subset = now.len() < old.len()
+        && last["y"].as_i64().is_some_and(|y| y > 0)
+        && now.iter().rfind(|m| m["side"] != "center").is_some_and(|m| same(last, m))
+        && now.iter().all(|b| prior.any(|a| same(a, b)));
+    if complete || subset {
+        // Avoid stale/first-read slicing the last already stored student out
+        // of its context. Give a delayed paint one normal viewport retry.
+        let key = unconfirmed_key(r.group);
+        let prior = ledger::kv(db, &key)?.unwrap_or(Value::Null);
+        if r.group_state["last_error"] != SAME_BADGE
+            || prior["signature"] != r.signature || prior["expected"] != r.expected
+            || !prior["last"].as_f64().is_some_and(|t| (r.epoch - t).abs() <= LAPSED)
+        {
+            put(db, &key, &json!({
+                "signature": r.signature, "expected": r.expected, "last": r.epoch,
+            }))?;
+            return Err(Error::Viewport(SAME_BADGE.into()));
+        }
+        return Ok(Some(now.len()));
+    }
+    // When the same question really was repeated, only its previous copy
+    // at the exact old vertical position can own the confirmed suffix.
+    if let Some(start) = sequence::unread_start(r.latest, r.expected)
+        && let Some(i) = now[..start].iter().rposition(|m| m["side"] != "center")
+        && last["kind"] == "text" && !s(last, "fingerprint").is_empty()
+        && last["cut"] == false && last["sender_cut"] == false
+        && (last["side"] == "right" || !s(last, "sender").is_empty())
+        && same(last, &now[i])
+        && let Some(y) = last["y"].as_i64().filter(|&y| y > 0)
+        && now[i + 1..].iter().all(|m| m["y"].as_i64().is_some_and(|n| n > y))
+        && now[..i].iter().all(|m| m["y"].as_i64().is_some_and(|n| n < y))
+    {
+        return Ok(Some(i + 1));
+    }
+    Ok(None)
+}
+
 fn select_view(
     db: &mut Connection,
     r: &Request<'_>,
@@ -294,10 +351,19 @@ fn select_view(
         return Err(Error::Viewport("最新位置未确认，保留已读位置".into()));
     }
     let reactions = h.reactions().filter(|_| configured == "shadow" && r.bottom.confirmed);
-    if screen_tail.is_some() && !r.signature.is_empty() && saved["signature"] == r.signature
-        && (reactions.is_none() || r.expected == 0)
-    {
-        return Ok((vec![], false));
+    let same_screen = screen_tail.is_some() && !r.signature.is_empty()
+        && saved["signature"] == r.signature;
+    if same_screen {
+        if r.expected == 0 {
+            return Ok((vec![], false));
+        }
+        // Legacy reads provide stable scroll evidence but never measure gap.
+        // This matches a saved screen, without claiming a confirmed bottom.
+        if (r.bottom.confirmed || configured == "legacy" && r.bottom.stable && !r.bottom.jump)
+            && let Some(start) = checked_reread(db, r)?
+        {
+            return Ok((r.latest[start..].to_vec(), false));
+        }
     }
     let empty = json!({});
     let state = state::from_legacy(if screen_tail.is_some() { saved } else { &empty }, &tail);
@@ -437,7 +503,7 @@ fn select_view(
         }
         // A fallback match on a new copy of the old question and reaction
         // cannot overrule the unread count or a conflicting timestamp.
-        if reactions.is_some() && let Some(i) = anchor {
+        if (reactions.is_some() || same_screen && r.expected > 0) && let Some(i) = anchor {
             let conflict = screen_tail.is_some() && state["boundary_time"].is_string()
                 && observations(&all[..=i], &times, r.at).last().is_some_and(|row| {
                     row["clock"].is_string() && row["clock"] != state["boundary_time"]
@@ -490,7 +556,9 @@ fn select_view(
             let k = s(&decision, "kind");
             let boundary = decision["boundary"].as_u64().map(|i| i as usize);
             if active {
-                anchor = boundary;
+                anchor = boundary.filter(|&i| {
+                    !same_screen || sequence::counted(&all[i + 1..]) >= r.expected
+                });
                 veto |= decision["vetoes"]
                     .as_array()
                     .into_iter()

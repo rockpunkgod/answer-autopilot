@@ -2377,6 +2377,182 @@ mod paging {
     }
 
     #[test]
+    fn fs_read_079_recheck_same_frame_before_stale_fallback_or_duplicate_tail() {
+        use answer_autopilot::cursor::{reader_data, reader_roles::TeacherMemory};
+        struct NoMedia;
+        impl reader_data::Material for NoMedia {
+            fn photo(
+                &mut self,
+                _: &rusqlite::Connection,
+                _: usize,
+            ) -> Result<(String, Option<String>)> {
+                panic!("text only")
+            }
+            fn save_thumb(&mut self, _: usize, _: i64) {
+                panic!("text only")
+            }
+            fn teacher_ack(&mut self, _: &str) -> Option<bool> {
+                panic!("no model")
+            }
+        }
+        for mode in ["shadow", "active", "legacy"] {
+            for case in ["clock", "partial", "growing", "repeated", "stale", "retried"] {
+                let seen = if matches!(case, "stale" | "partial" | "clock") {
+                    "2026-01-01T08:00:00+09:00"
+                } else {
+                    "2026-01-01T11:59:59+09:00"
+                };
+                let at = "2026-01-01T12:00:00+09:00";
+                let (dir, mut store) = fixture(&[], &[], seen);
+                let db = store.connection_mut();
+                let mut st = Settings::load(dir.path());
+                st.values["read_cursor_mode"] = json!(mode);
+                st.values["local_intent_enabled"] = json!(false);
+                let rows = |who: &str, body: &str, y: i32| {
+                    let mut row = message("left", who, body);
+                    row.bounds = [20, y, 310, y + 36];
+                    row
+                };
+                let a = "合成阅读练习第一题如何定位原句";
+                let b = "合成阅读练习第二题为什么选这个选项";
+                let mut old = vec![rows("甲", a, 100), rows("乙", b, 180)];
+                if matches!(case, "stale" | "partial" | "clock") {
+                    old.insert(0, message("center", "", "08:00"));
+                }
+                for m in &old {
+                    db.execute("INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,seen_at) VALUES(?,?,?,'text',?,?,?,?)",rusqlite::params![GROUP,m.side,m.sender,m.fingerprint,m.text,if m.side=="left" {"student"}else{"system"},seen]).unwrap();
+                }
+                reader_data::save_boundary(
+                    db,
+                    GROUP,
+                    &old.iter().map(ChatMessage::record).collect::<Vec<_>>(),
+                    seen,
+                    "frame",
+                    false,
+                )
+                .unwrap();
+                let saved: Value = serde_json::from_str(
+                    &db.query_row(
+                        "SELECT value FROM kv WHERE key=?",
+                        [format!("read_boundary:{GROUP}")],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let mut pages = Pages {
+                    older: vec![],
+                    shift: None,
+                    asked: 0,
+                    archive: CaseRecorder::open(dir.path()).unwrap(),
+                    reactions: None,
+                };
+                let again = case == "repeated";
+                let latest = wrap(
+                    if again {
+                        vec![old[1].clone(), rows("甲", a, 260), rows("乙", b, 340)]
+                    } else if case == "partial" {
+                        vec![old[0].clone(), old[2].clone()]
+                    } else if case == "clock" {
+                        old[1..].to_vec()
+                    } else {
+                        old
+                    },
+                    0,
+                );
+                let state = json!({"initialized":1,"error_count":if case=="retried"{2}else{0}});
+                let request = Request {
+                    st: &st,
+                    group: GROUP,
+                    latest: &latest,
+                    at,
+                    epoch: utc(at).timestamp() as f64,
+                    expected: if again { 2 } else { 1 },
+                    signature: "frame",
+                    bottom: BottomEvidence {
+                        confirmed: mode != "legacy",
+                        stable: true,
+                        jump: false,
+                        gap: (mode != "legacy").then_some(22),
+                        rounds: 1,
+                    },
+                    saved: &saved,
+                    previous: 0,
+                    group_state: &state,
+                };
+                let mut changes = Changes::default();
+                let initial = view(db, &request, &mut pages, &mut changes);
+                assert_eq!(initial.is_err(), !again, "{mode}/{case}");
+                let (new, first) = match initial {
+                    Err(answer_autopilot::cursor::delivery::Error::Viewport(reason)) if !again => {
+                        let retry = json!({"initialized":1,"error_count":0,"last_error":reason});
+                        let growing = case == "growing";
+                        if growing {
+                            assert!(matches!(
+                                view(
+                                    db,
+                                    &Request {
+                                        group_state: &retry,
+                                        expected: 2,
+                                        epoch: request.epoch + 10.,
+                                        ..request
+                                    },
+                                    &mut pages,
+                                    &mut changes
+                                ),
+                                Err(answer_autopilot::cursor::delivery::Error::Viewport(_))
+                            ));
+                        }
+                        view(
+                            db,
+                            &Request {
+                                group_state: &retry,
+                                expected: if growing { 2 } else { 1 },
+                                epoch: request.epoch + if growing { 30. } else { 10. },
+                                ..request
+                            },
+                            &mut pages,
+                            &mut changes,
+                        )
+                        .unwrap()
+                    }
+                    result => result.unwrap_or_else(|e| panic!("{mode}/{case}: {e:?}")),
+                };
+                let batch = new.iter().map(|row| row.record()).collect::<Vec<_>>();
+                reader_data::ingest(
+                    db,
+                    &mut TeacherMemory::default(),
+                    &st,
+                    GROUP,
+                    &batch,
+                    first,
+                    at,
+                    utc(at).timestamp() as f64,
+                    &mut NoMedia,
+                    &mut changes,
+                )
+                .unwrap();
+                let mut query=db.prepare("SELECT sender,text FROM messages WHERE group_name=? AND role='student' ORDER BY id").unwrap();
+                let inserted = query
+                    .query_map([GROUP], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                let mut wanted = vec![
+                    ("甲".to_string(), a.to_string()),
+                    ("乙".to_string(), b.to_string()),
+                ];
+                if again {
+                    wanted.extend_from_within(..);
+                }
+                assert_eq!(inserted, wanted, "{mode}/{case}");
+            }
+        }
+    }
+
+    #[test]
     fn fs_read_070_scroll_stop_and_animated_fallback_cannot_clear_unread() {
         use answer_autopilot::cursor::{controls::Rect, reader_data::save_boundary};
         let at = "2026-01-01T00:50:00+09:00";
@@ -2455,6 +2631,30 @@ mod paging {
             .unwrap();
         request.saved = &old;
         request.expected = 2;
+        // The old pass missed the bottom two messages on this exact image.
+        // A still frame may have lost the previous animation proof. Neither
+        // the in-memory nor the persisted signature can dismiss the badge.
+        let mut recovered = history.clone();
+        recovered.extend([
+            message("left", "乙", "漏掉的第一条合成问题"),
+            message("left", "乙", "漏掉的第二条合成问题"),
+        ]);
+        let recovered = wrap(recovered, 0);
+        request.latest = &recovered;
+        request.signature = "old";
+        for proof in [None, Some(pair)] {
+            pages.reactions = proof;
+            let (rows, first) = view(
+                store.connection_mut(),
+                &request,
+                &mut pages,
+                &mut Changes::default(),
+            )
+            .unwrap();
+            assert!(!first);
+            assert_eq!(rows.iter().map(|m| m.slot).collect::<Vec<_>>(), [7, 8]);
+        }
+        request.signature = "";
         let mut repeated = history.clone();
         repeated[6].text = "谢谢\n00".into();
         repeated[6].fingerprint = text_key(&repeated[6].text);

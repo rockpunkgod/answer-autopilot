@@ -1,5 +1,5 @@
 use super::*;
-use crate::cursor::{chat, layout, sidebar};
+use crate::cursor::{chat, layout, navigation::reactions::ReactionView, sidebar, wecom::Frame};
 use blake2::{Blake2b, Digest, digest::consts::U16};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -25,6 +25,7 @@ struct Task {
 #[derive(Default)]
 pub(super) struct Schedule {
     pub current: String,
+    pub(super) animation: Option<ReactionView>,
     tasks: BTreeMap<String, Task>,
     sent_at: HashMap<String, f64>,
     last_scan: f64,
@@ -220,6 +221,7 @@ pub fn record_read(
 }
 impl Reader {
     pub fn mark_sent(&mut self, g: &str) {
+        self.scheduling.animation = None;
         self.scheduling.current = g.into();
         self.scheduling.sent_at.insert(g.into(), epoch());
     }
@@ -234,7 +236,14 @@ impl Reader {
                 if task.notice == Notice::FirstUnread && task.release == 0. {
                     return;
                 }
-                (task, if urgent { Notice::Urgent } else { Notice::Ordinary })
+                (
+                    task,
+                    if urgent {
+                        Notice::Urgent
+                    } else {
+                        Notice::Ordinary
+                    },
+                )
             }
         };
         if task.note.is_empty() || notice == Notice::Urgent && task.notice != Notice::Urgent {
@@ -304,6 +313,7 @@ impl Reader {
     }
 
     pub(super) fn set_read_view(&mut self, g: &str, signature: Option<String>) {
+        self.scheduling.animation = None;
         if let Some(sig) = signature {
             self.last_view.insert(g.to_owned(), sig);
         } else {
@@ -371,6 +381,47 @@ impl Reader {
         }
     }
 
+    pub(super) fn same_read(&self, group: &str, signature: &str, unread: usize) -> bool {
+        unread == 0
+            && self
+                .last_view
+                .get(group)
+                .is_some_and(|last| last == signature)
+    }
+
+    fn scan_view(
+        &mut self,
+        frame: &Frame,
+        layout: crate::cursor::controls::Layout,
+        animation_allowed: bool,
+        backing_off: bool,
+        previous_scan: f64,
+        when: f64,
+    ) {
+        let g = self.scheduling.current.clone();
+        let Ok(im) = chat::frame_crop(&frame.pixels, layout.chat) else {
+            self.scheduling.animation = None;
+            return;
+        };
+        // The sidebar was already processed. Only suppress the extra wakeup
+        // from this view, leaving pending notices and polling deadlines intact.
+        if animation_allowed
+            && !backing_off
+            && !self.scheduling.badges.contains_key(&g)
+            && when - self.scheduling.sent_at.get(&g).copied().unwrap_or(0.) >= 10.
+            && self
+                .scheduling
+                .animation
+                .as_ref()
+                .is_some_and(|view| view.unchanged_or_animated(&g, frame, layout, &im))
+        {
+            return;
+        }
+        self.scheduling.animation = None;
+        let sig = format!("{:x}", Blake2b::<U16>::digest(im.as_raw()));
+        self.observe_view(&g, sig, backing_off, previous_scan, when);
+    }
+
     pub fn scan(
         &mut self,
         db: &mut Connection,
@@ -409,23 +460,27 @@ impl Reader {
             .filter(|g| crate::duty::group_on(st, g) && configured.contains(s(g, "name")))
             .map(|g| s(g, "name").to_owned())
             .collect::<Vec<_>>();
-        if let Ok(mut ocr) = d.ocr.lock()
+        let sidebar_checked = if let Ok(mut ocr) = d.ocr.lock()
             && let Ok(counts) = sidebar::badge_counts(&f.pixels, l.sidebar, &groups, &mut ocr)
         {
             self.observe_badges(db, counts, &backing_off, when)?;
-        }
-        let g = self.scheduling.current.clone();
-        if groups.contains(&g)
-            && let Ok(im) = chat::frame_crop(&f.pixels, l.chat)
-        {
-            let sig = format!("{:x}", Blake2b::<U16>::digest(im.as_raw()));
-            self.observe_view(
-                &g,
-                sig,
+            true
+        } else {
+            false
+        };
+        let g = &self.scheduling.current;
+        if groups.contains(g) {
+            self.scan_view(
+                &f,
+                l,
+                sidebar_checked
+                    && st.values["read_cursor_mode"].as_str().unwrap_or("shadow") == "shadow",
                 backing_off.contains(g.as_str()),
                 previous_scan,
                 when,
             );
+        } else {
+            self.scheduling.animation = None;
         }
         Ok(())
     }
@@ -669,6 +724,82 @@ mod tests {
         let jobs = reader.ready(db, st, when).unwrap();
         select_job(&jobs, &Default::default(), &Default::default())
             == Some(("read:fixture".into(), false))
+    }
+
+    #[test]
+    fn fs_read_078_animation_keeps_badges_deadlines_and_new_questions() {
+        let (_dir, mut store, mut st, mut reader) = fixture();
+        let db = store.connection_mut();
+        st.values["poll_seconds"] = json!(120);
+        record_read(db, GROUP, None, START, "fixture").unwrap();
+        start_read(&mut reader, START);
+        reader
+            .scheduling
+            .tasks
+            .get_mut("read:fixture")
+            .unwrap()
+            .release = START + 120.;
+        let (read, mut scan) = ReactionView::sample();
+        let sig = read.signature();
+        reader.scheduling.current = GROUP.into();
+        reader.set_read_view(GROUP, Some(sig.clone()));
+        reader.scheduling.animation = ReactionView::from_read(GROUP, &read);
+        for i in 1..=30 {
+            let when = START + 4. * f64::from(i);
+            let frame = if i % 2 == 0 { &read.frame } else { &scan };
+            reader.scan_view(frame, read.layout, true, false, when - 4., when);
+            assert_eq!(dispatched(&mut reader, db, &st, when), i == 30);
+        }
+        assert!(reader.same_read(GROUP, &sig, 0));
+        assert!(!reader.same_read(GROUP, &sig, 1));
+        assert_eq!(reader.last_view[GROUP], sig);
+        start_read(&mut reader, START + 120.);
+        reader
+            .scheduling
+            .tasks
+            .get_mut("read:fixture")
+            .unwrap()
+            .release = START + 240.;
+        reader
+            .observe_badges(
+                db,
+                BTreeMap::from([(GROUP.into(), Some(1))]),
+                &BTreeSet::new(),
+                START + 132.,
+            )
+            .unwrap();
+        reader.scan_view(&scan, read.layout, true, false, START + 128., START + 132.);
+        assert!(dispatched(&mut reader, db, &st, START + 132.));
+        assert_eq!(
+            ledger::kv(db, "unread:fixture").unwrap().unwrap()["count"],
+            1
+        );
+        start_read(&mut reader, START + 132.);
+        reader.scheduling.badges.clear();
+        reader.scheduling.animation = ReactionView::from_read(GROUP, &read);
+        reader.notify(GROUP, "unread", true, START + 143.);
+        reader.scan_view(&scan, read.layout, true, false, START + 140., START + 144.);
+        assert!(dispatched(&mut reader, db, &st, START + 144.));
+        start_read(&mut reader, START + 144.);
+        // No badge. A new student question changes a pixel below the pair.
+        let line = ((read.layout.chat.bottom as usize - 1) * scan.pixels.width + 79) * 3;
+        scan.pixels.rgb[line] ^= 1;
+        reader.scan_view(&scan, read.layout, true, false, START + 152., START + 156.);
+        assert!(dispatched(&mut reader, db, &st, START + 156.));
+        assert!(reader.scheduling.animation.is_none());
+        assert_eq!(reader.last_view[GROUP], sig);
+        reader.scheduling.animation = ReactionView::from_read(GROUP, &read);
+        scan.pixels.rgb[line] ^= 1;
+        start_read(&mut reader, START + 156.);
+        reader.scan_view(&scan, read.layout, false, false, START + 164., START + 168.);
+        assert!(dispatched(&mut reader, db, &st, START + 168.));
+        assert!(reader.scheduling.animation.is_none());
+        reader.scheduling.animation = ReactionView::from_read(GROUP, &read);
+        reader.mark_sent(GROUP);
+        assert!(reader.scheduling.animation.is_none());
+        reader.scheduling.animation = ReactionView::from_read(GROUP, &read);
+        reader.set_read_view(GROUP, None);
+        assert!(reader.scheduling.animation.is_none());
     }
 
     #[test]
