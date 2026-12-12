@@ -2129,6 +2129,16 @@
       "historical_ref": "AA-099，合成工单、卷页和整批规划回复"
     },
     {
+      "case_id": "FS-TICKET-068",
+      "domain": "ticket",
+      "title": "学生明确题数，阅读计划少一页时用卷面行和原选冲突交叉核对",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::counted::tests::fs_ticket_068_counted_reading_requires_independent_row_evidence",
+      "historical_ref": "AA-103，合成多页阅读、缺项与歧义反例"
+    },
+    {
       "case_id": "FS-INFRA-020",
       "domain": "infrastructure",
       "title": "聊天区不足设置下限时告警并限频，恢复记录信息",
@@ -2233,6 +2243,16 @@
       "suite": "regression_vision_text",
       "test_name": "fs_vision_039_reading_question_continues_on_next_photo",
       "historical_ref": "AA-101：合成题面验证跨图续项、漏读题干、部分缺页、换卷和题型隔离。"
+    },
+    {
+      "case_id": "FS-VISION-040",
+      "domain": "vision_text",
+      "title": "触边红笔需横过阅读题答题区并延伸至印刷题号，排除桌面、宽带和邻行",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "localized_print::margin::tests::fs_vision_040_only_a_stroke_reaching_the_printed_row_counts",
+      "historical_ref": "AA-103，合成阅读题行与页边笔迹"
     }
   ]
 }

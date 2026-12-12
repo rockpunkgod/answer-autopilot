@@ -14,6 +14,7 @@ use std::{
 };
 
 mod circled;
+mod margin;
 mod table;
 
 static START: LazyLock<Regex> =

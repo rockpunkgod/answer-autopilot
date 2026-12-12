@@ -15,6 +15,7 @@ use answer_vision::{
 };
 
 const REVIEW: &str = include_str!("../../resources/batch_plan_review.txt");
+mod counted;
 pub mod passage_pages;
 mod remaining;
 fn own(p: &Value) -> &str {
@@ -406,7 +407,7 @@ impl Planner<'_> {
         }
         if !current_photos.is_empty()
             && !truthy(&read["writing"])
-            && let Some(engine) = ocr
+            && let Some(engine) = ocr.as_deref_mut()
         {
             let w = parts
                 .iter()
@@ -756,7 +757,24 @@ impl Planner<'_> {
             sources = associate(&selected(&tasks));
             v["coverage"] = json!([]);
         }
-        if pointed || clarifying {
+        let mut recovered_margin = false;
+        if !batch(scope)
+            && !pointed
+            && !clarifying
+            && !truthy(resend)
+            && pointer_source.is_none()
+            && kind == "阅读理解"
+            && let Some(engine) = ocr
+            && let Some(extra) = counted::missing(q, &tasks, &current_photos, |page| {
+                let path = std::path::Path::new(page["image_path"].as_str()?);
+                let check = answer_vision::localized_print::Recheck::open(engine, path).ok()?;
+                Some(check.marked_reading_margins())
+            })
+        {
+            tasks.push(extra);
+            recovered_margin = true;
+        }
+        if pointed || clarifying || recovered_margin {
             target = named_targets(&tasks)?;
             if target.is_empty() && clarifying {
                 target = "题号待确认".into();
@@ -783,12 +801,15 @@ impl Planner<'_> {
             && !pages_complete
             && context_missing(q, truthy(&v["context_missing"]));
         let needs = makeup
+            || recovered_margin
             || pointed
             || clarifying
             || matches!(q["intent"]["category"].as_u64(), Some(1..=6))
             || v.get("needs_answer").is_none_or(truthy);
         let reason = if makeup {
             "接着补讲原单尚未交付的题".to_owned()
+        } else if recovered_margin {
+            "按学生所问数量和各页题号旁的笔迹补齐阅读任务".to_owned()
         } else if clarifying {
             "照片上有多道题，请学生补充所指题号".to_owned()
         } else if review_ungraded_batch {
