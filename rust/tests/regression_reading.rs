@@ -2010,7 +2010,8 @@ mod paging {
         let db = store.connection_mut();
         db.execute("INSERT INTO messages(group_name,side,sender,kind,text,fingerprint,quote,role,seen_at) VALUES(?,'left',?,'text',?,?,?,'student',?)",
                 rusqlite::params![GROUP,source.sender,source.text,source.fingerprint,source.extra["quote"].to_string(),at]).unwrap();
-        reader_data::save_boundary(db, GROUP, std::slice::from_ref(&msg), at, "old", false).unwrap();
+        reader_data::save_boundary(db, GROUP, std::slice::from_ref(&msg), at, "old", false)
+            .unwrap();
         let key = format!("read_boundary:{GROUP}");
         let saved = store.get(&key).unwrap().unwrap();
         let state = state::from_legacy(&saved, &[]);
@@ -2262,6 +2263,55 @@ mod paging {
         check_stale_replies(&["stalled-shifted"]);
     }
 
+    #[test]
+    fn fs_read_124_open_chat_appends_without_a_badge_do_not_displace_the_first_student() {
+        check_stale_replies(&["stalled-append", "stalled-append-page"]);
+    }
+
+    #[test]
+    fn fs_read_127_mixed_batch_recovers_after_one_ocr_change_or_a_named_recall() {
+        check_stale_replies(&["stalled-append-ocr", "stalled-append-recall"]);
+    }
+
+    #[test]
+    fn fs_read_125_repeated_historical_pair_does_not_override_the_pending_batch() {
+        check_stale_replies(&["stalled-anchor"]);
+    }
+
+    #[test]
+    fn fs_read_126_new_batch_does_not_inherit_the_previous_mixed_timeout() {
+        for (last, expected) in [(2, 1), (1, 3)] {
+            let (dir, mut store) = fixture(
+                &[("center", "12:00"), ("right", STORED)],
+                &[],
+                "2025-12-31T12:00:00+09:00",
+            );
+            let now = utc("2026-01-01T00:50:00+09:00").timestamp();
+            let key = format!("unconfirmed_reads:{GROUP}");
+            store
+                .put(
+                    &key,
+                    &json!({
+                        "since":now-800,"last":now-90,"searched":true,"reads":9,
+                        "mixed":{"last_id":last,"expected":3,"warned":true}
+                    }),
+                )
+                .unwrap();
+            let view = vec![
+                message("center", "", "昨天 10:00"),
+                message("left", "旧学生", "第一个旧问题"),
+                message("left", "旧学生", "第二个旧问题"),
+                message("left", "旧学生", "第三个旧问题"),
+            ];
+            let (err, asked) = attempt_at(&dir, &mut store, view, false, 0, expected).unwrap_err();
+            assert!(err.to_string().contains("最新位置未确认"));
+            assert_eq!(asked, 0);
+            let waiting = store.get(&key).unwrap().unwrap();
+            assert_eq!(waiting["reads"], 1);
+            assert!(waiting.get("mixed").is_none());
+        }
+    }
+
     fn check_stale_replies(cases: &[&str]) {
         use answer_autopilot::cursor::{reader_data, reader_roles::TeacherMemory};
         struct Captures(Vec<usize>);
@@ -2287,6 +2337,16 @@ mod paging {
         for &case in cases {
             let (dir, mut store) = fixture(&[("right", STORED)], &[], "2025-12-31T12:00:00+09:00");
             let db = store.connection_mut();
+            let repeated = ["这个例句的主语在哪里呢", "为什么这里要用现在分词呢"];
+            if case == "stalled-anchor" {
+                for words in repeated {
+                    db.execute(
+                        "INSERT INTO messages(group_name,side,sender,kind,text,fingerprint,role,seen_at)
+                         VALUES(?, 'left', '学生丙', 'text', ?, ?, 'student', '2025-12-31T12:00:00+09:00')",
+                        rusqlite::params![GROUP, words, text_key(words)],
+                    ).unwrap();
+                }
+            }
             let mut st = Settings::load(dir.path());
             st.values["staff_names"] = json!(["合成助教"]);
             st.values["test_mode"] = json!(false);
@@ -2354,7 +2414,8 @@ mod paging {
                 },
             );
             if case.ends_with("quote") {
-                reply.extra = json!({"quote":{"sender":"学生甲","text":"请讲解这道题的第二处错误"}});
+                reply.extra =
+                    json!({"quote":{"sender":"学生甲","text":"请讲解这道题的第二处错误"}});
             }
             fresh.push(reply);
             if case.starts_with("clock-") {
@@ -2418,7 +2479,7 @@ mod paging {
             if case == "self" {
                 fresh.push(message("right", "", "以前已经发过的独立讲解"));
             }
-            if case == "stalled-shifted" {
+            if case.starts_with("stalled-") {
                 fresh.truncate(3);
             }
             let expected = if case == "no-count" {
@@ -2433,8 +2494,16 @@ mod paging {
                 messages.push(message("center", "", "0:46"));
             }
             messages.extend(fresh);
+            let initial_len = messages.len();
+            if case.starts_with("stalled-append") {
+                messages.push(message("left", "学生丙", "能不能讲一下新题"));
+            } else if case == "stalled-anchor" {
+                messages.extend(repeated.map(|words| message("left", "学生丙", words)));
+            }
             let split = if case == "reply" || case == "photo" {
                 13
+            } else if case == "stalled-append-page" {
+                3
             } else {
                 0
             };
@@ -2449,10 +2518,23 @@ mod paging {
                 let y = 50 + i as i32 * 66;
                 m.bounds = [15, y, 416, y + 50];
             }
+            let initial = wrap(messages[..initial_len].to_vec(), 0);
+            let replacement = match case {
+                "stalled-append-ocr" => Some(message("left", "学生乙", "请讲解这道题的第ニ处错误")),
+                "stalled-append-recall" => Some(message("center", "", "学生乙撤回了一条消息")),
+                _ => None,
+            };
+            if let Some(mut m) = replacement {
+                m.bounds = messages[2].bounds;
+                messages[2] = m;
+            }
             if split > 0 {
                 let distance = split as i32 * 66;
                 pages.shift = Some(distance);
-                pages.older.push(wrap(messages[..split + 3].to_vec(), 1));
+                let overlap = if case == "stalled-append-page" { 2 } else { 3 };
+                pages
+                    .older
+                    .push(wrap(messages[..split + overlap].to_vec(), 1));
                 for m in &mut messages[split..] {
                     m.bounds[1] -= distance;
                     m.bounds[3] -= distance;
@@ -2504,6 +2586,7 @@ mod paging {
                     attempt.at = &tick;
                     attempt.epoch = utc(&tick).timestamp() as f64;
                     attempt.bottom.confirmed = false;
+                    attempt.latest = &initial;
                     if delta == 960 && case == "stalled-shifted" {
                         attempt.latest = &older;
                     }
@@ -2532,9 +2615,17 @@ mod paging {
                 }
             }
             let mut changes = Changes::default();
-            let (new, first) = view(db, &make_request(expected), &mut pages, &mut changes)
+            let badge = if case == "stalled-anchor" {
+                expected + 2
+            } else {
+                expected
+            };
+            let (new, first) = view(db, &make_request(badge), &mut pages, &mut changes)
                 .unwrap_or_else(|e| panic!("{case}: {e:?}"));
             assert!(first, "{case}");
+            if case == "stalled-append-page" {
+                assert_eq!(pages.asked, 1);
+            }
             let rows = new.iter().map(|m| m.record()).collect::<Vec<_>>();
             let mut photos = Captures(vec![]);
             let mut memory = TeacherMemory::default();
@@ -2668,10 +2759,20 @@ mod paging {
                     assert_eq!(active[0]["student"], "学生甲");
                     assert_eq!(active[0]["ack_state"], "SENT");
                 }
-                "quote" | "reverse-quote" | "partial-quote" => {
+                "quote"
+                | "reverse-quote"
+                | "partial-quote"
+                | "stalled-anchor"
+                | "stalled-append"
+                | "stalled-append-page"
+                | "stalled-append-ocr" => {
                     assert_eq!(active.len(), 2);
                     assert_eq!(active[0]["student"], "学生乙");
                     assert_eq!(active[1]["student"], "学生丙");
+                }
+                "stalled-append-recall" => {
+                    assert_eq!(active.len(), 1);
+                    assert_eq!(active[0]["student"], "学生丙");
                 }
                 "ack" | "again" | "fallback" | "configured" | "compact-ack" | "compact-long"
                 | "notice" | "timeline" | "clock-event" | "clock-notice" | "clock-other" => {

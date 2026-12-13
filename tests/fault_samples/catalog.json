@@ -3323,6 +3323,56 @@
       "historical_ref": "AA-149，超时一次告警，换画面不清未读，只接回未答学生"
     },
     {
+      "case_id": "FS-READ-124",
+      "domain": "reading",
+      "title": "打开群聊后无新角标的追加不能挤掉最早提问",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_124_open_chat_appends_without_a_badge_do_not_displace_the_first_student",
+      "historical_ref": "AA-149，包含首题在前一屏的情况"
+    },
+    {
+      "case_id": "FS-READ-125",
+      "domain": "reading",
+      "title": "等待期间重复出现历史两句话，不能用它们清掉新批",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_125_repeated_historical_pair_does_not_override_the_pending_batch",
+      "historical_ref": "AA-149，从确认的起点只恢复两位待答学生"
+    },
+    {
+      "case_id": "FS-READ-126",
+      "domain": "reading",
+      "title": "新批次不继承上一批的超时次数和是否已翻页",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_126_new_batch_does_not_inherit_the_previous_mixed_timeout",
+      "historical_ref": "AA-149，未读数下降或持久读位改变都从首次等待开始"
+    },
+    {
+      "case_id": "FS-READ-127",
+      "domain": "reading",
+      "title": "同一学生一处识别变化或明确撤回可以完成混合批次恢复",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_127_mixed_batch_recovers_after_one_ocr_change_or_a_named_recall",
+      "historical_ref": "AA-149，未撤回的继续建单，撤回的跳过"
+    },
+    {
+      "case_id": "FS-READ-128",
+      "domain": "reading",
+      "title": "允许一次读字变化时仍要求同人同引文和唯一可定位的起点",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::sequence::fs_read_128_mixed_prefix_needs_one_author_and_quote_compatible_alignment",
+      "historical_ref": "AA-149，姓名、引用、非唯一位置反例与无原文保存"
+    },
+    {
       "case_id": "FS-INFRA-038",
       "domain": "infrastructure",
       "title": "工作进程存活时核对本次启动后读群与企微缺窗证据",

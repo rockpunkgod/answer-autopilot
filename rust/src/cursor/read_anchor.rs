@@ -382,6 +382,8 @@ pub struct Changes {
     pub reloaded: Vec<(i64, String)>,
     // Exact, counted suffix of a completed stale read. Never persisted or reused.
     pub(crate) confirmed_unread: Option<std::ops::Range<usize>>,
+    // An earlier unconfirmed read independently established this exact prefix.
+    pub(crate) resumed_mixed: bool,
     // The saved screen tail has no database IDs. A positional recall there must be
     // corroborated against the durable tail before it can change a ticket.
     recall_without_id: bool,

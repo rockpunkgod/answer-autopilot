@@ -26,7 +26,12 @@ pub fn first_boundary(
     at: &str,
     changes: &mut Changes,
 ) -> usize {
-    for (i, _) in history
+    // An independently re-matched pending prefix outranks a repeated historical
+    // pair inside it. Ordinary reconstructed counts still defer to real anchors.
+    let resumed = changes.resumed_mixed
+        && changes.confirmed_unread.as_ref().is_some_and(|r| r.end == view.len());
+    let search = if resumed { &[][..] } else { history };
+    for (i, _) in search
         .iter()
         .enumerate()
         .filter(|(_, r)| r["side"] != "center")

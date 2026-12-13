@@ -52,6 +52,7 @@ fn wait_mixed<T>(
     last: i64,
     waiting: &Value,
     warned: bool,
+    prefix: &Value,
 ) -> Result<T> {
     let overdue = waiting["reads"].as_u64().unwrap_or(0) >= 3
         && waiting["since"].as_f64()
@@ -59,7 +60,7 @@ fn wait_mixed<T>(
     if overdue && !warned {
         notice(db, r.group, None, r.at, "WARN", MIXED)?;
     }
-    let mixed = json!({"last_id":last, "expected":r.expected, "warned":warned || overdue});
+    let mixed = json!({"last_id":last, "expected":r.expected, "warned":warned || overdue, "prefix":prefix});
     retry_unconfirmed(db, r.group, waiting, r.epoch, true, Some(mixed))
 }
 
@@ -132,7 +133,7 @@ fn fresh(
     r: &Request<'_>,
     h: &mut impl History,
     burst: bool,
-    extend: bool,
+    prefix: &[Value],
     pool: Option<Vec<Bubble>>,
 ) -> Result<Vec<Bubble>> {
     let g = r.group;
@@ -169,7 +170,7 @@ fn fresh(
         .is_some_and(|m| batch.student(m) && m.kind == "image")
         && (r.expected == 0 || r.expected >= sequence::counted(latest));
     let clip = if check { h.clip()? } else { None };
-    let extend = extend && pool.is_none();
+    let extend = pool.is_none();
     let mut all = pool.unwrap_or_else(|| latest.to_vec());
     let mut recovered = None;
     if let Some(clip) = &clip
@@ -180,7 +181,8 @@ fn fresh(
     }
     let mut seek = clip.is_some() && recovered.is_none();
     let mut satisfied = batch.enough(&all, &all);
-    if extend && (seek || !satisfied || batch.start(&all)?.1) {
+    let mut count = sequence::mixed_count(&all, prefix, r.expected);
+    if extend && (seek || !satisfied || count.is_none() || batch.start(&all)?.1) {
         let mut prior = latest.to_vec();
         let limit = if r.expected > 0 {
             (r.st.values["history_recovery_pages"]
@@ -216,7 +218,7 @@ fn fresh(
                 });
             let Some(joined) = connected else {
                 let counted = sequence::counted(&all);
-                if r.expected > counted {
+                if r.expected > counted || count.is_none() {
                     if cases::claim_gap_report(db, g, r.epoch)
                         && let Some(rec) = h.cases()
                     {
@@ -256,12 +258,14 @@ fn fresh(
             all = joined;
             prior = older.rows;
             satisfied = satisfied || batch.enough(&all, &prior);
-            if satisfied && !seek && !batch.start(&all)?.1 {
+            count = sequence::mixed_count(&all, prefix, r.expected);
+            if satisfied && count.is_some() && !seek && !batch.start(&all)?.1 {
                 break;
             }
         }
         h.restore()?;
     }
+    batch.expected = count.ok_or_else(|| Error::Viewport(GAP.into()))?;
     batch.finish(all, recovered)
 }
 fn observations(all: &[Bubble], times: &[String], at: &str) -> Vec<Value> {
@@ -284,6 +288,7 @@ pub fn view(
     changes: &mut read_anchor::Changes,
 ) -> Result<(Vec<Bubble>, bool)> {
     changes.confirmed_unread = None;
+    changes.resumed_mixed = false;
     let result = select_view(db, r, h, changes);
     if matches!(&result, Err(Error::Viewport(msg)) if msg == UNCONFIRMED)
         && cases::claim_unconfirmed_report(db, r.group, r.epoch)
@@ -404,7 +409,12 @@ fn select_view(
     // batch into an ordinary timeout. Its identity survives client restarts,
     // while only recent reads on a monotone timeline count toward the budget.
     let prior = ledger::kv(db, &unconfirmed_key(g))?.unwrap_or(Value::Null);
-    let waiting = if prior["last"].as_f64().is_some_and(|t| {
+    let batch = &prior["mixed"];
+    // Unread counts for an opened batch never shrink (see note_unread).
+    // A smaller count or a new durable tail belongs to a different batch.
+    let pending = configured == "shadow" && last > 0 && batch["last_id"] == last
+        && batch["expected"].as_u64().is_some_and(|n| n > 0 && n <= r.expected as u64);
+    let waiting = if (batch.is_null() || pending) && prior["last"].as_f64().is_some_and(|t| {
         (0.0..=LAPSED).contains(&(r.epoch - t))
             && prior["since"].as_f64().is_none_or(|since| since <= t)
     }) {
@@ -412,13 +422,23 @@ fn select_view(
     } else {
         &Value::Null
     };
-    let batch = &prior["mixed"];
-    // Unread counts for an opened batch never shrink (see note_unread).
-    // A smaller count or a new durable tail belongs to a different batch.
-    let pending = configured == "shadow" && last > 0 && batch["last_id"] == last
-        && batch["expected"].as_u64().is_some_and(|n| n > 0 && n <= r.expected as u64);
-    if pending && !r.bottom.confirmed {
-        return wait_mixed(db, r, last, waiting, batch["warned"] == true);
+    if pending {
+        let prefix = &batch["prefix"];
+        if !r.bottom.confirmed {
+            return wait_mixed(db, r, last, waiting, batch["warned"] == true, prefix);
+        }
+        // This batch was already identified during stale recovery. Confirm its
+        // start again before trusting any repeated messages later in the view.
+        if let Some(keys) = prefix.as_array().filter(|keys| !keys.is_empty()) {
+            let rows = fresh(db, r, h, false, keys, None)?;
+            let count = sequence::mixed_count(&rows, keys, r.expected)
+                .ok_or_else(|| Error::Viewport(GAP.into()))?;
+            if let Some(start) = sequence::unread_start(&rows, count) {
+                changes.confirmed_unread = Some(start..rows.len());
+                changes.resumed_mixed = true;
+            }
+            return Ok((rows, true));
+        }
     }
     let reactions = h.reactions().filter(|_| configured == "shadow" && r.bottom.confirmed);
     let same_screen = screen_tail.is_some() && !r.signature.is_empty()
@@ -512,7 +532,7 @@ fn select_view(
         if initialized && (truthy(saved) || !tail.is_empty()) {
             record!("first_read", "no_usable_tail", false)
         }
-        return Ok((fresh(db, r, h, false, true, None)?, true));
+        return Ok((fresh(db, r, h, false, &[], None)?, true));
     }
     loop {
         if pages > 0 {
@@ -605,7 +625,7 @@ fn select_view(
         }
         if anchor.is_none() && !initialized && !active {
             h.restore()?;
-            return Ok((fresh(db, r, h, false, true, None)?, true));
+            return Ok((fresh(db, r, h, false, &[], None)?, true));
         }
         let old_first = !active
             && (date
@@ -657,7 +677,7 @@ fn select_view(
                             r,
                             h,
                             true,
-                            pages == 0,
+                            &[],
                             (pages > 0).then_some(if r.expected > 0 { unread_pool } else { all }),
                         )?;
                         if initialized && r.bottom.confirmed {
@@ -737,7 +757,7 @@ fn select_view(
                 r,
                 h,
                 !date,
-                true,
+                &[],
                 (date && pages > 0).then_some(unread_pool),
             )?;
             if !date && initialized
@@ -750,7 +770,8 @@ fn select_view(
                         db, r.st, g, &sequence::records(&rows), &tail_all, start, r.at,
                     )?
                 {
-                    return wait_mixed(db, r, last, waiting, false);
+                    let prefix = sequence::mixed_prefix(&rows[start..]);
+                    return wait_mixed(db, r, last, waiting, false, &prefix);
                 }
             }
             // The alert says the read went on from this screen, so only once it has.
@@ -847,7 +868,7 @@ fn select_view(
         if gap {
             return Err(Error::Viewport(GAP.into()));
         }
-        let rows = fresh(db, r, h, false, true, Some(unread_pool))?;
+        let rows = fresh(db, r, h, false, &[], Some(unread_pool))?;
         if overdue {
             alert(db)?;
         }

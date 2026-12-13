@@ -334,6 +334,76 @@ pub(super) fn unread_start(view: &[Bubble], count: usize) -> Option<usize> {
         .nth(count.checked_sub(1)?)
         .map(|(i, _)| i)
 }
+// A chat left open while waiting for bottom confirmation can gain messages
+// without a new badge. Keep a short sequence of opaque keys, never message bodies.
+fn incoming_keys(rows: &[Bubble]) -> impl Iterator<Item = Value> + '_ {
+    use blake2::{Blake2b, Digest, digest::consts::U16};
+    let hash = |s: &str| format!("{:x}", Blake2b::<U16>::digest(s.as_bytes()));
+    rows.iter()
+        .filter(|m| !m.retained_conflict && incoming(m))
+        .map(move |m| {
+            let recall = (m.side == "center")
+                .then(|| read_anchor::recall(&m.text))
+                .flatten();
+            let who = recall
+                .as_ref()
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| norm_name(m.name()));
+            let mut key = json!({"sender":hash(&who), "kind":m.kind, "body":hash(&m.fingerprint)});
+            if recall.is_some() {
+                key["recall"] = true.into();
+            }
+            if m.fingerprint.contains('|') {
+                crate::cursor::read_quote::remember(&m.record(), &mut key);
+            }
+            key
+        })
+}
+
+pub(super) fn mixed_prefix(rows: &[Bubble]) -> Value {
+    json!(incoming_keys(rows).take(4).collect::<Vec<_>>())
+}
+
+// Only one OCR difference or named recall, corroborated by at least two
+// unchanged rows. Another author or quoted source cannot use this fallback.
+fn compatible_prefix(part: &[Value], prefix: &[Value]) -> bool {
+    if prefix.len() < 3 {
+        return false;
+    }
+    let mut changed = part.iter().zip(prefix).filter(|(v, p)| v != p);
+    let Some((now, old)) = changed.next() else {
+        return true;
+    };
+    changed.next().is_none()
+        && now["sender"] == old["sender"]
+        && (now["recall"] == true
+            || old["recall"] != true
+                && now["kind"] == old["kind"]
+                && now["quote_key"] == old["quote_key"])
+}
+
+// Prefer an exact match. A weaker match must be unique. A missing prefix
+// asks the caller to look one page further, even if the badge already fits.
+pub(super) fn mixed_count(rows: &[Bubble], prefix: &[Value], expected: usize) -> Option<usize> {
+    if prefix.is_empty() {
+        return Some(expected);
+    }
+    let keys = incoming_keys(rows).collect::<Vec<_>>();
+    let last = keys.len().checked_sub(expected)?;
+    let mut candidates = keys.windows(prefix.len()).take(last + 1);
+    let start = candidates
+        .clone()
+        .rposition(|part| part == prefix)
+        .or_else(|| {
+            let mut hits = candidates
+                .by_ref()
+                .enumerate()
+                .filter(|(_, part)| compatible_prefix(part, prefix));
+            let (i, _) = hits.next()?;
+            hits.next().is_none().then_some(i)
+        })?;
+    Some(keys.len() - start)
+}
 fn translated(a: &Bubble, b: &Bubble, shift: Option<i32>) -> bool {
     shift.is_some_and(|s| {
         s >= 0
@@ -888,6 +958,41 @@ impl Batch<'_> {
         }
         Ok(kept)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fs_read_128_mixed_prefix_needs_one_author_and_quote_compatible_alignment() {
+    let row = |sender: &str, text: &str, n: u32| ChatMessage {
+        side: "left",
+        sender: sender.to_string(),
+        kind: "text",
+        text: text.to_string(),
+        bounds: [10, 30, 60, 45],
+        thumb: None,
+        cut: false,
+        sender_cut: false,
+        fingerprint: format!("{text}|同一句合成引用前缀"),
+        extra: json!({"quote":{"sender":"合成教师","text":format!("同一句合成引用前缀第{n}空")}}),
+    };
+    let group = |name: &str, body: &str, n| {
+        vec![
+            row(name, body, n),
+            row("甲", "第二个问题", 4),
+            row("助教", "第二个问题的讲解", 4),
+        ]
+    };
+    let prefix = mixed_prefix(&wrap(group("乙", "第一个问题", 1), 0));
+    assert!(!prefix.to_string().contains("合成引用"));
+    let prefix = prefix.as_array().unwrap();
+    let count = |v| mixed_count(&wrap(v, 0), prefix, 3);
+    assert_eq!(count(group("乙", "第一个问题", 1)), Some(3));
+    assert_eq!(count(group("乙", "第一个问題", 1)), Some(3));
+    assert_eq!(count(group("丙", "第一个问题", 1)), None);
+    assert_eq!(count(group("乙", "第一个问题", 3)), None);
+    let mut ambiguous = group("乙", "第一个问題", 1);
+    ambiguous.extend(ambiguous.clone());
+    assert_eq!(count(ambiguous), None);
 }
 
 #[cfg(test)]
