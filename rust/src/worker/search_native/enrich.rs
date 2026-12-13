@@ -697,6 +697,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fs_ticket_108_verified_syntax_never_requests_objective_search_or_erase() {
+        let (q, mut plan) = crate::worker::marking::local_sentence::tests::example();
+        assert!(wanted(&q, items(&plan["tasks"])).is_none());
+        plan["tasks"][0]["type"] = "阅读理解".into();
+        assert_eq!(wanted(&q, items(&plan["tasks"])), Some(BTreeSet::from([1])));
+    }
+
+    #[test]
     fn fs_vision_061_only_independent_complete_choice_replaces_erase() {
         use crate::worker::marking::local_choice::SHEET;
         let mut c = provider::projection::structure(SHEET);

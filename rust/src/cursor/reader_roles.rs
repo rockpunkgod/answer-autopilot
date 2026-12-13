@@ -457,16 +457,24 @@ pub fn waiting(db: &Connection, g: &str) -> Result<Vec<Value>> {
 pub(super) fn pending_blank_ack(db: &Connection, g: &str, observed: &str) -> Result<bool> {
     let pending = rows(
         db,
-        "SELECT q.student, json_extract(k.value,'$.text') AS body FROM questions q
-         JOIN kv k ON k.key='delivery_pending:'||q.id WHERE q.group_name=? AND q.ack_state='DUE'
+        &format!("SELECT q.student,k.value {}
          AND json_extract(k.value,'$.kind')='ack' AND json_extract(k.value,'$.phase')='submitting'",
+         super::ack_claim::pending_in_group(super::ack_claim::Candidates::Bare)),
         [g],
     )?;
-    Ok(pending.iter().any(|p| {
-        let student = s(p, "student");
-        super::fingerprint::is_blank_sender(student)
-            && super::receipts::exact_addressed_ack(s(p, "body"), student, observed)
-    }))
+    for p in pending {
+        let student = s(&p, "student");
+        if super::fingerprint::is_blank_sender(student) {
+            let intent = ledger::decode(s(&p, "value"))?;
+            let body = s(&intent, "text");
+            if super::receipts::exact_addressed_ack(body, student, observed)
+                && !delivery::recorded_ack(db, g, student, body, &intent)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 pub fn ack_copy(db: &Connection, g: &str, settings: &Settings, fp: &str) -> Result<bool> {
     let ack = settings.values["ack_text"].as_str().unwrap_or_default();

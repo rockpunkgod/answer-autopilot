@@ -8,7 +8,7 @@ use super::{
 };
 use crate::segments;
 mod ack_readback;
-pub(super) use ack_readback::remember as remember_ack_readback;
+pub(super) use ack_readback::{recorded as recorded_ack, remember as remember_ack_readback};
 use chrono::{Local, SecondsFormat, TimeZone};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -217,7 +217,7 @@ fn recorded_evidence(
         found = ui.find_sent(group, body, db)?.receipt;
     }
     let recorded = found != Some(true)
-        && (ack_readback::recorded(db, row, body, pending)?
+        && (recorded_ack(db, group, s(row, "student"), body, pending)?
             || reader_recorded(db, group, body, pending)?);
     let result = journal::settle(db, q, pending, found, recorded, ui.now())?;
     let index = pending["index"].as_i64().unwrap_or(0) + 1;

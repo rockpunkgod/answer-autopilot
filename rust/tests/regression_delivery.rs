@@ -2006,6 +2006,334 @@ fn fs_read_143_manual_received_and_please_wait_does_not_cancel_the_answer() {
 }
 
 #[test]
+fn fs_delivery_057_obsolete_skipped_ack_cannot_hide_a_later_teacher_reply() {
+    const BLANK: &str = "wx-blank-00000000000000000000000000000001";
+    for (first, next, observed) in [
+        (BLANK, "另一位同学", "收到"),
+        (DASH_STUDENT, ONE_STUDENT, ONE_ACK),
+    ] {
+        for (status, age, expected) in [
+            ("SKIPPED", 86400., "SENT"),
+            ("HUMAN", 86400., "SENT"),
+            ("SKIPPED", 10., "DUE"),
+            ("READY", 86400., "DUE"),
+        ] {
+            let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+            let (old, now) = ack_checkpoint_for(&mut store, &[], 0, first);
+            let key = format!("delivery_pending:{old}");
+            let mut pending = store.get(&key).unwrap().unwrap();
+            pending["at"] = json!(now - age);
+            pending.as_object_mut().unwrap().remove("reader_after_id");
+            store.put(&key, &pending).unwrap();
+            store
+                .connection()
+                .execute(
+                    "UPDATE questions SET status=? WHERE id=?",
+                    params![status, old],
+                )
+                .unwrap();
+            earlier_ack_read(&store, Some("2026-01-10T10:10:12+09:00"));
+            let current = seed_answered(&store, ACK_GROUP, next, "READY", "DUE", "");
+            store
+                .connection()
+                .execute(
+                    "UPDATE questions SET created_at=?,updated_at=? WHERE id=?",
+                    params![ACK_START, now, current],
+                )
+                .unwrap();
+            read_ack(
+                &mut store, ACK_GROUP, "10:10", observed, false, false, false,
+            );
+            assert_eq!(
+                ack_state(&store, current),
+                expected,
+                "{status} {age} {observed}"
+            );
+            assert_eq!(ack_state(&store, old), "DUE");
+            assert_eq!(store.get(&key).unwrap(), Some(pending));
+        }
+    }
+}
+
+#[test]
+fn fs_delivery_058_skipped_copy_does_not_block_a_new_anchored_ack() {
+    use answer_autopilot::cursor::{fingerprint::text_key, receipts};
+    for (old_age, created, confirmed) in [
+        (Some(86400.), ACK_START, true),
+        (Some(600.), ACK_START, false),
+        (Some(30.), ACK_START, false),
+        (None, ACK_START, false),
+        (Some(86400.), "unknown", false),
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        earlier_ack_read(&store, Some("2026-01-10T10:10:12+09:00"));
+        let mut view = vec![
+            json!({"side":"right","kind":"text","fingerprint":"knownparagraph","text":"known paragraph"}),
+            json!({"side":"left","kind":"text","sender":"甲乙","fingerprint":"samequestion","text":"same question"}),
+        ];
+        let prior = seed_answered(&store, ACK_GROUP, ACK_STUDENT, "SKIPPED", "DUE", "");
+        let (current, now) = ack_checkpoint_with(&mut store, &view, 2);
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET created_at=?,updated_at=? WHERE id=?",
+                params![created, now, current],
+            )
+            .unwrap();
+        let body = format!("＠{ACK_STUDENT} 收到");
+        let key = format!("delivery_pending:{prior}");
+        let old =
+            json!({"kind":"ack","phase":"submitting","at":old_age.map(|age|now-age),"text":body});
+        store.put(&key, &old).unwrap();
+        view[1]["sender"] = "丙丁".into();
+        view.push(json!({"side":"right","kind":"text","text":body,"fingerprint":text_key(&body)}));
+        let mut screen = one_receipt_page(view);
+        let result =
+            receipts::find_sent(store.connection(), ACK_GROUP, &mut screen, &body, 12).unwrap();
+        assert_eq!(
+            result.receipt,
+            confirmed.then_some(true),
+            "{old_age:?} {created}"
+        );
+        assert_eq!(store.get(&key).unwrap(), Some(old));
+    }
+}
+
+fn earlier_ack_read(store: &Store, last: Option<&str>) {
+    store
+        .connection()
+        .execute(
+            "INSERT OR REPLACE INTO groups(name,last_ok_at) VALUES(?,?)",
+            params![ACK_GROUP, last],
+        )
+        .unwrap();
+}
+
+#[test]
+fn fs_delivery_059_a_delayed_skip_requires_a_completed_read_and_the_right_recipient() {
+    let before = Some("2026-01-10T10:10:12+09:00");
+    for (skip_age, last_read, expected) in [
+        (700., before, "SENT"),
+        (600., before, "DUE"),
+        (60., before, "DUE"),
+        (700., Some("2026-01-10T10:08:33+09:00"), "DUE"),
+        (700., None, "DUE"),
+        (700., Some("unreadable"), "DUE"),
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (old, now) = ack_checkpoint_for(&mut store, &[], 0, DASH_STUDENT);
+        let key = format!("delivery_pending:{old}");
+        let mut pending = store.get(&key).unwrap().unwrap();
+        pending["at"] = json!(now - 86400.);
+        pending.as_object_mut().unwrap().remove("reader_after_id");
+        store.put(&key, &pending).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET status='SKIPPED',updated_at=? WHERE id=?",
+                params![now - skip_age, old],
+            )
+            .unwrap();
+        earlier_ack_read(&store, last_read);
+        let unrelated = seed_answered(&store, ACK_GROUP, "路人甲", "READY", "PENDING", "");
+        let current = seed_answered(&store, ACK_GROUP, ONE_STUDENT, "READY", "DUE", "");
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET created_at='2026-01-09T10:20:03+09:00' WHERE id=?",
+                [unrelated],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET created_at=?,updated_at=? WHERE id=?",
+                params![ACK_START, now, current],
+            )
+            .unwrap();
+        read_ack(&mut store, ACK_GROUP, "10:10", ONE_ACK, false, false, false);
+        assert_eq!(
+            ack_state(&store, current),
+            expected,
+            "{skip_age} {last_read:?}"
+        );
+        assert_eq!(ack_state(&store, unrelated), "PENDING");
+        assert_eq!(store.get(&key).unwrap(), Some(pending));
+    }
+}
+
+#[test]
+fn fs_delivery_060_skipped_submitting_ack_does_not_close_a_lookalike_before_send() {
+    use answer_autopilot::cursor::fingerprint::text_key;
+    for state in [
+        "same",
+        "clipped",
+        "recorded",
+        "legacy",
+        "separate",
+        "recorded separate",
+        "prepared",
+        "expired",
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (a, b, at, mut tail) = dash_case(&mut store);
+        let key = format!("delivery_pending:{a}");
+        if state.starts_with("recorded") {
+            read_ack(
+                &mut store,
+                ACK_GROUP,
+                "10:10",
+                "＠甲乙丙丁—小同学 收到",
+                false,
+                false,
+                false,
+            );
+        }
+        let mut old = store.get(&key).unwrap().unwrap();
+        assert_eq!(old["reader_ack_id"].is_i64(), state.starts_with("recorded"));
+        if state == "legacy" {
+            old.as_object_mut().unwrap().remove("reader_after_id");
+        }
+        if state == "prepared" {
+            old["phase"] = "prepared".into();
+        }
+        if state == "expired" {
+            old["at"] = json!(at - 86400.);
+            earlier_ack_read(&store, Some("2026-01-10T10:10:12+09:00"));
+        }
+        store.put(&key, &old).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET status='SKIPPED',updated_at=? WHERE id=?",
+                params![old["at"].as_f64(), a],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET created_at=?,updated_at=? WHERE id=?",
+                params![ACK_START, at, b],
+            )
+            .unwrap();
+        if state == "clipped" {
+            tail.clear();
+        }
+        if state.ends_with("separate") {
+            tail.push(json!({"side":"left","kind":"text","fingerprint":"anothermessage"}));
+        }
+        tail.push(json!({"side":"right","kind":"text","fingerprint":text_key(ONE_ACK)}));
+        let mut ui = MockWindow::new(at + 30.);
+        ui.before["tail"] = json!(tail);
+        ui.recovered.push_back(Some(true));
+        let mut settings = cfg();
+        settings.ack_text = ACK_BODY;
+        delivery::send_due(store.connection_mut(), &mut ui, ACK_GROUP, &settings, None).unwrap();
+        assert_eq!(
+            ui.sent_clicks,
+            usize::from(matches!(state, "same" | "clipped" | "recorded" | "legacy")),
+            "{state}"
+        );
+        assert_eq!(ack_state(&store, b), "SENT");
+        assert_eq!(store.get(&key).unwrap(), Some(old));
+    }
+}
+
+#[test]
+fn fs_delivery_061_a_ticket_with_its_own_submission_is_not_a_bare_ack_waiter() {
+    const BLANK: &str = "wx-blank-00000000000000000000000000000001";
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let (old, now) = ack_checkpoint_for(&mut store, &[], 0, BLANK);
+    let key = format!("delivery_pending:{old}");
+    let mut pending = store.get(&key).unwrap().unwrap();
+    pending["at"] = json!(now - 86400.);
+    pending.as_object_mut().unwrap().remove("reader_after_id");
+    store.put(&key, &pending).unwrap();
+    store
+        .connection()
+        .execute(
+            "UPDATE questions SET status='SKIPPED',updated_at=? WHERE id=?",
+            params![now - 86400., old],
+        )
+        .unwrap();
+    earlier_ack_read(&store, Some("2026-01-10T10:10:12+09:00"));
+    let (other, _) = ack_checkpoint_for(&mut store, &[], 0, "路人甲");
+    store
+        .connection()
+        .execute(
+            "UPDATE questions SET created_at='2026-01-09T10:11:30+09:00' WHERE id=?",
+            [other],
+        )
+        .unwrap();
+    let current = seed_answered(&store, ACK_GROUP, "另一位同学", "READY", "DUE", "");
+    store
+        .connection()
+        .execute(
+            "UPDATE questions SET created_at=?,updated_at=? WHERE id=?",
+            params![ACK_START, now, current],
+        )
+        .unwrap();
+    read_ack(&mut store, ACK_GROUP, "10:10", "收到", false, false, false);
+    assert_eq!(ack_state(&store, current), "SENT");
+    assert_eq!(ack_state(&store, other), "DUE");
+    assert_eq!(store.get(&key).unwrap(), Some(pending));
+}
+
+#[test]
+fn fs_delivery_062_only_valid_consumed_blank_proof_releases_a_new_teacher_ack() {
+    const BLANK: &str = "wx-blank-00000000000000000000000000000001";
+    for state in ["valid", "recalled", "wrong text", "wrong group", "quoted"] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let tail = [
+            json!({"side":"left","kind":"text","sender":BLANK,"fingerprint":"syntheticcontext"}),
+            json!({"side":"left","kind":"text","sender":BLANK,"fingerprint":"syntheticquestion"}),
+        ];
+        let (old, now) = ack_checkpoint_for(&mut store, &tail, 2, BLANK);
+        let key = format!("delivery_pending:{old}");
+        read_ack(
+            &mut store,
+            ACK_GROUP,
+            "10:10",
+            "＠ 收到",
+            false,
+            false,
+            false,
+        );
+        let pending = store.get(&key).unwrap().unwrap();
+        let mid = pending["reader_ack_id"].as_i64().unwrap();
+        let db = store.connection();
+        db.execute(
+            "UPDATE questions SET status='SKIPPED',updated_at=? WHERE id=?",
+            params![now, old],
+        )
+        .unwrap();
+        let change = match state {
+            "recalled" => "role='human'",
+            "wrong text" => "text='另外一段'",
+            "wrong group" => "group_name='另一群'",
+            "quoted" => "quote='{}'",
+            _ => "role='self'",
+        };
+        db.execute(&format!("UPDATE messages SET {change} WHERE id=?"), [mid])
+            .unwrap();
+        let current = seed_answered(&store, ACK_GROUP, "另一位同学", "READY", "DUE", "");
+        db.execute(
+            "UPDATE questions SET created_at=?,updated_at=? WHERE id=?",
+            params![ACK_START, now, current],
+        )
+        .unwrap();
+        db.execute("INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,question_id,seen_at) VALUES(?,'left','另一位同学','text','nextquestion','next question','student',?,?)", params![ACK_GROUP,current,ACK_SEEN]).unwrap();
+        read_ack(&mut store, ACK_GROUP, "10:10", "收到", false, false, false);
+        assert_eq!(
+            ack_state(&store, current),
+            if state == "valid" { "SENT" } else { "DUE" },
+            "{state}"
+        );
+        assert_eq!(store.get(&key).unwrap(), Some(pending), "{state}");
+    }
+}
+
+#[test]
 fn fs_delivery_052_one_ack_bubble_cannot_confirm_two_students() {
     use answer_autopilot::cursor::fingerprint::text_key;
     for (extra, dropped) in [(false, 0), (true, 0), (false, 1), (false, 2)] {

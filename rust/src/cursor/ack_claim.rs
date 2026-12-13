@@ -94,6 +94,15 @@ pub(super) fn visual_ack(body: &str, visible: &[Value], end: usize) -> bool {
 // Store a small suffix of the pre-send boundary only on the corresponding
 // confirmed ACK. No new source text, name or image goes into the ledger.
 pub(super) fn anchor(intent: &Value, student: &str) -> Option<Value> {
+    let after = intent["reader_after_id"].as_i64()?;
+    let mut boundary = tail_boundary(intent, student)?;
+    boundary["after"] = after.into();
+    Some(boundary)
+}
+
+// A legacy intent without a reader watermark can veto a lookalike match.
+// It can never prove delivery, or create a confirmed ledger anchor.
+fn tail_boundary(intent: &Value, student: &str) -> Option<Value> {
     let text = intent["text"].as_str()?;
     if intent["kind"] != "ack"
         || intent["phase"] != "submitting"
@@ -104,7 +113,6 @@ pub(super) fn anchor(intent: &Value, student: &str) -> Option<Value> {
     {
         return None;
     }
-    let after = intent["reader_after_id"].as_i64()?;
     let tail = intent["before"]["tail"].as_array()?;
     let take = if text_pair(&tail[tail.len().saturating_sub(2)..]) {
         2
@@ -117,7 +125,7 @@ pub(super) fn anchor(intent: &Value, student: &str) -> Option<Value> {
         .take(take)
         .map(|r| json!([r["side"], r["kind"], r["fingerprint"]]))
         .collect();
-    Some(json!({"after":after,"suffix":suffix}))
+    Some(json!({"suffix":suffix}))
 }
 
 fn owner(db: &Connection, group: &str, recipient: &str, depth: usize) -> Result<Option<Value>> {
@@ -133,26 +141,80 @@ fn owner(db: &Connection, group: &str, recipient: &str, depth: usize) -> Result<
         }))
 }
 
-pub(super) fn reserved(db: &Connection, group: &str, text: &str) -> Result<bool> {
-    let Some(recipient) = counterpart(text) else {
-        return Ok(false);
+// Keep closed submissions intact for retries. Release their claim on a
+// later receipt only after both a completed read and the earliest possible
+// recipient's new ticket have cleared the submission AND the skip window.
+pub(super) enum Candidates {
+    Bare,
+    Lookalike,
+    Submitted,
+}
+
+pub(super) fn pending_in_group(scope: Candidates) -> String {
+    let recipient = match scope {
+        // Match reader_roles::waiting: an ACK already in flight cannot
+        // receive another teacher reply.
+        Candidates::Bare => {
+            "NOT EXISTS(SELECT 1 FROM kv p WHERE p.key='delivery_pending:'||a.id
+                   AND json_extract(p.value,'$.kind')='ack')"
+        }
+        Candidates::Lookalike => "a.student=replace(q.student,'—','一')",
+        // Different blank avatars can submit identical visible receipts.
+        Candidates::Submitted => {
+            "EXISTS(SELECT 1 FROM kv p WHERE p.key='delivery_pending:'||a.id
+                   AND json_extract(p.value,'$.kind')='ack'
+                   AND json_extract(p.value,'$.text')=json_extract(k.value,'$.text'))"
+        }
     };
-    let pending: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM questions q JOIN kv k ON k.key='delivery_pending:'||q.id
-        WHERE q.group_name=?1 AND q.student=?2 AND q.ack_state='DUE'
-        AND json_extract(k.value,'$.kind')='ack' AND json_extract(k.value,'$.phase')='submitting'
-        AND json_extract(k.value,'$.reader_ack_id') IS NULL
-        AND json_extract(k.value,'$.at')>0 AND json_extract(k.value,'$.text') IN (?3,?4))",
+    format!(
+        "FROM questions q JOIN kv k ON k.key='delivery_pending:'||q.id
+         WHERE q.group_name=?1 AND q.ack_state='DUE' AND CASE
+           WHEN q.status NOT IN ('SKIPPED','HUMAN','IGNORED','SENT') THEN 1
+           WHEN json_type(k.value,'$.at') IN ('integer','real')
+             AND json_extract(k.value,'$.at')>0 AND q.updated_at>0 THEN
+             COALESCE(min((SELECT unixepoch(last_ok_at) FROM groups WHERE name=?1),
+                          (SELECT min(coalesce(unixepoch(a.created_at),0)) FROM questions a
+                           WHERE a.group_name=?1 AND {recipient}
+                           AND a.status IN ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT',
+                                            'CLASSIFIED','ANSWERING','ANSWERED')
+                           AND a.ack_state IN ('PENDING','DUE'))),0)
+               <= max(q.updated_at,json_extract(k.value,'$.at'))+{}
+           ELSE 1 END",
+        super::journal::UNKNOWN_TIMEOUT
+    )
+}
+
+fn pending_lookalikes(db: &Connection, group: &str, recipient: &str) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT k.value {} AND q.student=?2
+         AND json_extract(k.value,'$.kind')='ack' AND json_extract(k.value,'$.phase')='submitting'
+         AND json_extract(k.value,'$.at')>0 AND json_extract(k.value,'$.text') IN (?3,?4)",
+        pending_in_group(Candidates::Lookalike)
+    ))?;
+    let mut results = vec![];
+    for value in stmt.query_map(
         rusqlite::params![
             group,
             recipient,
             format!("＠{recipient} 收到"),
             format!("@{recipient} 收到")
         ],
-        |r| r.get(0),
-    )?;
-    if pending {
-        return Ok(true);
+        |row| row.get::<_, String>(0),
+    )? {
+        results.push(ledger::decode(&value?)?);
+    }
+    Ok(results)
+}
+
+pub(super) fn reserved(db: &Connection, group: &str, text: &str) -> Result<bool> {
+    let Some(recipient) = counterpart(text) else {
+        return Ok(false);
+    };
+    for intent in pending_lookalikes(db, group, &recipient)? {
+        let body = intent["text"].as_str().unwrap_or_default();
+        if !super::delivery::recorded_ack(db, group, &recipient, body, &intent)? {
+            return Ok(true);
+        }
     }
     // Intake can lag behind other sends. Check the unconsumed anchor,
     // not just the most recent outgoing paragraph.
@@ -186,21 +248,28 @@ pub(super) fn claimed_tail(
     let Some(recipient) = counterpart(body) else {
         return Ok(false);
     };
-    let Some(entry) = owner(db, group, &recipient, 1)? else {
-        return Ok(false);
-    };
-    let (Some(suffix), Some(rows)) = (
-        entry["ack_anchor"]["suffix"].as_array(),
-        before["tail"].as_array(),
-    ) else {
-        return Ok(false);
+    for intent in pending_lookalikes(db, group, &recipient)? {
+        if let Some(boundary) = tail_boundary(&intent, &recipient)
+            && same_tail(&boundary, body, before)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(owner(db, group, &recipient, 1)?
+        .is_some_and(|entry| same_tail(&entry["ack_anchor"], body, before)))
+}
+
+fn same_tail(boundary: &Value, body: &str, before: &Value) -> bool {
+    let (Some(suffix), Some(rows)) = (boundary["suffix"].as_array(), before["tail"].as_array())
+    else {
+        return false;
     };
     let Some((last, prior)) = rows.split_last() else {
-        return Ok(false);
+        return false;
     };
     // A clipped prefix cannot prove a second independent ACK. A visible
     // intervening bubble does break this suffix and permits a manual reply.
-    Ok(before["version"] == 4
+    before["version"] == 4
         && last["fingerprint"] == text_key(body)
         && !suffix.is_empty()
         && suffix.iter().zip(prior.iter().rev()).all(|(s, r)| {
@@ -208,7 +277,7 @@ pub(super) fn claimed_tail(
                 && s[1] == r["kind"]
                 && s[2].as_str().is_some_and(|f| !f.is_empty())
                 && s[2] == r["fingerprint"]
-        }))
+        })
 }
 
 #[cfg(test)]

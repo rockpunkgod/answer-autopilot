@@ -193,7 +193,13 @@ pub(super) fn action(app: &mut Workbench, body: &Value, rt: &Runtime) -> Result<
             }
         }
         "skip" => {
-            tx.execute("UPDATE questions SET status='SKIPPED' WHERE id=?", [q])?;
+            // A delayed skip can follow an interrupted ACK by hours. Keep
+            // the original journal and start the overlap window from the skip.
+            tx.execute(
+                "UPDATE questions SET status='SKIPPED',
+                 updated_at=CASE WHEN ? THEN ? ELSE updated_at END WHERE id=?",
+                params![pending["kind"] == "ack", now, q],
+            )?;
         }
         "mark_sent" => {
             tx.execute(

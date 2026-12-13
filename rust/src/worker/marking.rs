@@ -8,6 +8,8 @@ use regex::Regex;
 use std::{collections::HashSet, path::Path, sync::LazyLock};
 #[cfg(all(windows, feature = "native-ocr"))]
 pub(crate) mod local_choice;
+#[cfg(all(windows, feature = "native-ocr"))]
+pub(crate) mod local_sentence;
 static EXERCISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"语法填空|完形|七选五|阅读理解|阅读下面").unwrap()
 });

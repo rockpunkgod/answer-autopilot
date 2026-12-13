@@ -278,6 +278,12 @@ fn grading_selection(
     Ok(photos)
 }
 
+enum AfterGrade {
+    Stop,
+    Classify,
+    Sentence(Value),
+}
+
 fn grade(
     store: &Store,
     st: &Settings,
@@ -286,11 +292,11 @@ fn grade(
     pending: bool,
     ocr: &mut PageOcr,
     stages: &mut impl Stages,
-) -> WorkResult<bool> {
+) -> WorkResult<AfterGrade> {
     let db = store.connection();
     let id = qid(row)?;
-    let mut ink = |path: &Path| ink::has_marks(ocr, path, 1600).ok();
     if truthy(&st.values["local_intent_enabled"]) {
+        let mut ink = |path: &Path| ink::has_marks(ocr, path, 1600).ok();
         q["marking_check"] = marking::marking_check(store, st, row, q, &mut ink)?.into();
         if truthy(&st.values["ack_text"])
             && matches!(q["intent"]["category"].as_u64(), Some(1..=6))
@@ -302,12 +308,34 @@ fn grade(
     if pending {
         q["_writing_pending"] = true.into();
     }
-    let photos = if truthy(&st.values["u2_enabled"]) {
-        let scope = writing::images::Scope::for_submission(db, q, &[], false);
-        grading_selection(store, row, q, pending, &scope, &mut ink)?
-    } else {
-        Vec::new()
+    let candidate = match items(&q["image_catalog"]) {
+        [page] if q["id"] == id && q["marking_check"] == false => {
+            marking::local_sentence::request(q, page).map(|ask| (page, ask))
+        }
+        _ => None,
     };
+    let u2 = truthy(&st.values["u2_enabled"]);
+    let mut photos = Vec::new();
+    if u2 || candidate.is_some() {
+        let scope = writing::images::Scope::for_submission(db, q, &[], false);
+        if let Some((page, ask)) = candidate
+            && !scope.protects(page)
+            && let Some(plan) = marking::local_sentence::plan(q, page, ask, ocr)
+        {
+            event(
+                db,
+                &iso(),
+                "INFO",
+                "已在本机核实学生点名的原句，直接按句法问题讲解",
+                row,
+            )?;
+            return Ok(AfterGrade::Sentence(plan));
+        }
+        if u2 {
+            let mut ink = |path: &Path| ink::has_marks(ocr, path, 1600).ok();
+            photos = grading_selection(store, row, q, pending, &scope, &mut ink)?;
+        }
+    }
     if !photos.is_empty() {
         let mut input = q.clone();
         input["image_catalog"] = photos.into();
@@ -356,10 +384,10 @@ fn grade(
                 if db.execute("UPDATE questions SET grading=?,status='READY',next_try_at=?,last_error='U2_RETRY_PENDING' WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",params![grade.to_string(),now()+delay,id,row["updated_at"].as_f64()])?!=0{
                     event(db,&iso(),"WARN",&format!("部分图片尚未识别，{delay} 秒后继续"),row)?;
                 }
-                return Ok(false);
+                return Ok(AfterGrade::Stop);
             }
         }
-        if db.execute("UPDATE questions SET grading=?,last_error=CASE WHEN last_error='U2_RETRY_PENDING' THEN NULL ELSE last_error END WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",params![grade.to_string(),id,row["updated_at"].as_f64()])?==0{return Ok(false)}
+        if db.execute("UPDATE questions SET grading=?,last_error=CASE WHEN last_error='U2_RETRY_PENDING' THEN NULL ELSE last_error END WHERE id=? AND status='CLASSIFYING' AND updated_at IS ?",params![grade.to_string(),id,row["updated_at"].as_f64()])?==0{return Ok(AfterGrade::Stop)}
         event(
             db,
             &iso(),
@@ -391,13 +419,13 @@ fn grade(
             && checked_entire_batch(q)
             && marking::settle(store, st, row, &q["grading"])?
         {
-            return Ok(false);
+            return Ok(AfterGrade::Stop);
         }
     }
     if truthy(&q["marking_check"]) && truthy(&st.values["ack_text"]) {
         ack(store, row)?;
     }
-    Ok(true)
+    Ok(AfterGrade::Classify)
 }
 fn classified(
     store: &Store,
@@ -411,19 +439,23 @@ fn classified(
     let id = qid(row)?;
     let db = store.connection();
     let pending = essay_history::pending_from_history(db, row, q, Local::now())?;
-    if !grade(store, st, row, q, !pending.is_empty(), ocr, stages)? {
-        return Ok(false);
-    }
-    activity(
-        store,
-        row,
-        &format!(
-            "DeepSeek 判断题型、拆讲解任务（{}）",
-            s(&st.values["classify_model"])
-        ),
-    )?;
+    let after = grade(store, st, row, q, !pending.is_empty(), ocr, stages)?;
     let start = now();
-    let mut plan = stages.classify(ocr, q)?;
+    let mut plan = match after {
+        AfterGrade::Stop => return Ok(false),
+        AfterGrade::Sentence(plan) => plan,
+        AfterGrade::Classify => {
+            activity(
+                store,
+                row,
+                &format!(
+                    "DeepSeek 判断题型、拆讲解任务（{}）",
+                    s(&st.values["classify_model"])
+                ),
+            )?;
+            stages.classify(ocr, q)?
+        }
+    };
     if makeup::skip_if_complete(db, row, "CLASSIFYING", &plan)? {
         return Ok(false);
     }

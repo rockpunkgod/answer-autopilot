@@ -4737,6 +4737,119 @@
       "historical_ref": "AA-164 按下及提交两个时点绑定同一核对编号"
     },
     {
+      "case_id": "FS-DELIVERY-057",
+      "domain": "delivery",
+      "title": "已过回读期且已完成读群的跳过单不能占用后来的老师回执",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_057_obsolete_skipped_ack_cannot_hide_a_later_teacher_reply",
+      "historical_ref": "AA-165，同群历史跳过单与新回执重叠的合成回放"
+    },
+    {
+      "case_id": "FS-DELIVERY-058",
+      "domain": "delivery",
+      "title": "旧同名回执不得妨碍新提交依据前序消息回读确认",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_058_skipped_copy_does_not_block_a_new_anchored_ack",
+      "historical_ref": "AA-165，同群历史跳过单与新回执重叠的合成回放"
+    },
+    {
+      "case_id": "FS-DELIVERY-059",
+      "domain": "delivery",
+      "title": "较晚跳过的旧单须在读群和相应收件人均越过保护期后才能解除占位",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_059_a_delayed_skip_requires_a_completed_read_and_the_right_recipient",
+      "historical_ref": "AA-165，同群历史跳过单与新回执重叠的合成回放"
+    },
+    {
+      "case_id": "FS-DELIVERY-060",
+      "domain": "delivery",
+      "title": "已点击但未入账的横杠昵称回执不能同时确认近似昵称同学",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_060_skipped_submitting_ack_does_not_close_a_lookalike_before_send",
+      "historical_ref": "AA-165，同群历史跳过单与新回执重叠的合成回放"
+    },
+    {
+      "case_id": "FS-DELIVERY-061",
+      "domain": "delivery",
+      "title": "老师无称呼的收到只按尚未提交回执的候选工单判断",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_061_a_ticket_with_its_own_submission_is_not_a_bare_ack_waiter",
+      "historical_ref": "AA-165，同群历史跳过单与新回执重叠的合成回放"
+    },
+    {
+      "case_id": "FS-DELIVERY-062",
+      "domain": "delivery",
+      "title": "空昵称已收回执须核对原始消息后才能释放新的独立收到",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_062_only_valid_consumed_blank_proof_releases_a_new_teacher_ack",
+      "historical_ref": "AA-165，同群历史跳过单与新回执重叠的合成回放"
+    },
+    {
+      "case_id": "FS-INFRA-080",
+      "domain": "infrastructure",
+      "title": "工作台跳过未决收到时保留原发送意图并标记实际跳过时间",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_080_skip_timestamps_the_ack_risk_without_overwriting_its_journal",
+      "historical_ref": "AA-165，跳过动作晚于点击的时间保护"
+    },
+    {
+      "case_id": "FS-TICKET-106",
+      "domain": "ticket",
+      "title": "数量短语和同句追问只生成一个句法任务并将原句传给作答",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::marking::local_sentence::tests::fs_ticket_106_named_quantity_and_followup_are_one_grammar_request",
+      "historical_ref": "AA-166，定点句法请求的原句复读和题号歧义"
+    },
+    {
+      "case_id": "FS-TICKET-107",
+      "domain": "ticket",
+      "title": "混合批改、引文、历史材料和图片归属不明时沿用原流程",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::marking::local_sentence::tests::fs_ticket_107_mixed_quoted_or_unbound_questions_keep_the_normal_route",
+      "historical_ref": "AA-166，定点句法请求的原句复读和题号歧义"
+    },
+    {
+      "case_id": "FS-TICKET-108",
+      "domain": "ticket",
+      "title": "已核实的句法任务不进入客观题搜题或擦写",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::tests::fs_ticket_108_verified_syntax_never_requests_objective_search_or_erase",
+      "historical_ref": "AA-166，定点句法请求的原句复读和题号歧义"
+    },
+    {
+      "case_id": "FS-VISION-067",
+      "domain": "vision_text",
+      "title": "重复短语、缩写、残句及谓语分歧不得本机确认",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::marking::local_sentence::tests::fs_vision_067_sentence_anchor_and_predicate_must_be_unique_and_stable",
+      "historical_ref": "AA-166，定点句法请求的原句复读和题号歧义"
+    },
+    {
+      "case_id": "FS-VISION-068",
+      "domain": "vision_text",
+      "title": "被笔迹遮住的列举句尾须经同位置紧框复核",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::marking::local_sentence::tests::fs_vision_068_ink_damaged_list_tail_requires_a_tighter_independent_read",
+      "historical_ref": "AA-166，定点句法请求的原句复读和题号歧义"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

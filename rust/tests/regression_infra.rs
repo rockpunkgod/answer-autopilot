@@ -1728,6 +1728,59 @@ fn fs_infra_044_stale_phone_input_cannot_operate_after_handoff() {
 }
 
 #[test]
+fn fs_infra_080_skip_timestamps_the_ack_risk_without_overwriting_its_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Workbench::open(dir.path(), dir.path()).unwrap();
+    let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let rt = Runtime {
+        moment: "2026-12-01T12:00:00+09:00".parse().unwrap(),
+        pid: 1,
+        started_at: "",
+        worker_alive: true,
+        worker_restarts: 0,
+        health: &Value::Null,
+    };
+    for (id, kind) in [(1, "ack"), (2, "answer"), (3, "")] {
+        store.connection().execute("INSERT INTO questions(id,group_name,student,status,created_at,updated_at,ack_state)
+             VALUES(?,'fixture','甲','READY','2026-12-01T11:00:00+09:00',42,'DUE')",[id]).unwrap();
+        let key = format!("delivery_pending:{id}");
+        let pending =
+            json!({"kind":kind,"phase":"submitting","index":0,"text":"合成内容","at":50.0});
+        if !kind.is_empty() {
+            store.put(&key, &pending).unwrap();
+        }
+        app.post(
+            "/api/question/action",
+            &json!({"id":id,"action":"skip"}),
+            &json!({"id":"local"}),
+            &rt,
+            &mut MockHost,
+        )
+        .unwrap();
+        assert_eq!(
+            store.get(&key).unwrap(),
+            (!kind.is_empty()).then_some(pending)
+        );
+        let changed: f64 = store
+            .connection()
+            .query_row(
+                "SELECT updated_at FROM questions WHERE id=? AND status='SKIPPED'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            changed,
+            if kind == "ack" {
+                rt.moment.timestamp() as f64
+            } else {
+                42.
+            }
+        );
+    }
+}
+
+#[test]
 fn fs_infra_022_retry_during_submission_keeps_receipt_current() {
     use answer_autopilot::cursor::{journal, ledger};
 

@@ -582,13 +582,12 @@ fn find_short_ack(
 ) -> Result<Option<bool>> {
     let pending = crate::store::rows(
         db,
-        "SELECT q.student,k.value FROM questions q JOIN kv k ON k.key='delivery_pending:'||q.id
-         WHERE q.group_name=?1 AND q.ack_state='DUE' AND json_extract(k.value,'$.text')=?2
+        &format!("SELECT q.student,k.value {} AND json_extract(k.value,'$.text')=?2
          AND NOT EXISTS (SELECT 1 FROM questions a LEFT JOIN kv p ON p.key='delivery_pending:'||a.id
              LEFT JOIN kv c ON c.key='delivery_confirmed:'||a.id
              WHERE a.group_name=?1 AND a.status='SENDING'
              AND (p.key IS NOT NULL OR a.student=q.student OR coalesce(a.sent_segments,0)<=0
-                  OR c.value IS NOT CAST(a.sent_segments AS TEXT)))",
+                  OR c.value IS NOT CAST(a.sent_segments AS TEXT)))",super::ack_claim::pending_in_group(super::ack_claim::Candidates::Submitted)),
         [group, body],
     )?;
     let [ticket] = pending.as_slice() else {

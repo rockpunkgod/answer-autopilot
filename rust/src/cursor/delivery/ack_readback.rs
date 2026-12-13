@@ -185,7 +185,10 @@ pub(in crate::cursor) fn remember(
     let Some(seen) = ledger::event_timestamp(seen_at) else {
         return Ok(false);
     };
-    let mut stmt = db.prepare("SELECT q.id,q.student,k.value FROM questions q JOIN kv k ON k.key='delivery_pending:' || q.id WHERE q.group_name=? AND q.ack_state='DUE'")?;
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT q.id,q.student,k.value {}",
+        crate::cursor::ack_claim::pending_in_group(crate::cursor::ack_claim::Candidates::Submitted)
+    ))?;
     let mut candidates = vec![];
     for candidate in stmt.query_map([group], |r| {
         Ok((
@@ -200,6 +203,7 @@ pub(in crate::cursor) fn remember(
         if pending["phase"] != "submitting"
             || pending["kind"] != "ack"
             || !exact_addressed_ack(body, &student, s(row, "text"))
+            || recorded(db, group, &student, body, &pending)?
         {
             continue;
         }
@@ -266,7 +270,13 @@ pub(in crate::cursor) fn remember(
     Ok(false)
 }
 
-pub(super) fn recorded(db: &Connection, row: &Value, body: &str, pending: &Value) -> Result<bool> {
+pub(in crate::cursor) fn recorded(
+    db: &Connection,
+    group: &str,
+    student: &str,
+    body: &str,
+    pending: &Value,
+) -> rusqlite::Result<bool> {
     let Some(id) = pending["reader_ack_id"].as_i64() else {
         return Ok(false);
     };
@@ -280,14 +290,14 @@ pub(super) fn recorded(db: &Connection, row: &Value, body: &str, pending: &Value
     }
     // A recalled or reclassified row cannot confirm a pending receipt.
     let mut st = db.prepare("SELECT text FROM messages WHERE id=? AND group_name=? AND side='right' AND kind='text' AND role='self' AND quote IS NULL")?;
-    let mut observations = st.query(params![id, s(row, "group_name")])?;
+    let mut observations = st.query(params![id, group])?;
     let Some(observed) = observations.next()? else {
         return Ok(false);
     };
     let observed: Option<String> = observed.get(0)?;
     Ok(exact_addressed_ack(
         body,
-        s(row, "student"),
+        student,
         observed.as_deref().unwrap_or_default(),
     ))
 }
