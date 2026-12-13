@@ -1731,7 +1731,7 @@ fn fs_infra_044_stale_phone_input_cannot_operate_after_handoff() {
 fn fs_infra_080_skip_timestamps_the_ack_risk_without_overwriting_its_journal() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = Workbench::open(dir.path(), dir.path()).unwrap();
-    let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
     let rt = Runtime {
         moment: "2026-12-01T12:00:00+09:00".parse().unwrap(),
         pid: 1,
