@@ -1650,7 +1650,10 @@ fn fs_infra_022_retry_during_submission_keeps_receipt_current() {
         store.get("delivery_retry:1").unwrap().unwrap()["retry_at"],
         0
     );
-    assert_eq!(store.get("delivery_pending:1").unwrap(), Some(pending.clone()));
+    assert_eq!(
+        store.get("delivery_pending:1").unwrap(),
+        Some(pending.clone())
+    );
     let db = store.connection_mut();
     let state: String = db
         .query_row("SELECT status FROM questions WHERE id=1", [], |r| r.get(0))

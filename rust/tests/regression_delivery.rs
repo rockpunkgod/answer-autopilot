@@ -82,7 +82,10 @@ impl WindowDelivery for MockWindow {
     }
     fn recover(&mut self, _: &str, _: &str, _: &Value) -> delivery::Result<Option<bool>> {
         if let Some((path, q, next)) = self.replace_on_read.take() {
-            Store::open(&path).unwrap().put(&journal::pending_key(q), &next).unwrap();
+            Store::open(&path)
+                .unwrap()
+                .put(&journal::pending_key(q), &next)
+                .unwrap();
         }
         Ok(self.recovered.pop_front().flatten())
     }
