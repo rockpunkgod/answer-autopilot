@@ -15,7 +15,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-fn selected(q: &Value) -> Vec<&Value> {
+pub(super) mod window;
+
+const PAGE_LIMIT: usize = 12;
+fn selected<'a>(q: &'a Value, previous: &HashMap<i64, &Value>, model: &str) -> Vec<&'a Value> {
     let photos = items(&q["image_catalog"]);
     let current = photos.iter().filter(|p| p["question_id"] == q["id"]);
     let links = items(&q["parts"])
@@ -30,7 +33,42 @@ fn selected(q: &Value) -> Vec<&Value> {
                     .as_i64()
                     .is_some_and(|id| links.contains(&id)))
     });
-    current.chain(earlier).take(12).collect()
+    // Keep the same request quota. A previous success may still need
+    // signature checks, but cannot crowd out a late current page.
+    let mut pages: Vec<_> = current.collect();
+    if pages.len() <= PAGE_LIMIT {
+        pages.extend(earlier.take(PAGE_LIMIT - pages.len()));
+        return pages;
+    }
+
+    let prior = |p: &Value| {
+        p["id"]
+            .as_i64()
+            .and_then(|id| previous.get(&id).copied())
+            .filter(|old| old["question_id"] == q["id"])
+    };
+    pages.sort_by_cached_key(|p| {
+        let Some(old) = prior(p) else { return 0 };
+        if old["source_key"].is_string() {
+            let digest = checked_papers::page_digest(p);
+            if !digest.is_empty()
+                && old["source_key"] != answer_vision::grade_page::source_key(&digest, model)
+            {
+                return 0;
+            }
+        }
+        if old["status"] == "FAILED" && truthy(&old["retryable"]) {
+            1
+        } else {
+            2
+        }
+    });
+    let mut offered = 0;
+    pages.retain(|p| {
+        offered += 1;
+        offered <= PAGE_LIMIT || prior(p).is_some()
+    });
+    pages
 }
 pub fn run(
     ocr: &mut PageOcr,
@@ -75,7 +113,11 @@ pub fn run_with(ocr:&mut PageOcr,q:&Value,enabled:bool,g:&Grader,deadline:Option
     if !enabled {
         return result;
     }
-    let photos = selected(q);
+    let previous: HashMap<_, _> = items(&q["grading"]["images"])
+        .iter()
+        .filter_map(|r| Some((r["message_id"].as_i64()?, r)))
+        .collect();
+    let photos = selected(q, &previous, g.model);
     if photos.is_empty() {
         result["status"] = "NO_IMAGE".into();
         result["note"] = if items(&q["image_catalog"]).is_empty() {
@@ -86,11 +128,8 @@ pub fn run_with(ocr:&mut PageOcr,q:&Value,enabled:bool,g:&Grader,deadline:Option
         .into();
         return result;
     }
-    let previous: HashMap<_, _> = items(&q["grading"]["images"])
-        .iter()
-        .filter_map(|r| Some((r["message_id"].as_i64()?, r)))
-        .collect();
-    let end = deadline.map(|time| Instant::now() + Duration::from_secs_f64((time - now()).max(0.)));
+    let cache_only = Grader { has_key: false, ..*g };
+    let (started, wall) = (Instant::now(), now());
     let index = AtomicUsize::new(0);
     let collect = |ocr: &mut PageOcr| {
         let mut out = Vec::new();
@@ -101,7 +140,17 @@ pub fn run_with(ocr:&mut PageOcr,q:&Value,enabled:bool,g:&Grader,deadline:Option
                 .as_i64()
                 .and_then(|id| previous.get(&id).copied())
                 .unwrap_or(&Value::Null);
-            out.push(g.one(ocr, photo, old, end));
+            let end = deadline.map(|stop| {
+                started + Duration::from_secs_f64((window::for_page(photo, stop) - wall).max(0.))
+            });
+            if let Some(saved) = window::deferred(old, photo, now(), g.model) {
+                out.push(saved);
+                continue;
+            }
+            let grader = if idx < PAGE_LIMIT { g } else { &cache_only };
+            let mut row = grader.one(ocr, photo, old, end);
+            window::mark_retry(&mut row, now());
+            out.push(row);
         }
         out
     };
@@ -138,20 +187,45 @@ pub fn run_with(ocr:&mut PageOcr,q:&Value,enabled:bool,g:&Grader,deadline:Option
     if records.iter().any(|r| truthy(&r["retry_budget_expired"])) {
         result["retry_budget_expired"] = true.into();
     }
-    let retry = records
-        .iter()
-        .filter(|r| has_key && truthy(&r["retryable"]) && !truthy(&r["retry_budget_expired"]))
-        .filter_map(|r| r["attempt"].as_u64())
-        .max();
+    let (retry, expired) = window::fit(&mut records, &photos, deadline, now());
+    if has_key && expired {
+        result["retry_budget_expired"] = true.into();
+    }
     result["images"] = records.into();
     if !has_key && graded == 0 {
         result["status"] = "MISSING_KEY".into();
         result["note"] = "没有配置 U2-Flash Key，已保留各图已有记录".into();
         return result;
     }
-    if let Some(retry) = retry {
-        result["retry_seconds"] = (30_u64 * (1 << retry.min(6))).min(1800).into();
+    if has_key && let Some(delay) = retry {
+        result["retry_seconds"] = delay.into();
     }
     result["note"] = checked_papers::headline(&result).into();
     result
+}
+
+#[test]
+fn fs_ticket_100_late_photo_does_not_lose_its_place_to_completed_pages() {
+    let photos = (1..=14)
+        .map(|id| json!({"id":id,"question_id":41,"image_number":id}))
+        .collect::<Vec<_>>();
+    let q = json!({"id":41,"image_catalog":photos});
+    let first = selected(&q, &HashMap::new(), "old-model");
+    assert_eq!(first.len(), PAGE_LIMIT);
+    let saved = json!({"status":"GRADED","question_id":41});
+    let prev = (1..=12).map(|id| (id, &saved)).collect();
+    let batch = selected(&q, &prev, "old-model");
+    assert_eq!(batch.len(), 14);
+    assert_eq!(batch[0]["id"], 13);
+    assert_eq!(batch[1]["id"], 14);
+    assert!(
+        batch[PAGE_LIMIT..]
+            .iter()
+            .all(|p| p["id"].as_i64().unwrap() <= 12)
+    );
+    let exhausted = json!({"status":"FAILED","retryable":false,"question_id":41});
+    let failures = (1..=12).map(|id| (id, &exhausted)).collect();
+    let retry = selected(&q, &failures, "old-model");
+    assert_eq!(retry[0]["id"], 13);
+    assert_eq!(retry[1]["id"], 14);
 }

@@ -154,7 +154,7 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
             if makeup::skip_if_complete(db, row, "ANSWERING", &plan)? {
                 return Ok(None);
             }
-            let omissions = crate::planning::requests::bind(q, &mut plan);
+            let omissions = crate::planning::classifier::coverage::bind(ocr, q, &mut plan);
             if !items(&plan["tasks"]).is_empty() {
                 let catalog_ids = q["context_plan"]["catalog_ids"].clone();
                 let mut updated = plan["context_plan"].clone();

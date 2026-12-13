@@ -16,6 +16,7 @@ use std::{
 mod correction_marks;
 mod grammar_rows;
 mod pixels;
+pub mod review;
 mod row_marks;
 pub(crate) use pixels::percentile;
 pub use pixels::{Shape, shape};

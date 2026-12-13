@@ -170,6 +170,12 @@ impl NativeNavigation {
             f();
         }
     }
+    // Advance after a real result, never from a timer while lookup/OCR is stuck.
+    pub(super) fn photo_progress(&mut self, text: &str, retained: bool) {
+        if retained || !text.trim().is_empty() {
+            self.beat();
+        }
+    }
     pub fn messages(
         &self,
         d: &DesktopWindow,
@@ -953,4 +959,30 @@ fn fs_read_076_history_progress_drives_the_existing_heartbeat() {
     assert!(nav.history_page::<()>(|_| Ok(None)).unwrap().is_none());
     assert!(nav.history_page::<()>(|_| Err(Error::Navigation("offline".into()))).is_err());
     assert!(time.load(Ordering::Relaxed) - observed.load(Ordering::Relaxed) > 600);
+}
+
+#[test]
+fn fs_read_146_only_completed_photo_materials_advance_the_heartbeat() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut nav = NativeNavigation::new("shadow".into(), PathBuf::new(), 3, None);
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let observed = ticks.clone();
+    nav.heartbeat = Some(Box::new(move || {
+        observed.fetch_add(1, Ordering::Relaxed);
+    }));
+    for i in 1..=120 {
+        nav.photo_progress("  ", false);
+        assert_eq!(ticks.load(Ordering::Relaxed), i - 1);
+        match i % 3 {
+            0 => nav.photo_progress("Recognized", false),
+            1 => nav.photo_progress("", true),
+            _ => nav.photo_progress("Recognized", true),
+        }
+        assert_eq!(ticks.load(Ordering::Relaxed), i);
+    }
+    nav.photo_progress("", false);
+    assert_eq!(ticks.load(Ordering::Relaxed), 120);
 }

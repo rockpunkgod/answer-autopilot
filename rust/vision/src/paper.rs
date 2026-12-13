@@ -214,16 +214,71 @@ pub fn original_text(ocr: &mut PageOcr, path: &std::path::Path) -> PhotoResult<S
     original_text_from_bytes(ocr, &std::fs::read(path)?)
 }
 
-pub fn original_text_from_bytes(ocr: &mut PageOcr, bytes: &[u8]) -> PhotoResult<String> {
+// Keep the measured coordinates alongside the existing text cache. The
+// pixels themselves are never cached. The angle belongs to these exact bytes.
+#[derive(Default)]
+struct Reading {
+    angle: u16,
+    lines: Vec<Row>,
+    text: String,
+}
+type SharedReading = std::sync::Arc<Reading>;
+const ORIGINAL_EDGE: u32 = 2200;
+
+fn original_reading(
+    ocr: &mut PageOcr,
+    bytes: &[u8],
+    capture: Option<&mut Option<RgbImage>>,
+) -> PhotoResult<Option<SharedReading>> {
     use std::sync::LazyLock;
-    static CACHE: LazyLock<ReadCache<String>> = LazyLock::new(ReadCache::default);
-    Ok(CACHE
-        .read(bytes, |raw| {
-            let image = crate::photos::decode(raw)?;
-            let text = photo_text(ocr, &image, 2200)?;
-            Ok((!text.trim().is_empty()).then_some(text))
-        })?
+    static CACHE: LazyLock<ReadCache<SharedReading>> = LazyLock::new(ReadCache::default);
+    CACHE.read(bytes, |raw| {
+        let image = crate::photos::decode(raw)?;
+        let (angle, oriented) = ocr.upright(&image)?;
+        let small = thumbnail(&oriented, ORIGINAL_EDGE);
+        let lines = ocr.page_rows(&small)?;
+        let text = paper_text(&lines, small.width());
+        if let Some(page) = capture {
+            *page = Some(small);
+        }
+        Ok((!text.trim().is_empty()).then(|| std::sync::Arc::new(Reading { angle, lines, text })))
+    })
+}
+
+pub fn original_text_from_bytes(ocr: &mut PageOcr, bytes: &[u8]) -> PhotoResult<String> {
+    Ok(original_reading(ocr, bytes, None)?
+        .map(|v| v.text.clone())
         .unwrap_or_default())
+}
+
+pub(crate) fn with_original_rows<T, F>(
+    ocr: &mut PageOcr,
+    bytes: &[u8],
+    read: F,
+) -> PhotoResult<Option<T>>
+where
+    F: FnOnce(
+        &mut PageOcr,
+        &str,
+        &[Row],
+        &mut dyn FnMut() -> PhotoResult<RgbImage>,
+    ) -> PhotoResult<Option<T>>,
+{
+    let mut image = None;
+    let Some(rows) = original_reading(ocr, bytes, Some(&mut image))? else {
+        return Ok(None);
+    };
+    read(ocr, &rows.text, &rows.lines, &mut || {
+        if let Some(page) = image.take() {
+            return Ok(page);
+        }
+        let decoded = crate::photos::decode(bytes)?;
+        Ok(if rows.angle == 0 {
+            thumbnail(&decoded, ORIGINAL_EDGE)
+        } else {
+            thumbnail(&PageOcr::turn(&decoded, rows.angle), ORIGINAL_EDGE)
+        })
+    })
 }
 
 #[cfg(test)]

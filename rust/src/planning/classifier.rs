@@ -16,6 +16,7 @@ use answer_vision::{
 
 const REVIEW: &str = include_str!("../../resources/batch_plan_review.txt");
 mod counted;
+pub(crate) mod coverage;
 mod margin;
 pub mod passage_pages;
 mod remaining;

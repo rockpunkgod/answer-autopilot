@@ -4491,6 +4491,116 @@
       "historical_ref": "AA-160 选图与提前结案检查使用相同的当前学生图片集合。"
     },
     {
+      "case_id": "FS-TICKET-098",
+      "domain": "ticket",
+      "title": "补图晚于首批时限时仍有独立重试时间，不改整单时钟",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::grade::window::tests::fs_ticket_098_late_page_keeps_its_fixed_retry_window",
+      "historical_ref": "AA-161 补发页使用固定有界窗口，重试保持逐页退避。"
+    },
+    {
+      "case_id": "FS-TICKET-099",
+      "domain": "ticket",
+      "title": "多图失败按实际失败时刻分别退避，慢图与其他重试互不提前或延后",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::grade::window::tests::fs_ticket_099_each_failed_page_wakes_only_at_its_own_backoff",
+      "historical_ref": "AA-161 补发页使用固定有界窗口，重试保持逐页退避。"
+    },
+    {
+      "case_id": "FS-TICKET-100",
+      "domain": "ticket",
+      "title": "已完成和终止页不挤占后补原图的位置",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::grade::fs_ticket_100_late_photo_does_not_lose_its_place_to_completed_pages",
+      "historical_ref": "AA-161 单轮最多十二张外部批改，新增图片优先于可复用记录。"
+    },
+    {
+      "case_id": "FS-TICKET-101",
+      "domain": "ticket",
+      "title": "跨题型的订正和末张未判页在重规划后仍逐页覆盖且不重复",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::coverage::tests::fs_ticket_101_ungraded_last_photo_and_two_corrected_pages_survive_final_plan",
+      "historical_ref": "AA-161 第 744 单同类场景，泛指找错在规划完成后按页核对。"
+    },
+    {
+      "case_id": "FS-TICKET-102",
+      "domain": "ticket",
+      "title": "点名、圈选、限定数量、跳题、引用和作文不扩大范围",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::coverage::tests::fs_ticket_102_only_general_correction_requests_can_widen_scope",
+      "historical_ref": "AA-161 第 744 单同类场景，泛指找错在规划完成后按页核对。"
+    },
+    {
+      "case_id": "FS-TICKET-103",
+      "domain": "ticket",
+      "title": "已核实批改、历史图片及已覆盖的整页任务不重复添加",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::coverage::tests::fs_ticket_103_previous_grades_history_and_full_tasks_keep_their_scope",
+      "historical_ref": "AA-161 第 744 单同类场景，泛指找错在规划完成后按页核对。"
+    },
+    {
+      "case_id": "FS-VISION-064",
+      "domain": "vision_text",
+      "title": "页边选项圈需同一道题的原选划痕，不跨题和跨栏配对",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::review::tests::fs_vision_064_edge_loop_needs_a_struck_answer_on_the_same_stem",
+      "historical_ref": "AA-161 本机仅复核题号，批改与答案保留独立证据。"
+    },
+    {
+      "case_id": "FS-VISION-065",
+      "domain": "vision_text",
+      "title": "语法订正只结合唯一连续题号段和两次词形识别",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::review::tests::fs_vision_065_only_a_unique_number_run_and_two_word_readings_support_a_blank",
+      "historical_ref": "AA-161 本机仅复核题号，批改与答案保留独立证据。"
+    },
+    {
+      "case_id": "FS-VISION-066",
+      "domain": "vision_text",
+      "title": "七选五复核需要有序选项、独立题号、蓝圈和两次一致的红笔字母识别",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::review::tests::fs_vision_066_gap_needs_ordered_bank_pair_of_readings_and_enclosing_blue_loop",
+      "historical_ref": "AA-161 本机仅复核题号，批改与答案保留独立证据。"
+    },
+    {
+      "case_id": "FS-READ-146",
+      "domain": "reading",
+      "title": "多图收取按材料进度更新心跳，不为停滞的查找或识别续时",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::fs_read_146_only_completed_photo_materials_advance_the_heartbeat",
+      "historical_ref": "AA-161 连续取图时原图保留与文字识别之间的进度。"
+    },
+    {
+      "case_id": "FS-TICKET-104",
+      "domain": "ticket",
+      "title": "同图重发优先保留已安排的副本，已核实的同源原图不另加任务",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::coverage::tests::fs_ticket_104_a_reposted_photo_keeps_the_planned_copy_and_reviewed_scope",
+      "historical_ref": "AA-161 复核按原图字节和已选图片去重。"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

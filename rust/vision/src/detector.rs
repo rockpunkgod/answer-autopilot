@@ -488,20 +488,20 @@ impl PageOcr {
         Ok(rows)
     }
 
-    pub fn upright(&mut self, image: &RgbImage) -> PhotoResult<(u16, RgbImage)> {
-        fn turn(p: &RgbImage, angle: u16) -> RgbImage {
-            match angle {
-                90 => imageops::rotate270(p),
-                270 => imageops::rotate90(p),
-                180 => imageops::rotate180(p),
-                _ => p.clone(),
-            }
+    pub(crate) fn turn(p: &RgbImage, angle: u16) -> RgbImage {
+        match angle {
+            90 => imageops::rotate270(p),
+            270 => imageops::rotate90(p),
+            180 => imageops::rotate180(p),
+            _ => p.clone(),
         }
+    }
+    pub fn upright(&mut self, image: &RgbImage) -> PhotoResult<(u16, RgbImage)> {
         let small = crate::photos::thumbnail(image, 1000);
         let (mut selected, mut best) = (0, 0);
         for angle in [0, 90, 270, 180] {
             let score: usize = self
-                .rows(&turn(&small, angle), true, false)?
+                .rows(&Self::turn(&small, angle), true, false)?
                 .iter()
                 .filter(|(b, _, s)| *s > 0.8 && b[2] - b[0] >= b[3] - b[1])
                 .map(|(_, t, _)| t.chars().count())
@@ -511,7 +511,7 @@ impl PageOcr {
                 best = score;
             }
         }
-        Ok((selected, turn(image, selected)))
+        Ok((selected, Self::turn(image, selected)))
     }
 }
 

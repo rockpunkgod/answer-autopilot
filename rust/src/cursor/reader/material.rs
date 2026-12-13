@@ -7,7 +7,7 @@ use std::{
 };
 pub(super) struct NativeMaterial<'a> {
     pub desktop: &'a DesktopWindow,
-    pub nav: &'a NativeNavigation,
+    pub nav: &'a mut NativeNavigation,
     pub g: &'a str,
     pub st: &'a Settings,
     pub source: &'a [Bubble],
@@ -30,6 +30,9 @@ impl reader_data::Material for NativeMaterial<'_> {
             .map(|p| photo_intake::retain_photo(db, self.g, p, &self.st.home))
             .transpose()?
             .flatten();
+        if path.is_some() {
+            self.nav.photo_progress("", true);
+        }
         let mut ocr = self
             .desktop
             .ocr
@@ -51,6 +54,7 @@ impl reader_data::Material for NativeMaterial<'_> {
                 .ok_or_else(|| Error::Navigation("图片缩略图无法读取".into()))?;
             paper::photo_text(&mut ocr, &enlarged, 2200)
         };
+        drop(ocr);
         let text = match result {
             Ok(v) => v,
             Err(e) => {
@@ -68,6 +72,7 @@ impl reader_data::Material for NativeMaterial<'_> {
                 String::new()
             }
         };
+        self.nav.photo_progress(&text, false);
         Ok((text, path.map(|p| p.to_string_lossy().into_owned())))
     }
     fn save_thumb(&mut self, index: usize, id: i64) {

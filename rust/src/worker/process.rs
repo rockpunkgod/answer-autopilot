@@ -323,8 +323,12 @@ fn grade(
             .filter(|v| *v != 0.)
             .or_else(|| event_timestamp_value(&row["created_at"]))
             .unwrap_or(start);
-        let deadline =
-            since + st.values["answer_deadline_minutes"].as_f64().unwrap_or(60.) * 60. * 0.2;
+        let deadline = super::grade::window::annotate(
+            &mut input,
+            since,
+            st.values["answer_deadline_minutes"].as_f64().unwrap_or(60.),
+            row["updated_at"].as_f64().unwrap_or(since),
+        );
         let mut grade = stages.grade(ocr, &input, deadline)?;
         if truthy(&grade["retry_budget_expired"]) {
             event(
@@ -337,7 +341,7 @@ fn grade(
         }
         let delay = grade["retry_seconds"].as_f64().filter(|v| *v != 0.);
         if let Some(delay) = delay {
-            if now() + delay > deadline {
+            if now() + delay >= deadline {
                 event(
                     db,
                     &iso(),
@@ -423,7 +427,7 @@ fn classified(
     if makeup::skip_if_complete(db, row, "CLASSIFYING", &plan)? {
         return Ok(false);
     }
-    let omissions = crate::planning::requests::bind(q, &mut plan);
+    let omissions = crate::planning::classifier::coverage::bind(ocr, q, &mut plan);
     let supplement = store
         .get(&format!("supplement_of:{id}"))?
         .unwrap_or_default();
