@@ -6,7 +6,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
+#[cfg(not(windows))]
+use std::time::SystemTime;
+
+#[cfg(windows)]
+mod writer;
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 const COUNTERS: [&str; 5] = ["prompt", "hit", "miss", "output", "reasoning"];
@@ -74,19 +79,36 @@ fn integer(value: &Value) -> Option<Value> {
 struct MonthlyWriter {
     path: PathBuf,
     file: File,
+    #[cfg(not(windows))]
     created: Option<SystemTime>,
+    #[cfg(windows)]
+    target: Option<writer::Target>,
     len: u64,
     opened: Instant,
 }
 
 impl MonthlyWriter {
     fn current(&self, path: &std::path::Path) -> bool {
-        self.path == path
-            && self.opened.elapsed().as_secs() == 0
-            && self.created.is_some()
-            && path.metadata().is_ok_and(|m| {
+        if self.path != path || self.opened.elapsed().as_secs() != 0 {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            self.target.as_ref().is_some_and(|t| t.current(&self.file, self.len))
+        }
+        #[cfg(not(windows))]
+        {
+            self.created.is_some() && path.metadata().is_ok_and(|m| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if !self.file.metadata().is_ok_and(|f| (m.dev(), m.ino()) == (f.dev(), f.ino())) {
+                        return false;
+                    }
+                }
                 m.len() == self.len && m.created().ok() == self.created
             })
+        }
     }
 }
 
@@ -159,9 +181,12 @@ impl Usage {
                 return;
             };
             *writer = Some(MonthlyWriter {
+                #[cfg(windows)]
+                target: writer::Target::capture(&path, &file, &info),
+                #[cfg(not(windows))]
+                created: info.created().ok(),
                 path,
                 file,
-                created: info.created().ok(),
                 len: info.len(),
                 opened: Instant::now(),
             });

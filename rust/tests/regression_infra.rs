@@ -20,6 +20,132 @@ use serde_json::{Value, json};
 use std::{collections::VecDeque, fs, io};
 
 #[test]
+fn fs_infra_073_usage_writer_tracks_replacements_and_truncation() {
+    use answer_autopilot::usage::Usage;
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("合成用量");
+    fs::create_dir(&folder).unwrap();
+    let usage = Usage::new(&folder);
+    let at = 1_795_950_000.0;
+    let write = |id| {
+        usage
+            .for_question(id)
+            .record_at(at, "fixture", "answer", "", &Default::default(), None)
+    };
+    let ids = || {
+        usage
+            .lines_at(at, at)
+            .iter()
+            .map(|v| v["question_id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    write(1);
+    let path = fs::read_dir(&folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let first = fs::read(&path).unwrap();
+    let archive = path.with_extension("old");
+    fs::rename(&path, &archive).unwrap();
+    fs::write(&path, &first).unwrap();
+    // A replacement can have the same byte count and Windows creation time.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        let created = fs::metadata(&archive).unwrap().created().unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(fs::FileTimes::new().set_created(created))
+            .unwrap();
+        assert_eq!(file.metadata().unwrap().created().unwrap(), created);
+    }
+    write(2);
+    assert_eq!(ids(), [1, 2]);
+    assert_eq!(fs::read(&archive).unwrap(), first);
+    fs::write(&path, []).unwrap();
+    write(3);
+    assert_eq!(ids(), [3]);
+    let another = Usage::new(&folder).for_question(4);
+    another.record_at(at, "fixture", "answer", "", &Default::default(), None);
+    write(5);
+    assert_eq!(ids(), [3, 4, 5]);
+}
+
+#[test]
+fn fs_infra_074_usage_follows_parent_retarget() {
+    use answer_autopilot::usage::Usage;
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    for d in [&a, &b] {
+        fs::create_dir_all(d.join("ledger")).unwrap();
+    }
+    let alias = root.path().join("alias");
+    let link = |dir: &std::path::Path| {
+        #[cfg(windows)]
+        {
+            use std::{os::windows::process::CommandExt, process::Command};
+            let status = Command::new("cmd")
+                .current_dir(root.path())
+                .env("AA_TEST_TARGET", dir)
+                .args(["/D", "/C"])
+                .raw_arg(r#"mklink /J alias "%AA_TEST_TARGET%""#)
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir, &alias).unwrap();
+    };
+    let unlink = || {
+        #[cfg(windows)]
+        fs::remove_dir(&alias).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&alias).unwrap();
+    };
+    link(&a);
+    let usage = Usage::new(alias.join("ledger"));
+    let write = |id| {
+        usage.for_question(id).record_at(
+            1_795_950_000.,
+            "fixture",
+            "answer",
+            "",
+            &Default::default(),
+            None,
+        )
+    };
+    write(1);
+    let old = fs::read_dir(a.join("ledger"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let new = b.join("ledger").join(old.file_name().unwrap());
+    let first = fs::read(&old).unwrap();
+    fs::write(&new, &first).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        let created = fs::metadata(&old).unwrap().created().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&new)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(created))
+            .unwrap();
+    }
+    unlink();
+    link(&b);
+    write(2);
+    unlink();
+    assert_eq!(fs::read(old).unwrap().len(), first.len());
+    assert_eq!(fs::read_to_string(new).unwrap().lines().count(), 2);
+}
+
+#[test]
 fn fs_infra_026_instance_locks_follow_the_physical_home_and_role() {
     use answer_autopilot::service::single_instance;
 
@@ -1524,7 +1650,7 @@ fn fs_infra_022_retry_during_submission_keeps_receipt_current() {
         store.get("delivery_retry:1").unwrap().unwrap()["retry_at"],
         0
     );
-    assert_eq!(store.get("delivery_pending:1").unwrap(), Some(pending));
+    assert_eq!(store.get("delivery_pending:1").unwrap(), Some(pending.clone()));
     let db = store.connection_mut();
     let state: String = db
         .query_row("SELECT status FROM questions WHERE id=1", [], |r| r.get(0))
@@ -1533,8 +1659,8 @@ fn fs_infra_022_retry_during_submission_keeps_receipt_current() {
     let confirmed = journal::confirm_at(
         db,
         &snapshot,
-        "answer",
-        "第一段",
+        &pending,
+        false,
         "2026-12-01T12:00:01+09:00",
         100.0,
     )

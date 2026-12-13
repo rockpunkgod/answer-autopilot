@@ -17,6 +17,7 @@ struct MockWindow {
     paused: bool,
     views: VecDeque<Result<Composer, Error>>,
     recovered: VecDeque<Option<bool>>,
+    replace_on_read: Option<(std::path::PathBuf, i64, Value)>,
     find: Found,
     before: Value,
     fail_on: Option<&'static str>,
@@ -40,6 +41,7 @@ impl MockWindow {
             paused: false,
             views: VecDeque::new(),
             recovered: VecDeque::new(),
+            replace_on_read: None,
             find: Found {
                 receipt: None,
                 after_anchor: false,
@@ -79,6 +81,9 @@ impl WindowDelivery for MockWindow {
         Ok(self.before.clone())
     }
     fn recover(&mut self, _: &str, _: &str, _: &Value) -> delivery::Result<Option<bool>> {
+        if let Some((path, q, next)) = self.replace_on_read.take() {
+            Store::open(&path).unwrap().put(&journal::pending_key(q), &next).unwrap();
+        }
         Ok(self.recovered.pop_front().flatten())
     }
     fn find_sent(&mut self, _: &str, _: &str, _: &rusqlite::Connection) -> delivery::Result<Found> {
@@ -111,6 +116,13 @@ impl WindowDelivery for MockWindow {
     }
     fn draft_text_matches(&self, body: &str) -> bool {
         !self.unreadable_draft && self.editor.iter().copied().eq(body.encode_utf16())
+    }
+    fn focus_draft_end(&mut self, body: &str) -> delivery::Result<bool> {
+        self.focus_editor()?;
+        if self.fail_on == Some("pause_after_focus") {
+            self.paused = true;
+        }
+        Ok(self.draft_text_matches(body))
     }
     fn focus_editor(&mut self) -> delivery::Result<()> {
         if self.fail_on == Some("input") {
@@ -187,6 +199,454 @@ fn seed_answered(
         )
         .unwrap();
     store.connection().last_insert_rowid()
+}
+
+fn recovered_status(store: &Store, q: i64) -> (String, i64) {
+    store
+        .connection()
+        .query_row(
+            "SELECT status,sent_segments FROM questions WHERE id=?",
+            [q],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn fs_delivery_036_legacy_answer_without_revision_sends_and_finishes_once() {
+    for complete in [false, true] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (group, body) = ("测试", "合成讲解。");
+        let q = seed_answered(
+            &store,
+            group,
+            "学生甲",
+            if complete { "SENDING" } else { "ANSWERED" },
+            "SENT",
+            body,
+        );
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET updated_at=NULL,sent_segments=? WHERE id=?",
+                params![complete, q],
+            )
+            .unwrap();
+        let mut ui = MockWindow::new(2000.);
+        ui.recovered.push_back(Some(true));
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+        assert_eq!(recovered_status(&store, q), ("SENT".to_owned(), 1));
+        ui.now += 30.;
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+        assert_eq!(ui.sent_clicks, usize::from(!complete));
+        assert!(store.get(&journal::pending_key(q)).unwrap().is_none());
+    }
+}
+
+#[test]
+fn fs_delivery_037_unknown_legacy_answer_keeps_one_timeout_across_restarts() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("legacy.db");
+    let (group, body) = ("测试", "合成结尾。");
+    let q = {
+        let store = Store::open(&db).unwrap();
+        seed_answered(&store, group, "学生甲", "SENDING", "SENT", body)
+    };
+    for at in [2000., 2599., 2600.] {
+        let mut store = Store::open(&db).unwrap();
+        let mut ui = MockWindow::new(at);
+        ui.recovered.extend([None, Some(true)]);
+        let result = delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None);
+        if at < 2600. {
+            assert!(result.is_err());
+            assert_eq!(ui.sent_clicks, 0);
+        } else {
+            result.unwrap();
+            assert_eq!(ui.sent_clicks, 1);
+            assert_eq!(recovered_status(&store, q), ("SENT".to_owned(), 1));
+            assert!(store.get(&journal::pending_key(q)).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn fs_delivery_038_legacy_absence_must_be_consecutive_and_twenty_seconds_apart() {
+    for confirmed in [false, true] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let group = "测试";
+        let q = seed_answered(&store, group, "学生甲", "SENDING", "SENT", "合成结尾。");
+        for (at, seen) in [
+            (2000., Some(false)),
+            (2019., Some(false)),
+            (2021., None),
+            (2022., Some(false)),
+            (2041., Some(false)),
+            (2042., Some(confirmed)),
+        ] {
+            let mut ui = MockWindow::new(at);
+            ui.recovered.extend([None, Some(true)]);
+            ui.find.receipt = seen;
+            let result = delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None);
+            if at < 2042. {
+                assert_eq!(ui.sent_clicks, 0);
+                assert!(result.is_err());
+                assert_eq!(recovered_status(&store, q), ("SENDING".to_owned(), 0));
+            } else {
+                result.unwrap();
+                assert_eq!(ui.sent_clicks, usize::from(!confirmed));
+                assert_eq!(recovered_status(&store, q), ("SENT".to_owned(), 1));
+                assert_eq!(
+                    ledger::recent(store.connection(), group, 10).unwrap().len(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fs_delivery_039_invalid_pending_clock_repairs_once_including_acknowledgements() {
+    for (kind, result) in [("answer", Recovery::Retry), ("ack", Recovery::SkipAck)] {
+        for stamp in [Value::Null, json!(0), json!("x"), json!(9999999.)] {
+            let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+            let q = seed_answered(
+                &store,
+                "测试",
+                "学生甲",
+                if kind == "ack" { "ANSWERED" } else { "SENDING" },
+                if kind == "ack" { "DUE" } else { "SENT" },
+                "合成内容。",
+            );
+            let key = journal::pending_key(q);
+            store.put(&key,&json!({"kind":kind,"index":0,"phase":"submitting","at":stamp,"absent_at":1999.})).unwrap();
+            for now in [2000., 2599., 2600.] {
+                let old = store.get(&key).unwrap().unwrap();
+                let got =
+                    journal::settle(store.connection_mut(), q, &old, None, false, now).unwrap();
+                if now < 2600. {
+                    assert_eq!(got, Recovery::Wait);
+                    let new = store.get(&key).unwrap().unwrap();
+                    assert_eq!(new["at"], 2000.);
+                    assert!(new.get("absent_at").is_none());
+                } else {
+                    assert_eq!(got, result);
+                    assert!(store.get(&key).unwrap().is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fs_delivery_040_status_prefilter_keeps_only_eligible_receipts_and_answers() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut groups = Vec::new();
+    let mut expected = std::collections::BTreeMap::new();
+    for status in [
+        "COLLECTING",
+        "READY",
+        "CLASSIFYING",
+        "CLASSIFIED",
+        "NEEDS_CONTEXT",
+        "ANSWERING",
+        "ANSWERED",
+        "SENDING",
+        "SENT",
+        "SKIPPED",
+        "HUMAN",
+        "IGNORED",
+        "FAILED",
+    ] {
+        for ack in ["PENDING", "SENT", "DUE", "FAILED", "SKIPPED"] {
+            let group = format!("合成{}", groups.len());
+            seed_answered(&store, &group, "学生甲", status, ack, "合成段落。");
+            if status == "SENDING" || status == "ANSWERED" && ack != "DUE" {
+                expected.insert(group.clone(), "answer");
+            } else if ack == "DUE"
+                && matches!(
+                    status,
+                    "READY"
+                        | "CLASSIFYING"
+                        | "CLASSIFIED"
+                        | "NEEDS_CONTEXT"
+                        | "ANSWERING"
+                        | "ANSWERED"
+                )
+            {
+                expected.insert(group.clone(), "ack");
+            }
+            groups.push(group);
+        }
+    }
+    for summary in [true, false] {
+        let jobs = queue::jobs(store.connection(), &groups, 2000., 300., summary).unwrap();
+        assert_eq!(jobs.len(), expected.len());
+        for group in &groups {
+            let one = queue::jobs(
+                store.connection(),
+                std::slice::from_ref(group),
+                2000.,
+                300.,
+                summary,
+            )
+            .unwrap();
+            assert_eq!(jobs.get(group), one.get(group));
+            assert_eq!(
+                jobs.get(group).and_then(|j| j["kind"].as_str()),
+                expected.get(group).copied()
+            );
+        }
+    }
+}
+
+#[test]
+fn fs_delivery_041_legacy_repeated_paragraph_needs_independent_evidence() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let (group, body) = (
+        "测试",
+        "这一段为测试而写的合成文字用于验证连续两段正文完全相同的情况。",
+    );
+    let q = seed_answered(&store, group, "学生甲", "SENDING", "SENT", body);
+    store
+        .connection()
+        .execute(
+            "UPDATE questions SET answer_messages=?,sent_segments=2 WHERE id=?",
+            params![json!(["第一段。", body, body]).to_string(), q],
+        )
+        .unwrap();
+    for at in [2000., 2599., 2600.] {
+        let mut ui = MockWindow::new(at);
+        // A global text search can only attest to the previous paragraph.
+        ui.find.receipt = Some(true);
+        ui.recovered.push_back(Some(true));
+        let result = delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None);
+        if at < 2600. {
+            assert!(result.is_err());
+            assert_eq!(recovered_status(&store, q), ("SENDING".into(), 2));
+            assert!(
+                ledger::recent(store.connection(), group, 10)
+                    .unwrap()
+                    .is_empty()
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(ui.sent_clicks, 1);
+            assert_eq!(recovered_status(&store, q), ("SENT".into(), 3));
+        }
+    }
+}
+
+#[test]
+fn fs_delivery_042_supplement_during_readback_stops_the_obsolete_answer() {
+    for seen in [false, true] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (group, body) = ("测试", "合成末段。");
+        let q = seed_answered(&store, group, "学生甲", "SENDING", "SENT", body);
+        let initial = json!({"kind":"answer","index":0,"text":body,"phase":"submitting","at":1900.,"absent_at":1970.});
+        store.put(&journal::pending_key(q), &initial).unwrap();
+        store.put(&format!("incomplete:{q}"), &json!(true)).unwrap();
+        store
+            .put(&format!("interrupt:{q}"), &json!({"at":1999.}))
+            .unwrap();
+        let mut ui = MockWindow::new(2000.);
+        ui.recovered.extend([Some(seen), Some(true)]);
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+        assert_eq!(ui.sent_clicks, 0);
+        assert_eq!(recovered_status(&store, q), ("COLLECTING".into(), 0));
+        assert!(store.get(&journal::pending_key(q)).unwrap().is_none());
+        assert!(store.get(&format!("interrupt:{q}")).unwrap().is_none());
+        assert_eq!(
+            store.get(&format!("delivered_before:{q}")).unwrap(),
+            seen.then(|| json!(body))
+        );
+        assert_eq!(
+            ledger::recent(store.connection(), group, 10).unwrap().len(),
+            usize::from(seen)
+        );
+    }
+}
+
+#[test]
+fn fs_delivery_043_positive_readback_cannot_consume_a_replaced_intent() {
+    for kind in ["ack", "answer"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.db");
+        let mut store = Store::open(&path).unwrap();
+        let (group, body) = ("测试", "合成段。");
+        let status = if kind == "ack" { "READY" } else { "SENDING" };
+        let ack = if kind == "ack" { "DUE" } else { "SENT" };
+        let q = seed_answered(&store, group, "学生甲", status, ack, body);
+        let key = journal::pending_key(q);
+        let initial = json!({"kind":kind,"index":0,"text":body,"phase":"submitting","at":1900.});
+        store.put(&key, &initial).unwrap();
+        let mut next = initial.clone();
+        next["at"] = json!(1999.);
+        let mut ui = MockWindow::new(2000.);
+        ui.replace_on_read = Some((path, q, next.clone()));
+        ui.recovered.push_back(Some(true));
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+        assert_eq!(ui.sent_clicks, 0);
+        assert_eq!(store.get(&key).unwrap(), Some(next));
+        assert_eq!(recovered_status(&store, q), (status.to_owned(), 0));
+        let state: String = store
+            .connection()
+            .query_row("SELECT ack_state FROM questions WHERE id=?", [q], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, ack);
+    }
+}
+
+#[test]
+fn fs_delivery_044_short_legacy_paragraph_keeps_explicit_boundary_absence() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let group = "测试";
+    let q = seed_answered(&store, group, "学生甲", "SENDING", "SENT", "短段。");
+    for at in [2000., 2019., 2020.] {
+        let mut ui = MockWindow::new(at);
+        ui.recovered.extend([Some(false), Some(true)]);
+        ui.find.receipt = None;
+        let got = delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None);
+        if at < 2020. {
+            assert!(got.is_err());
+            assert_eq!(ui.sent_clicks, 0);
+        } else {
+            got.unwrap();
+            assert_eq!(ui.sent_clicks, 1);
+            assert_eq!(recovered_status(&store, q), ("SENT".into(), 1));
+        }
+    }
+}
+
+#[test]
+fn fs_delivery_045_older_unbounded_match_cannot_overrule_explicit_absence() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let q = seed_answered(
+        &store,
+        "测试",
+        "学生甲",
+        "SENDING",
+        "SENT",
+        "这段内容与另一张历史合成工单中的长讲解完全相同。",
+    );
+    let mut ui = MockWindow::new(2000.);
+    ui.recovered.push_back(Some(false));
+    ui.find.receipt = Some(true);
+    assert!(delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None).is_err());
+    assert_eq!(recovered_status(&store, q), ("SENDING".into(), 0));
+    assert_eq!(ui.sent_clicks, 0);
+    assert_eq!(
+        store.get(&journal::pending_key(q)).unwrap().unwrap()["absent_at"],
+        2000.
+    );
+}
+
+#[test]
+fn fs_delivery_046_regenerated_answer_retires_a_stale_interruption() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let q = seed_answered(
+        &store,
+        "测试",
+        "学生甲",
+        "ANSWERED",
+        "SENT",
+        "重生成后的合成正文。",
+    );
+    let key = format!("interrupt:{q}");
+    store.put(&key, &json!({"at":999.})).unwrap();
+    let mut ui = MockWindow::new(2000.);
+    ui.recovered.push_back(Some(true));
+    delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None).unwrap();
+    assert_eq!(recovered_status(&store, q), ("SENT".into(), 1));
+    assert_eq!(ui.sent_clicks, 1);
+    assert!(store.get(&key).unwrap().is_none());
+}
+
+#[test]
+fn fs_delivery_047_click_confirmed_after_replacement_keeps_receipt_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.db");
+    let mut store = Store::open(&path).unwrap();
+    let q = seed_answered(&store, "测试", "学生甲", "ANSWERED", "SENT", "合成讲解。");
+    let mut ui = MockWindow::new(2000.);
+    let next = json!({"kind":"answer","index":0,"phase":"prepared","text":"新稿。","at":2001.});
+    ui.replace_on_read = Some((path, q, next.clone()));
+    ui.recovered.push_back(Some(true));
+    delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None).unwrap();
+    assert_eq!(ui.sent_clicks, 1);
+    assert_eq!(store.get(&journal::pending_key(q)).unwrap(), Some(next));
+    assert_eq!(recovered_status(&store, q), ("SENDING".into(), 0));
+    let entries = ledger::recent(store.connection(), "测试", 10).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["text"], ui.typed[0]);
+}
+
+#[test]
+fn fs_delivery_048_supplement_keeps_unverified_draft_and_releases_a_verified_old_draft() {
+    for mode in [
+        "verified",
+        "changed",
+        "unreadable",
+        "missing_digest",
+        "no_original_digest",
+        "pausing",
+        "unfocused",
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let body = "合成草稿。";
+        let q = seed_answered(&store, "测试", "学生甲", "SENDING", "SENT", body);
+        let mut ui = MockWindow::new(2000.);
+        ui.editor = body.encode_utf16().collect();
+        let key = journal::pending_key(q);
+        let mut first = json!({"kind":"answer","index":0,"text":body,"phase":"prepared","composer_posted":true,"at":1900.,"draft_digest":ui.draft_digest()});
+        if mode == "no_original_digest" {
+            first.as_object_mut().unwrap().remove("draft_digest");
+        }
+        if mode == "pausing" {
+            ui.fail_on = Some("pause_after_focus");
+        }
+        store.put(&key, &first).unwrap();
+        store
+            .put(&format!("interrupt:{q}"), &json!({"at":1999.}))
+            .unwrap();
+        if mode == "changed" {
+            ui.editor.push(65);
+        }
+        ui.unreadable_draft = mode == "unreadable";
+        ui.missing_digest = mode == "missing_digest";
+        if mode == "unfocused" {
+            ui.fail_on = Some("focus");
+        }
+        let before = ui.editor.clone();
+        let result = delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None);
+        if mode == "verified" {
+            result.unwrap();
+            assert_eq!(ui.erasures, [before.len()]);
+            assert!(ui.editor.is_empty());
+        } else {
+            assert!(result.is_err());
+            assert!(ui.erasures.is_empty());
+            assert_eq!(ui.editor, before);
+            assert_eq!(store.get(&key).unwrap(), Some(first));
+            let n: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM events WHERE level='WARN' AND question_id=?",
+                    [q],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+            ui.paused = false;
+            ui.editor.clear();
+            ui.recovered.push_back(Some(true));
+            delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None).unwrap();
+        }
+        assert_eq!(ui.sent_clicks, 0);
+        assert_eq!(recovered_status(&store, q), ("COLLECTING".into(), 0));
+        assert!(store.get(&key).unwrap().is_none());
+    }
 }
 
 #[test]

@@ -155,6 +155,86 @@ pub struct DesktopDelivery<N> {
     pub stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
+// Only use the last complete OCR line of the draft. The crop excludes
+// the toolbar, send button and lower controls. Do not guess on a cut line.
+fn draft_end(
+    area: Rect,
+    rows: &[answer_vision::detector::Row],
+    body: &str,
+) -> Option<controls::Point> {
+    let visible: String = rows.iter().map(|r| r.1.as_str()).collect();
+    if visible.is_empty() || visible != body.replace(['\r', '\n', '\u{2028}'], "") {
+        return None;
+    }
+    let [left, top, right, bottom] = rows.last()?.0;
+    let width = area.right - area.left;
+    let height = area.bottom - area.top;
+    if left < 0
+        || top <= 0
+        || right <= left
+        || right >= width
+        || bottom <= top
+        || bottom >= height
+        || rows.iter().any(|r| r.0[3] > bottom)
+    {
+        return None;
+    }
+    let x = right + ((bottom - top) / 2).clamp(4, 20);
+    if x >= width - 12 {
+        return None;
+    }
+    Some((
+        f64::from(area.left + x),
+        f64::from(area.top + (top + bottom) / 2),
+    ))
+}
+
+impl<N> DesktopDelivery<N> {
+    fn draft_rows(&self) -> Option<(Rect, Vec<answer_vision::detector::Row>)> {
+        let (frame, view) = self.desktop.current.as_ref()?;
+        let mut r = view.layout.composer;
+        let scale = (f64::from(view.layout.chat.top) / 100.0).clamp(1.0, 3.0);
+        r.top += (34.0 * scale).round() as i32;
+        r.bottom -= (38.0 * scale).round() as i32;
+        let image = super::chat::frame_crop(&frame.pixels, r).ok()?;
+        let rows = self
+            .desktop
+            .ocr
+            .lock()
+            .ok()?
+            .rows(&image, false, false)
+            .ok()?;
+        Some((r, rows))
+    }
+}
+
+#[test]
+fn fs_delivery_049_draft_caret_requires_complete_text_and_clear_trailing_space() {
+    let area = Rect {
+        left: 150,
+        top: 700,
+        right: 750,
+        bottom: 800,
+    };
+    let mut rows = vec![
+        ([10, 4, 104, 23], String::from("First line"), 0.99),
+        ([10, 30, 78, 50], String::from("末行"), 0.99),
+    ];
+    let body = "First line\n末行";
+    assert_eq!(draft_end(area, &rows, body), Some((238., 740.)));
+    assert!(draft_end(area, &rows, "Firstline末行").is_none());
+    assert!(draft_end(area, &rows[1..], body).is_none());
+    for last in [
+        [10, 30, 78, 100],
+        [10, 30, 593, 50],
+        [10, -2, 55, 10],
+        [10, 12, 50, 18],
+    ] {
+        rows[1].0 = last;
+        assert!(draft_end(area, &rows, body).is_none());
+    }
+}
+
 impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
     fn now(&self) -> f64 {
         std::time::SystemTime::now()
@@ -246,23 +326,19 @@ impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
         Some(format!("{:x}", hash.finalize()))
     }
     fn draft_text_matches(&self, body: &str) -> bool {
-        let Some((frame, view)) = self.desktop.current.as_ref() else {
-            return false;
-        };
         // A scrolled draft can have the same visible tail as another message.
-        // Require a full reading between the toolbar and the send button.
-        let mut r = view.layout.composer;
-        let scale = (f64::from(view.layout.chat.top) / 100.0).clamp(1.0, 3.0);
-        r.top += (34.0 * scale).round() as i32;
-        r.bottom -= (38.0 * scale).round() as i32;
-        let Ok(image) = super::chat::frame_crop(&frame.pixels, r) else {
-            return false;
-        };
-        let Ok(mut ocr) = self.desktop.ocr.lock() else { return false };
-        let Ok(rows) = ocr.rows(&image, false, false) else { return false };
+        let Some((_, rows)) = self.draft_rows() else { return false };
         let visible = rows.into_iter().map(|(_, text, _)| text).collect::<String>();
         let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         !visible.is_empty() && compact(&visible) == compact(body)
+    }
+    fn focus_draft_end(&mut self, body: &str) -> Result<bool> {
+        let Some((area, rows)) = self.draft_rows() else { return Ok(false) };
+        let Some(point) = draft_end(area, &rows, body) else { return Ok(false) };
+        let Some((frame, _)) = self.desktop.current.as_ref() else { return Ok(false) };
+        self.desktop.window.click(frame, point, false)
+            .map_err(|e| Error::Navigation(e.into()))?;
+        Ok(true)
     }
     fn focus_editor(&mut self) -> Result<()> {
         self.desktop.focus_editor()

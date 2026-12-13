@@ -5,7 +5,10 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
 pub const KEY: &str = "delivery_queue_v1";
-const OUTSTANDING: &str = "status IN ('ANSWERED','SENDING') OR (ack_state='DUE' AND status IN ('READY','CLASSIFYING','CLASSIFIED','NEEDS_CONTEXT','ANSWERING'))";
+// Keep the status list outside the OR so questions_status can discard
+// historical tickets before joining their delivery state, even for one group.
+const ELIGIBLE: &str = "'ANSWERED','SENDING','READY','CLASSIFYING','CLASSIFIED','NEEDS_CONTEXT','ANSWERING'";
+const OUTSTANDING: &str = "(status IN ('ANSWERED','SENDING') OR ack_state='DUE')";
 
 fn truth(v: &Value) -> bool {
     match v {
@@ -55,8 +58,8 @@ pub fn schedule(
         LEFT JOIN kv review ON review.key='review:' || q.id LEFT JOIN kv retry ON retry.key='delivery_retry:' || q.id
         LEFT JOIN kv restart ON restart.key='deadline_from:' || q.id
         LEFT JOIN kv pending ON pending.key='delivery_pending:' || q.id
-        WHERE q.group_name IN ({marks}) AND (({OUTSTANDING})
-        OR (q.status='COLLECTING' AND pending.key IS NOT NULL))
+        WHERE q.status IN ({ELIGIBLE},'COLLECTING') AND q.group_name IN ({marks})
+        AND CASE WHEN q.status='COLLECTING' THEN pending.key IS NOT NULL ELSE {OUTSTANDING} END
         ORDER BY resolving DESC,(q.status='SENDING') DESC,q.id");
     let mut st = db.prepare_cached(&sql)?;
     let status_col = st.column_index("status")?;
@@ -238,7 +241,7 @@ pub fn next_job(
     let mut s = state(&tx)?;
     let outstanding: HashSet<String> = tx
         .prepare_cached(&format!(
-            "SELECT DISTINCT group_name FROM questions WHERE {OUTSTANDING}"
+            "SELECT DISTINCT group_name FROM questions WHERE status IN ({ELIGIBLE}) AND {OUTSTANDING}"
         ))?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_>>()?;

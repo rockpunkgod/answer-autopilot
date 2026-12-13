@@ -70,17 +70,26 @@ fn run(db: &mut Connection, v: &Value) -> Result<Value, Box<dyn std::error::Erro
                 j::AdvanceResult::Withdrawn(status) => json!({"withdrawn":status}),
             }
         }
-        "confirm" => json!(format!(
-            "{:?}",
-            j::confirm_at(
-                db,
-                &v["row"],
-                s("kind"),
-                s("text"),
-                s("at"),
-                v["epoch"].as_f64().ok_or("epoch")?
-            )?
-        )),
+        "confirm" => {
+            let pending = &v["pending"];
+            if !matches!(pending["kind"].as_str(), Some("answer" | "ack"))
+                || pending["text"].as_str().is_none_or(str::is_empty)
+                || pending["index"].as_u64().is_none()
+            {
+                return Err("confirm requires the pending checkpoint returned by prepare or submitting".into());
+            }
+            json!(format!(
+                "{:?}",
+                j::confirm_at(
+                    db,
+                    &v["row"],
+                    pending,
+                    v["clicked"].as_bool().unwrap_or(false),
+                    s("at"),
+                    v["epoch"].as_f64().ok_or("epoch")?
+                )?
+            ))
+        }
         "settle" => json!(format!(
             "{:?}",
             j::settle(

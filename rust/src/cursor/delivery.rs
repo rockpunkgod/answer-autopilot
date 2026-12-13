@@ -80,6 +80,9 @@ pub trait WindowDelivery {
     fn draft_text_matches(&self, _body: &str) -> bool {
         false
     }
+    fn focus_draft_end(&mut self, _body: &str) -> Result<bool> {
+        Ok(false)
+    }
     fn focus_editor(&mut self) -> Result<()>;
     fn type_text(&mut self, body: &str) -> Result<()>;
     fn erase_typed(&mut self, _count: usize) -> Result<()> {
@@ -204,10 +207,13 @@ fn recorded_evidence(
     body: &str,
     pending: &Value,
     mut found: Option<bool>,
+    repeated: bool,
 ) -> Result<Recovery> {
     let group = s(row, "group_name");
     let q = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
-    if found.is_none() {
+    // A text-only search cannot identify a second identical paragraph.
+    // A verified boundary absence outranks a match in unrelated history.
+    if !repeated && found.is_none() {
         found = ui.find_sent(group, body, db)?.receipt;
     }
     let recorded = found != Some(true)
@@ -333,7 +339,7 @@ fn clean_withdrawn_draft(
 ) -> Result<()> {
     // Only this invocation's successful type_text leaves the caret at the end.
     // inspect(false) verifies the current title without navigating or refocusing.
-    let cleared = if !posted && ui.inspect(group, false).is_ok() {
+    let cleared = if !posted && !ui.paused() && ui.inspect(group, false).is_ok() && !ui.paused() {
         let units = body.replace("\r\n", "\n").replace('\n', "\u{2028}").encode_utf16().count();
         let _ = ui.erase_typed(units);
         ui.inspect(group, false).is_ok_and(|state| state.blank)
@@ -351,7 +357,10 @@ fn clean_withdrawn_draft(
 fn finish(db: &mut Connection, ui: &mut impl WindowDelivery, row: &Value) -> Result<()> {
     let q = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.execute("UPDATE questions SET status='SENT',sent_at=?,ack_state=CASE WHEN ack_state='DUE' THEN 'SKIPPED' ELSE ack_state END WHERE id=? AND updated_at=? AND status IN ('ANSWERED','SENDING')",
+    if journal::interrupted(&tx, q)? || kv(&tx, &journal::pending_key(q))?.is_some() {
+        return Ok(());
+    }
+    if tx.execute("UPDATE questions SET status='SENT',sent_at=?,ack_state=CASE WHEN ack_state='DUE' THEN 'SKIPPED' ELSE ack_state END WHERE id=? AND updated_at IS ? AND status IN ('ANSWERED','SENDING')",
         params![ui.now_iso(),q,row["updated_at"].as_f64()])?==0{return Ok(());}
     if !s(row, "plan").is_empty() {
         put(&tx, &format!("photo_coverage:{q}"), &true.into())?;
@@ -382,6 +391,72 @@ fn finish(db: &mut Connection, ui: &mut impl WindowDelivery, row: &Value) -> Res
     Ok(())
 }
 
+/// A recovered draft may predate the current focus. Never backspace until
+/// its full text, target, caret position and unchanged pixels are verified.
+fn withdraw_interrupted_draft<W: WindowDelivery>(
+    db: &mut Connection,
+    ui: &mut W,
+    row: &Value,
+    pending: &Value,
+) -> Result<()> {
+    let q = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+    let group = s(row, "group_name");
+    if pending["composer_posted"] == true {
+        let body = s(pending, "text");
+        let clear = |ui: &mut W| -> Result<bool> {
+            let state = ui.inspect(group, true)?;
+            if state.blank {
+                return Ok(true);
+            }
+            let Some(digest) = ui.draft_digest().filter(|s| !s.is_empty()) else {
+                return Ok(false);
+            };
+            if !state.enabled
+                || pending["draft_digest"].as_str() != Some(digest.as_str())
+                || ui.paused()
+                || !ui.focus_draft_end(body)?
+                || !ui.inspect(group, false)?.enabled
+                || ui.draft_digest() != Some(digest)
+                || kv(db, &journal::pending_key(q))?.as_ref() != Some(pending)
+                || !journal::interrupted(db, q)?
+            {
+                return Ok(false);
+            }
+            let units = body
+                .replace("\r\n", "\n")
+                .replace('\n', "\u{2028}")
+                .encode_utf16()
+                .count();
+            if ui.paused() {
+                return Ok(false);
+            }
+            ui.erase_typed(units)?;
+            Ok(ui.inspect(group, false)?.blank)
+        };
+        if !matches!(clear(ui), Ok(true)) {
+            let warn = format!("composer_draft_warned:{q}");
+            if db.execute(
+                "INSERT OR IGNORE INTO kv(key,value) VALUES(?,'true')",
+                [warn],
+            )? != 0
+            {
+                event(
+                    db,
+                    &ui.now_iso(),
+                    "WARN",
+                    &format!(
+                        "{group}：#{q} 已收到补充，未能核实旧草稿或清空结果，保留记录。请核对输入框，不要按回车"
+                    ),
+                    row,
+                )?;
+            }
+            return Err(nav("COMPOSER_DRAFT_PRESERVED：补充后等待核对原草稿"));
+        }
+    }
+    journal::clear_withdrawn(db, q, pending)?;
+    Ok(())
+}
+
 fn interrupt(
     db: &mut Connection,
     ui: &mut impl WindowDelivery,
@@ -391,6 +466,9 @@ fn interrupt(
 ) -> Result<()> {
     let q = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !journal::interrupted(&tx, q)? || kv(&tx, &journal::pending_key(q))?.is_some() {
+        return Ok(());
+    }
     let key = format!("delivered_before:{q}");
     let prior = kv(&tx, &key)?
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -403,13 +481,16 @@ fn interrupt(
     if !delivered.is_empty() {
         put(&tx, &key, &delivered.into())?;
     }
-    tx.execute("UPDATE questions SET status='COLLECTING',kind=NULL,targets=NULL,reason=NULL,answer=NULL,answer_messages=NULL,plan=NULL,summary=NULL,check_note=NULL,search_result=NULL,intent_result=NULL,context_plan=NULL,grading=NULL,sent_segments=0,send_started_at=NULL,context_searched=0,attempts=0,next_try_at=0,last_error=NULL,updated_at=? WHERE id=? AND status='SENDING'",params![ui.now(),q])?;
+    if tx.execute("UPDATE questions SET status='COLLECTING',kind=NULL,targets=NULL,reason=NULL,answer=NULL,answer_messages=NULL,plan=NULL,summary=NULL,check_note=NULL,search_result=NULL,intent_result=NULL,context_plan=NULL,grading=NULL,sent_segments=0,send_started_at=NULL,context_searched=0,attempts=0,next_try_at=0,last_error=NULL,updated_at=? WHERE id=? AND status='SENDING' AND updated_at IS ? AND COALESCE(sent_segments,0)=?",params![ui.now(),q,row["updated_at"].as_f64(),done as i64])? == 0 {
+        return Ok(());
+    }
     for k in [
         "interrupt",
         "incomplete",
         "delivery_confirmed",
         "delivery_retry",
         "delivery_pending",
+        "composer_draft_warned",
         "late",
     ] {
         tx.execute("DELETE FROM kv WHERE key=?", [format!("{k}:{q}")])?;
@@ -518,7 +599,7 @@ pub fn send_due(
     if answer
         && !existing
         && row["status"] == "SENDING"
-        && kv(db, &format!("interrupt:{q}"))?.is_some_and(|v| v != false && !v.is_null())
+        && journal::interrupted(db, q)?
     {
         interrupt(db, ui, row, &parts, done)?;
         queue::yielded(db, group, 0.0, ui.now())?;
@@ -550,6 +631,24 @@ pub fn send_due(
         };
         text.chars().take(settings.limit.max(0) as usize).collect()
     };
+    let mut pending = if !existing
+        && answer
+        && row["status"] == "SENDING"
+        && kv(db, &journal::confirmed_key(q))?.is_none_or(|v| v != done as u64)
+    {
+        let before = legacy_boundary(db, group, q)?;
+        let Some(adopted) = journal::adopt_legacy(db, row, &body, &before, ui.now())? else {
+            return Ok(());
+        };
+        adopted
+    } else {
+        pending
+    };
+    let mut expected = (!pending.is_null()).then_some(&pending);
+    let repeated = answer && done > 0 && {
+        let key = text_key(&body);
+        parts[..done].iter().any(|t| key == text_key(t))
+    };
     let mut found = Some(false);
     let mut posted =
         existing && pending["phase"] == "prepared" && pending["composer_posted"] == true;
@@ -558,56 +657,46 @@ pub fn send_due(
         if found != Some(true) && ui.inspect(group, true)?.blank {
             // The draft could have been sent or cleared while we were away.
             // Check reader evidence and require the usual retry settlement.
-            match recorded_evidence(db, ui, row, &body, &pending, found)? {
+            match recorded_evidence(db, ui, row, &body, &pending, found, repeated)? {
                 Recovery::Confirmed => found = Some(true),
                 Recovery::Retry => {
                     found = Some(false);
                     posted = false;
+                    expected = None;
                 }
                 _ => return Ok(()),
             }
         }
-    } else if existing && pending["phase"] != "prepared" {
-        found = ui.recover(group, &body, &pending["before"])?;
+    } else if !pending.is_null() && pending["phase"] != "prepared" {
+        let legacy = answer && pending["legacy"] == true;
+        // A legacy boundary precedes all paragraphs. A repeated paragraph
+        // cannot be distinguished from an earlier one by that boundary.
+        found = if legacy && repeated {
+            None
+        } else {
+            ui.recover(group, &body, &pending["before"])?
+        };
         if found != Some(true) {
-            match recorded_evidence(db, ui, row, &body, &pending, found)? {
+            match recorded_evidence(db, ui, row, &body, &pending, found, repeated)? {
                 Recovery::Confirmed => found = Some(true),
-                Recovery::Retry => found = Some(false),
+                Recovery::Retry => {
+                    found = Some(false);
+                    expected = None;
+                }
                 _ => return Ok(()),
             }
         }
-    } else if !existing
-        && answer
-        && row["status"] == "SENDING"
-        && kv(db, &journal::confirmed_key(q))?.is_none_or(|v| v != done as u64)
-    {
-        if !parts[..done].iter().any(|t| text_key(&body) == text_key(t)) {
-            found = ui.recover(group, &body, &legacy_boundary(db, group, q)?)?;
-        }
-        if found != Some(true) {
-            found = ui.find_sent(group, &body, db)?.receipt;
-        }
-        if found.is_none() {
-            let start =
-                ledger::event_timestamp(s(row, "send_started_at")).unwrap_or_else(|| ui.now());
-            if ui.now() - start < 600.0 {
-                return Err(nav(
-                    "旧版发送结果待恢复：未找到完整回执，保留当前段，暂不重发",
-                ));
-            }
-            event(
-                db,
-                &ui.now_iso(),
-                "WARN",
-                &format!(
-                    "{group}：#{q} 第 {} 段 10 分钟仍无法确认，按未发出补发",
-                    done + 1
-                ),
-                row,
-            )?;
-        }
     }
-    if found != Some(true) {
+    let clicked = found != Some(true);
+    if clicked {
+        if answer && journal::interrupted(db, q)? {
+            if !pending.is_null() {
+                withdraw_interrupted_draft(db, ui, row, &pending)?;
+            }
+            interrupt(db, ui, row, &parts, done)?;
+            queue::yielded(db, group, 0.0, ui.now())?;
+            return Ok(());
+        }
         let before = if posted && pending["before"].as_object().is_some_and(|o| !o.is_empty()) {
             pending["before"].clone()
         } else {
@@ -643,7 +732,7 @@ pub fn send_due(
             queue::yielded(db, group, 0.0, ui.now())?;
             return Ok(());
         }
-        let Some(mut intent) = journal::prepare(
+        let Some(mut intent) = journal::prepare_current(
             db,
             row,
             &journal::Intent {
@@ -660,6 +749,7 @@ pub fn send_due(
                 epoch: ui.now(),
                 iso: &ui.now_iso(),
             },
+            expected,
         )?
         else {
             return Ok(());
@@ -669,6 +759,11 @@ pub fn send_due(
             Err(Error::Withdrawn(status)) => {
                 clean_withdrawn_draft(db, ui, row, group, &body, posted)?;
                 journal::clear_withdrawn(db, q, &intent)?;
+                if status == "INTERRUPTED" {
+                    interrupt(db, ui, row, &parts, done)?;
+                    queue::yielded(db, group, 0.0, ui.now())?;
+                    return Ok(());
+                }
                 let status = match status.as_str() {
                     "SKIPPED" => "跳过",
                     "IGNORED" => "判为非问题",
@@ -720,7 +815,7 @@ pub fn send_due(
             result => result?,
         }
         let recovered = ui.recover(group, &body, &before)?;
-        let confirmed = if recovered.is_none() {
+        let confirmed = if recovered.is_none() && !repeated {
             ui.find_sent(group, &body, db)?.receipt
         } else {
             recovered
@@ -728,8 +823,9 @@ pub fn send_due(
         if confirmed != Some(true) {
             return Err(nav(UNCONFIRMED));
         }
+        pending = intent;
     }
-    if journal::confirm_at(db, row, kind, &body, &ui.now_iso(), ui.now())?
+    if journal::confirm_at(db, row, &pending, clicked, &ui.now_iso(), ui.now())?
         == journal::Confirmation::Superseded
     {
         return Ok(());
@@ -740,6 +836,11 @@ pub fn send_due(
         "已发出“收到”".into()
     };
     event(db, &ui.now_iso(), "INFO", &note, row)?;
+    if answer && journal::interrupted(db, q)? {
+        interrupt(db, ui, row, &parts, done + 1)?;
+        queue::yielded(db, group, 0.0, ui.now())?;
+        return Ok(());
+    }
     if answer && done + 1 == parts.len() {
         finish(db, ui, row)?;
     }

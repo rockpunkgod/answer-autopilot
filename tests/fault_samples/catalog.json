@@ -4086,6 +4086,151 @@
       "historical_ref": "AA-152 只保留能独立确证的客观页，保留完整图片目录供本机识别和官方作文处理。"
     },
     {
+      "case_id": "FS-INFRA-073",
+      "domain": "infrastructure",
+      "title": "用量月文件等长同创建时间替换、截断及其他写入者追加",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_073_usage_writer_tracks_replacements_and_truncation",
+      "historical_ref": "AA-156 换档时检查原句柄名称和文件状态，保持每笔立即落盘"
+    },
+    {
+      "case_id": "FS-INFRA-074",
+      "domain": "infrastructure",
+      "title": "用量目录的父级联接改指同名同大小文件",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_074_usage_follows_parent_retarget",
+      "historical_ref": "AA-156 有重解析祖先时不复用旧句柄，验证两处文件的实际归属"
+    },
+    {
+      "case_id": "FS-DELIVERY-036",
+      "domain": "delivery",
+      "title": "空更新时间的旧讲解可冻结、记账和结束",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_036_legacy_answer_without_revision_sends_and_finishes_once",
+      "historical_ref": "AA-157 状态与版本仍须匹配，包括已发至末段后的收尾"
+    },
+    {
+      "case_id": "FS-DELIVERY-037",
+      "domain": "delivery",
+      "title": "旧单缺少发送起点时跨进程保留首次回读时间",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_037_unknown_legacy_answer_keeps_one_timeout_across_restarts",
+      "historical_ref": "AA-157 多次重开数据库，在满十分钟后仅提交一次当前段"
+    },
+    {
+      "case_id": "FS-DELIVERY-038",
+      "domain": "delivery",
+      "title": "旧单只在间隔二十秒连续两次未见时重试",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_038_legacy_absence_must_be_consecutive_and_twenty_seconds_apart",
+      "historical_ref": "AA-157 未知打断连续性，二查发现已有气泡不重发"
+    },
+    {
+      "case_id": "FS-DELIVERY-039",
+      "domain": "delivery",
+      "title": "待回读记录时间缺失、损坏或回拨时修复一次",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_039_invalid_pending_clock_repairs_once_including_acknowledgements",
+      "historical_ref": "AA-157 讲解与回执超时处置分别验证"
+    },
+    {
+      "case_id": "FS-DELIVERY-040",
+      "domain": "delivery",
+      "title": "按状态预筛发送候选时保持回执与讲解资格",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_040_status_prefilter_keeps_only_eligible_receipts_and_answers",
+      "historical_ref": "AA-157 十三种状态乘五种回执，单群及多群摘要和全文一致"
+    },
+    {
+      "case_id": "FS-DELIVERY-041",
+      "domain": "delivery",
+      "title": "旧单有重复段落时不能以之前同文的气泡确认下一段",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_041_legacy_repeated_paragraph_needs_independent_evidence",
+      "historical_ref": "AA-157 没有独立证据时等待回读超时，不跳过后半段"
+    },
+    {
+      "case_id": "FS-DELIVERY-042",
+      "domain": "delivery",
+      "title": "未决讲解回读时补图，按确认结果保留已发内容",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_042_supplement_during_readback_stops_the_obsolete_answer",
+      "historical_ref": "AA-157 未发旧稿不重试，已发末段也回到重新归题"
+    },
+    {
+      "case_id": "FS-DELIVERY-043",
+      "domain": "delivery",
+      "title": "回读期间换成新记录，旧回执不得推进游标或删除新记录",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_043_positive_readback_cannot_consume_a_replaced_intent",
+      "historical_ref": "AA-157 检查收到和讲解两种在途记录"
+    },
+    {
+      "case_id": "FS-DELIVERY-044",
+      "domain": "delivery",
+      "title": "短讲解在发送边界处确定未发时保留有效证据",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_044_short_legacy_paragraph_keeps_explicit_boundary_absence",
+      "historical_ref": "AA-157 辅助全局搜索未知不覆盖已证实的缺失"
+    },
+    {
+      "case_id": "FS-DELIVERY-045",
+      "domain": "delivery",
+      "title": "边界已确认缺失时不采信其他单上的同文",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_045_older_unbounded_match_cannot_overrule_explicit_absence",
+      "historical_ref": "AA-157 完整边界优先于没有时间和段号的全局命中"
+    },
+    {
+      "case_id": "FS-DELIVERY-046",
+      "domain": "delivery",
+      "title": "人工重生成后清理上一版本的补图中断标记",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_046_regenerated_answer_retires_a_stale_interruption",
+      "historical_ref": "AA-157 首次冻结新稿时清理旧标记，保留本轮发送中断"
+    },
+    {
+      "case_id": "FS-DELIVERY-047",
+      "domain": "delivery",
+      "title": "真实点击后原提交被替换只记发件账本",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_047_click_confirmed_after_replacement_keeps_receipt_only",
+      "historical_ref": "AA-157 当前提交已由回读确认时仍留痕，不改新游标"
+    },
+    {
+      "case_id": "FS-DELIVERY-048",
+      "domain": "delivery",
+      "title": "补图后撤回未提交旧稿，保留未核实的草稿和原记录",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_048_supplement_keeps_unverified_draft_and_releases_a_verified_old_draft",
+      "historical_ref": "AA-157 正文更改、截图摘要缺失、草稿不清及无法定位光标时不删除"
+    },
+    {
+      "case_id": "FS-DELIVERY-049",
+      "domain": "delivery",
+      "title": "旧草稿仅在全文一致且末行留有安全空白时定位",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::desktop::fs_delivery_049_draft_caret_requires_complete_text_and_clear_trailing_space",
+      "historical_ref": "AA-157 合成行框覆盖长度、裁边、行序和空间不足"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

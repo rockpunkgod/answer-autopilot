@@ -31,15 +31,44 @@ pub struct Intent<'a> {
     pub iso: &'a str,
 }
 
+pub(super) fn interrupted(db: &Connection, q: i64) -> Result<bool> {
+    if !kv(db, &format!("interrupt:{q}"))?.is_some_and(|v| v != false && !v.is_null()) {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM questions WHERE id=? AND status='SENDING')",
+        [q],
+        |row| row.get(0),
+    )
+}
+
 pub fn prepare(db: &mut Connection, row: &Value, intent: &Intent<'_>) -> Result<Option<Value>> {
+    prepare_current(db, row, intent, None)
+}
+
+pub(super) fn prepare_current(
+    db: &mut Connection,
+    row: &Value,
+    intent: &Intent<'_>,
+    expected: Option<&Value>,
+) -> Result<Option<Value>> {
     let q = id(row)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if kv(&tx, &pending_key(q))?.as_ref() != expected
+        || intent.kind == "answer" && interrupted(&tx, q)?
+    {
+        return Ok(None);
+    }
     if intent.kind == "answer" {
         let frozen = intent.freeze.map(|items| json!(items).to_string());
-        let changed=tx.execute("UPDATE questions SET status='SENDING', send_started_at=COALESCE(send_started_at,?), answer_messages=COALESCE(?,answer_messages) WHERE id=? AND status=? AND updated_at=?",
-            params![intent.iso,frozen,q,text(row,"status"),row["updated_at"].as_f64()])?;
+        let changed=tx.execute("UPDATE questions SET status='SENDING', send_started_at=COALESCE(send_started_at,?), answer_messages=COALESCE(?,answer_messages) WHERE id=? AND status=? AND updated_at IS ? AND COALESCE(sent_segments,0)=?",
+            params![intent.iso,frozen,q,text(row,"status"),row["updated_at"].as_f64(),index(row)])?;
         if changed == 0 {
             return Ok(None);
+        }
+        if row["status"] == "ANSWERED" {
+            // A regenerated revision has already incorporated the supplement.
+            tx.execute("DELETE FROM kv WHERE key=?", [format!("interrupt:{q}")])?;
         }
     }
     // DB reader observations are eligible only beyond this durable watermark.
@@ -57,6 +86,41 @@ pub fn prepare(db: &mut Connection, row: &Value, intent: &Intent<'_>) -> Result<
     put(&tx, &pending_key(q), &value)?;
     tx.commit()?;
     Ok(Some(value))
+}
+
+/// A pre-journal SENDING row may already have been submitted. Record the
+/// exact unresolved segment once so subsequent observations, including after
+/// a restart, share the same absence window and timeout.
+pub(super) fn adopt_legacy(
+    db: &mut Connection,
+    row: &Value,
+    body: &str,
+    before: &Value,
+    now: f64,
+) -> Result<Option<Value>> {
+    let q = id(row)?;
+    let done = index(row);
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let valid: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM questions WHERE id=? AND status='SENDING'
+         AND updated_at IS ? AND COALESCE(sent_segments,0)=?)",
+        params![q, row["updated_at"].as_f64(), done],
+        |r| r.get(0),
+    )?;
+    let key = pending_key(q);
+    if !valid || kv(&tx, &key)?.is_some()
+        || kv(&tx, &confirmed_key(q))?.is_some_and(|v| v == done)
+    {
+        return Ok(None);
+    }
+    let at = ledger::event_timestamp(text(row, "send_started_at"))
+        .filter(|t| *t > 0.0 && *t <= now)
+        .unwrap_or(now);
+    let pending = json!({"kind":"answer","index":done,"text":body,"before":before,
+        "phase":"submitting","legacy":true,"at":at});
+    put(&tx, &key, &pending)?;
+    tx.commit()?;
+    Ok(Some(pending))
 }
 
 pub enum Advance {
@@ -89,6 +153,9 @@ pub fn advance(
         || kv(&tx, &key)?.as_ref() != Some(expected)
     {
         return Ok(AdvanceResult::Withdrawn(status));
+    }
+    if expected["kind"] == "answer" && interrupted(&tx, q)? {
+        return Ok(AdvanceResult::Withdrawn("INTERRUPTED".into()));
     }
     let mut new = expected.clone();
     match stage {
@@ -179,11 +246,13 @@ pub enum Confirmation {
 pub fn confirm_at(
     db: &mut Connection,
     row: &Value,
-    kind: &str,
-    body: &str,
+    expected: &Value,
+    clicked: bool,
     at: &str,
     epoch: f64,
 ) -> Result<Confirmation> {
+    let kind = text(expected, "kind");
+    let body = text(expected, "text");
     let q = id(row)?;
     let done = index(row);
     let receipt = Receipt {
@@ -194,9 +263,23 @@ pub fn confirm_at(
         kind,
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A later intent can have exactly the same segment and body. Only
+    // settle the complete checkpoint that was actually read back.
+    if !matches!(kind, "answer" | "ack") || expected["index"] != done || body.is_empty() {
+        return Ok(Confirmation::Superseded);
+    }
+    if kv(&tx, &pending_key(q))?.as_ref() != Some(expected) {
+        // An actual click plus positive readback is still an external send.
+        // A late observation of a replaced checkpoint alone is not proof.
+        if clicked {
+            ledger::append_at(&tx, &receipt, at)?;
+            tx.commit()?;
+        }
+        return Ok(Confirmation::Superseded);
+    }
     if kind == "answer" {
-        let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM questions WHERE id=? AND updated_at=? AND status IN ('ANSWERED','SENDING'))",
-            params![q,row["updated_at"].as_f64()],|r|r.get(0))?;
+        let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM questions WHERE id=? AND updated_at IS ? AND COALESCE(sent_segments,0)=? AND status IN ('ANSWERED','SENDING'))",
+            params![q,row["updated_at"].as_f64(),done],|r|r.get(0))?;
         if !valid {
             ledger::append_at(&tx, &receipt, at)?;
             tx.commit()?;
@@ -273,28 +356,37 @@ pub fn settle(
     if observed == Some(true) || reader_recorded {
         return Ok(Recovery::Confirmed);
     }
+    // A missing or future timestamp must not restart the ten-minute
+    // timeout on each retry. Keep it on the same, CAS-checked intent.
+    let stamp = |name: &str| pending[name].as_f64().filter(|t| *t > 0.0 && *t <= now);
+    let started = stamp("at");
     if observed == Some(false) {
-        if let Some(first) = pending["absent_at"].as_f64().filter(|t| *t != 0.0) {
-            if now - first >= 20.0 {
-                tx.execute("DELETE FROM kv WHERE key=?", [&key])?;
-                tx.commit()?;
-                return Ok(Recovery::Retry);
-            }
-        } else {
+        let first = stamp("absent_at");
+        if first.is_some_and(|t| now - t >= 20.0) {
+            return release_for_retry(tx, q, pending, &key);
+        }
+        if first.is_none() || started.is_none() {
             let mut value = pending.clone();
-            value["absent_at"] = now.into();
+            if started.is_none() {
+                value["at"] = now.into();
+            }
+            if first.is_none() {
+                value["absent_at"] = now.into();
+            }
             put(&tx, &key, &value)?;
         }
         tx.commit()?;
         return Ok(Recovery::Wait);
     }
-    let started = pending["at"].as_f64().filter(|t| *t != 0.0).unwrap_or(now);
-    if now - started < 600.0 {
+    if now - started.unwrap_or(now) < 600.0 {
         if let Some(fields) = pending.as_object()
-            && fields.contains_key("absent_at")
+            && (fields.contains_key("absent_at") || started.is_none())
         {
             let mut fields = fields.clone();
             fields.remove("absent_at");
+            if started.is_none() {
+                fields.insert("at".into(), now.into());
+            }
             put(&tx, &key, &Value::Object(fields))?;
             tx.commit()?;
         }
@@ -307,7 +399,15 @@ pub fn settle(
         tx.commit()?;
         return Ok(Recovery::SkipAck);
     }
-    tx.execute("DELETE FROM kv WHERE key=?", [key])?;
+    release_for_retry(tx, q, pending, &key)
+}
+
+fn release_for_retry(tx: Transaction<'_>, q: i64, pending: &Value, key: &str) -> Result<Recovery> {
+    // Preserve the owner of a possibly visible draft until it has been
+    // checked in the target group and withdrawn after the supplement.
+    if pending["kind"] != "answer" || pending["composer_posted"] != true || !interrupted(&tx, q)? {
+        tx.execute("DELETE FROM kv WHERE key=?", [key])?;
+    }
     tx.commit()?;
     Ok(Recovery::Retry)
 }
