@@ -23,6 +23,7 @@ pub mod queue;
 pub mod receipts;
 pub mod record_cards;
 pub mod read_anchor;
+mod read_quote;
 #[cfg(all(windows,feature="native-ocr"))]
 pub mod reader;
 #[cfg(all(windows,feature="native-ocr"))]

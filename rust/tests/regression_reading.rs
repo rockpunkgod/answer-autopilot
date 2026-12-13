@@ -1902,29 +1902,323 @@ mod paging {
         }
     }
     #[test]
-    fn fs_read_075_stale_unread_does_not_assign_a_teacher_reply_to_every_student() {
-        use answer_autopilot::cursor::{reader_data, reader_roles::TeacherMemory};
-        struct Captures(Vec<usize>);
-        impl reader_data::Material for Captures {
-            fn photo(
-                &mut self,
-                _: &rusqlite::Connection,
-                index: usize,
-            ) -> Result<(String, Option<String>)> {
-                self.0.push(index);
-                Ok((
-                    "synthetic printed sentence".into(),
-                    Some("offline.jpg".into()),
-                ))
-            }
-            fn save_thumb(&mut self, index: usize, _: i64) {
-                assert_eq!(self.0.last(), Some(&index));
-            }
-            fn teacher_ack(&mut self, _: &str) -> Option<bool> {
-                panic!("no model")
+    fn fs_read_121_old_boundary_uses_the_unambiguous_durable_quote_after_restart() {
+        use answer_autopilot::cursor::reader_data;
+        let at = "2026-01-01T00:50:00+09:00";
+        let (dir, mut store) = fixture(&[("left", "老师好")], &[], at);
+        let mut old = message("left", "学生甲", "这两句话的语法要怎么判断");
+        old.fingerprint
+            .push_str("|这里是非常长的一段相同的引用开头");
+        old.extra =
+            json!({"quote":{"sender":"助教","text":"这里是非常长的一段相同的引用开头，第11空"}});
+        let mut new = old.clone();
+        new.extra["quote"]["text"] = "这里是非常长的一段相同的引用开头，第12空".into();
+        let intro = message("left", "学生甲", "老师好");
+        let db = store.connection_mut();
+        db.execute("UPDATE messages SET sender='学生甲'", [])
+            .unwrap();
+        db.execute("INSERT INTO messages(group_name,side,sender,kind,text,fingerprint,quote,role,seen_at) VALUES(?,'left','学生甲','text',?,?,?,'student',?)",
+            rusqlite::params![GROUP,old.text,old.fingerprint,old.extra["quote"].to_string(),at]).unwrap();
+        reader_data::save_boundary(db, GROUP, &[intro.record(), old.record()], at, "old", false)
+            .unwrap();
+        let mut saved = store
+            .get(&format!("read_boundary:{GROUP}"))
+            .unwrap()
+            .unwrap();
+        for part in saved["tail"].as_array_mut().unwrap() {
+            part.as_object_mut().unwrap().shift_remove("quote_key");
+        }
+        for part in saved["cursor_state"]["observations"]
+            .as_array_mut()
+            .unwrap()
+        {
+            part.as_object_mut().unwrap().shift_remove("quote_key");
+        }
+        let state = json!({"initialized":1,"error_count":0});
+        let mut st = Settings::load(dir.path());
+        let mut archive = CaseRecorder::open(dir.path()).unwrap();
+        archive.remember_page(None).unwrap();
+        let mut pages = Pages {
+            older: vec![],
+            shift: None,
+            asked: 0,
+            archive,
+            reactions: None,
+        };
+        for mode in ["shadow", "active"] {
+            st.values["read_cursor_mode"] = mode.into();
+            for (end, matched) in [(new.clone(), false), (old.clone(), true)] {
+                let latest = wrap(vec![intro.clone(), end], 0);
+                let req = Request {
+                    st: &st,
+                    group: GROUP,
+                    latest: &latest,
+                    at,
+                    epoch: utc(at).timestamp() as f64,
+                    expected: usize::from(!matched),
+                    signature: "changed",
+                    previous: 0,
+                    saved: &saved,
+                    group_state: &state,
+                    bottom: BottomEvidence {
+                        confirmed: true,
+                        stable: true,
+                        jump: false,
+                        gap: None,
+                        rounds: 1,
+                    },
+                };
+                let result = view(
+                    store.connection_mut(),
+                    &req,
+                    &mut pages,
+                    &mut Changes::default(),
+                );
+                if matched {
+                    let (rows, first) = result.unwrap();
+                    assert!(rows.is_empty() && !first);
+                } else if let Ok((rows, first)) = result {
+                    assert!(
+                        first && rows.iter().any(|m| m.extra["quote"] == new.extra["quote"]),
+                        "{mode} advanced past new material"
+                    );
+                }
             }
         }
-        for case in [
+    }
+
+    #[test]
+    fn fs_read_117_reply_quote_survives_saved_and_durable_anchor_reconstruction() {
+        use answer_autopilot::cursor::{
+            fingerprint::text_key, locator, read_anchor, reader_data, state,
+        };
+        let (dir, mut store) = fixture(&[], &[], "2025-12-31T12:00:00+09:00");
+        let at = "2026-01-01T00:50:00+09:00";
+        let make = |name: &str, n: u32| {
+            let mut m = message("left", "学生甲", "老师这里怎么判断呢");
+            let excerpt = format!("把前面的这句话连起来读就知道空格处的词性了，第{n}空");
+            m.extra = json!({"quote":{"text":excerpt,"sender":name}});
+            m.fingerprint = format!(
+                "{}|{}",
+                text_key(&m.text),
+                text_key(&excerpt).chars().take(20).collect::<String>()
+            );
+            m
+        };
+        let source = make("老师甲", 11);
+        let msg = source.record();
+        let db = store.connection_mut();
+        db.execute("INSERT INTO messages(group_name,side,sender,kind,text,fingerprint,quote,role,seen_at) VALUES(?,'left',?,'text',?,?,?,'student',?)",
+                rusqlite::params![GROUP,source.sender,source.text,source.fingerprint,source.extra["quote"].to_string(),at]).unwrap();
+        reader_data::save_boundary(db, GROUP, std::slice::from_ref(&msg), at, "old", false).unwrap();
+        let key = format!("read_boundary:{GROUP}");
+        let saved = store.get(&key).unwrap().unwrap();
+        let state = state::from_legacy(&saved, &[]);
+        let screen = saved["tail"].as_array().unwrap();
+        let history = answer_autopilot::store::rows(
+            store.connection(),
+            "SELECT side,kind,sender,text,fingerprint,quote,seen_at FROM messages",
+            [],
+        )
+        .unwrap();
+        for (name, n, same) in [
+            ("老师甲", 12, false),
+            ("老师乙", 11, false),
+            ("老师甲", 11, true),
+        ] {
+            let v = vec![make(name, n).record()];
+            assert_eq!(v[0]["fingerprint"], msg["fingerprint"]);
+            for tail in [screen.as_slice(), history.as_slice()] {
+                let found = read_anchor::history_anchor(&v, None, tail, at, "收到", false).0;
+                assert_eq!(found.is_some(), same, "unexpected anchor for {name} {n}");
+                // First-read reconciliation needs context even for a long
+                // single bubble. Supply the same minute in both observations.
+                let mut clock = message("center", "", "0:46").record();
+                clock["seen_at"] = at.into();
+                let mut timed_tail = tail.to_vec();
+                timed_tail.push(clock.clone());
+                let skip = reader_data::first_boundary(
+                    &[clock, v[0].clone()],
+                    &timed_tail,
+                    &Settings::load(dir.path()),
+                    at,
+                    &mut Changes::default(),
+                );
+                assert_eq!(skip, if same { 2 } else { 0 });
+            }
+            let now = state::observations(&v, at, 0);
+            assert_eq!(
+                !locator::match_sequence(&now, &state, "收到").is_empty(),
+                same
+            );
+            if !same {
+                let (err, _) =
+                    attempt_at(&dir, &mut store, vec![make(name, n)], true, 10, 1).unwrap_err();
+                assert!(err.to_string().contains("重新定位"));
+            }
+        }
+    }
+
+    #[test]
+    fn fs_read_113_one_disputed_slot_cannot_push_out_an_earlier_unread() {
+        check_disputed_slot("昨天 12:10", 3, true);
+    }
+
+    #[test]
+    fn fs_read_118_conflict_is_checked_in_the_whole_retained_batch() {
+        check_disputed_slot("0:46", 1, true);
+        check_disputed_slot("昨天 12:10", 1, false);
+    }
+
+    fn check_disputed_slot(clock: &str, expected: usize, retry: bool) {
+        use answer_autopilot::cursor::reader::record_read;
+        let (dir, mut store) = fixture(&[("right", STORED)], &[], "2025-12-31T12:00:00+09:00");
+        let st = Settings::load(dir.path());
+        let at = "2026-01-01T00:50:00+09:00";
+        let key = format!("unread:{GROUP}");
+        store
+            .put(&key, &json!({"count":expected,"opened":true}))
+            .unwrap();
+        let db = store.connection_mut();
+        let mut archive = CaseRecorder::open(dir.path()).unwrap();
+        archive.remember_page(None).unwrap();
+        let mut pages = Pages {
+            older: vec![],
+            shift: Some(160),
+            asked: 0,
+            archive,
+            reactions: None,
+        };
+        let mut earlier = vec![
+            message("center", "", clock),
+            message("left", "乙", "请讲前一个语法空"),
+            message("left", "甲", "请看第一篇最后一题的详细解释"),
+            message("left", "甲", "这道题怎么排除最后两个选项"),
+        ];
+        for (i, item) in earlier.iter_mut().enumerate() {
+            let y = 30 + 80 * i as i32;
+            item.bounds = [10, y, 340, y + 54];
+        }
+        for attempt in 0..2 {
+            let mut end = earlier[2..].to_vec();
+            if attempt == 0 {
+                end[0].text = "请讲第39题".into();
+                end[0].fingerprint = text_key(&end[0].text);
+            }
+            for item in &mut end {
+                item.bounds[1] -= 160;
+                item.bounds[3] -= 160;
+            }
+            pages.older.push(wrap(earlier.clone(), 1));
+            let latest = wrap(end, 0);
+            let group_state = answer_autopilot::store::rows(
+                db,
+                "SELECT initialized,error_count,last_error FROM groups WHERE name=?",
+                [GROUP],
+            )
+            .unwrap()
+            .remove(0);
+            let req = Request {
+                st: &st,
+                group: GROUP,
+                latest: &latest,
+                at,
+                epoch: utc(at).timestamp() as f64,
+                expected,
+                signature: "changed",
+                previous: 0,
+                saved: &Value::Null,
+                group_state: &group_state,
+                bottom: BottomEvidence {
+                    confirmed: true,
+                    stable: true,
+                    jump: false,
+                    gap: None,
+                    rounds: 1,
+                },
+            };
+            let got = view(db, &req, &mut pages, &mut Changes::default());
+            if attempt == 0 && retry {
+                let Err(err) = got else {
+                    panic!(
+                        "the first student was lost: {:?}",
+                        got.unwrap().0.iter().map(|b| b.name()).collect::<Vec<_>>()
+                    )
+                };
+                assert!(err.to_string().contains("两屏之间未能连上"));
+                record_read(db, GROUP, Some(&err), req.epoch, at).unwrap();
+                assert_eq!(
+                    answer_autopilot::store::rows(db, "SELECT key FROM kv WHERE key=?", [&key])
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            } else {
+                let (messages, first) = got.unwrap();
+                assert!(first);
+                if !retry {
+                    assert_eq!(messages.len(), 1);
+                    assert_eq!(messages[0].text, earlier[3].text);
+                    return;
+                }
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|m| m.side == "left")
+                        .map(|m| m.name())
+                        .collect::<Vec<_>>(),
+                    ["乙", "甲", "甲"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fs_read_114_new_clock_does_not_confirm_the_end_of_a_mixed_unread_batch() {
+        let (dir, mut store) = fixture(
+            &[("center", "12:00"), ("right", STORED)],
+            &[],
+            "2025-12-31T12:00:00+09:00",
+        );
+        std::fs::write(
+                    dir.path().join("config.json"),
+                    r#"{"read_cursor_mode":"shadow","staff_names":["合成助教"],"duty_hours":"","test_mode":false}"#,
+                ).unwrap();
+        let latest = || {
+            vec![
+                message("center", "", "0:46"),
+                message("left", "学生乙", "请讲一下第一处错误"),
+                message("left", "学生甲", "请讲一下第二处错误"),
+                message(
+                    "left",
+                    "合成助教",
+                    "＠学生甲 这里要看完整的主句，先找谓语。",
+                ),
+            ]
+        };
+        let result = attempt_at(&dir, &mut store, latest(), false, 0, 3);
+        let (err, asked) = result.unwrap_err();
+        assert!(err.to_string().contains("最新位置未确认"));
+        assert_eq!(asked, 0);
+        assert!(
+            store
+                .get(&format!("read_boundary:{GROUP}"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            attempt_at(&dir, &mut store, latest(), true, 10, 3)
+                .unwrap()
+                .1,
+            0
+        );
+        // No teacher boundary can hide the only student's message.
+        assert!(attempt_at(&dir, &mut store, latest()[..2].to_vec(), false, 20, 1).is_ok());
+    }
+
+    #[test]
+    fn fs_read_075_stale_unread_does_not_assign_a_teacher_reply_to_every_student() {
+        check_stale_replies(&[
             "reply",
             "quote",
             "reverse-quote",
@@ -1950,7 +2244,47 @@ mod paging {
             "notice",
             "timeline",
             "mid",
-        ] {
+        ]);
+    }
+
+    #[test]
+    fn fs_read_115_follow_the_ack_across_only_a_time_label() {
+        check_stale_replies(&["clock-reply", "clock-event", "clock-notice", "clock-other"]);
+    }
+
+    #[test]
+    fn fs_read_119_mixed_batch_timeout_warns_once_and_recovers_only_the_waiting_student() {
+        check_stale_replies(&["stalled"]);
+    }
+
+    #[test]
+    fn fs_read_123_mixed_batch_survives_an_older_frame_after_the_timeout() {
+        check_stale_replies(&["stalled-shifted"]);
+    }
+
+    fn check_stale_replies(cases: &[&str]) {
+        use answer_autopilot::cursor::{reader_data, reader_roles::TeacherMemory};
+        struct Captures(Vec<usize>);
+        impl reader_data::Material for Captures {
+            fn photo(
+                &mut self,
+                _: &rusqlite::Connection,
+                index: usize,
+            ) -> Result<(String, Option<String>)> {
+                self.0.push(index);
+                Ok((
+                    "synthetic printed sentence".into(),
+                    Some("offline.jpg".into()),
+                ))
+            }
+            fn save_thumb(&mut self, index: usize, _: i64) {
+                assert_eq!(self.0.last(), Some(&index));
+            }
+            fn teacher_ack(&mut self, _: &str) -> Option<bool> {
+                panic!("no model")
+            }
+        }
+        for &case in cases {
             let (dir, mut store) = fixture(&[("right", STORED)], &[], "2025-12-31T12:00:00+09:00");
             let db = store.connection_mut();
             let mut st = Settings::load(dir.path());
@@ -1963,10 +2297,24 @@ mod paging {
                 ""
             });
             st.values["duty_timezone"] = json!("Asia/Tokyo");
+            if case.starts_with("stalled") {
+                st.values["read_cursor_mode"] = json!("shadow");
+                st.values["ack_deadline_minutes"] = json!(15);
+                st.values["settle_seconds"] = json!(120);
+                db.execute(
+                        "INSERT INTO messages(id,group_name,side,kind,text,fingerprint,role,seen_at)
+                         VALUES(0,?,'center','text','12:00','1200','system','2025-12-31T12:00:00+09:00')",
+                        [GROUP],
+                    ).unwrap();
+            }
             if case == "closed" {
                 db.execute("UPDATE groups SET enabled=0", []).unwrap();
             }
-            let at = "2026-01-01T00:50:00+09:00";
+            let at = if case.starts_with("stalled") {
+                "2026-01-01T01:11:00+09:00"
+            } else {
+                "2026-01-01T00:50:00+09:00"
+            };
             let epoch = utc(at).timestamp() as f64;
             let mut fresh = vec![
                 message("left", "学生乙", "请讲解这道题的第二处错误"),
@@ -1991,7 +2339,8 @@ mod paging {
                 "left",
                 "合成助教",
                 match case {
-                    "ack" | "last-ack" | "continued" | "notice" | "timeline" => "＠学生甲 收到",
+                    "ack" | "last-ack" | "continued" | "notice" | "timeline" | "clock-reply"
+                    | "clock-event" | "clock-notice" | "clock-other" => "＠学生甲 收到",
                     "compact" => "＠学生甲这道题要用过去时。",
                     "compact-ack" => "＠学生甲收到",
                     "compact-long" => "＠学生甲收到，老师马上看～",
@@ -2005,10 +2354,26 @@ mod paging {
                 },
             );
             if case.ends_with("quote") {
-                reply.extra =
-                    json!({"quote":{"sender":"学生甲","text":"请讲解这道题的第二处错误"}});
+                reply.extra = json!({"quote":{"sender":"学生甲","text":"请讲解这道题的第二处错误"}});
             }
             fresh.push(reply);
+            if case.starts_with("clock-") {
+                let label = if case == "clock-event" {
+                    "群公告已更新"
+                } else {
+                    "0:46"
+                };
+                fresh.push(message("center", "", label));
+                if case == "clock-other" {
+                    fresh.push(message("left", "学生乙", "还有一个问题"));
+                }
+                let text = if case == "clock-notice" {
+                    "请大家留意下次上课的时间。"
+                } else {
+                    "这里要看完整的主句，先找谓语。"
+                };
+                fresh.push(message("left", "合成助教", text));
+            }
             if case == "timeline" {
                 fresh.push(message("center", "", "0:46"));
             }
@@ -2053,6 +2418,9 @@ mod paging {
             if case == "self" {
                 fresh.push(message("right", "", "以前已经发过的独立讲解"));
             }
+            if case == "stalled-shifted" {
+                fresh.truncate(3);
+            }
             let expected = if case == "no-count" {
                 0
             } else {
@@ -2061,6 +2429,9 @@ mod paging {
             let mut archive = CaseRecorder::open(dir.path()).unwrap();
             archive.remember_page(None).unwrap();
             let mut messages = vec![message("left", "旧学生", "这是未读角标之前的历史题")];
+            if case.starts_with("stalled") {
+                messages.push(message("center", "", "0:46"));
+            }
             messages.extend(fresh);
             let split = if case == "reply" || case == "photo" {
                 13
@@ -2108,6 +2479,58 @@ mod paging {
                 previous: 0,
                 group_state: &state,
             };
+            if case.starts_with("stalled") {
+                use answer_autopilot::cursor::reader::record_read;
+                let older = wrap(
+                    vec![
+                        message("center", "", "昨天 10:00"),
+                        message("left", "旧学生", "第一道已经讲过的题"),
+                        message("left", "旧学生", "第二道已经讲过的题"),
+                        message("left", "旧学生", "第三道已经讲过的题"),
+                    ],
+                    0,
+                );
+                for delta in [0, 10, 30, 70, 150, 310, 610, 660, 960] {
+                    let state = answer_autopilot::store::rows(
+                        db,
+                        "SELECT initialized,last_error,error_count FROM groups WHERE name=?",
+                        [GROUP],
+                    )
+                    .unwrap()
+                    .remove(0);
+                    let tick = (utc(at) - chrono::TimeDelta::seconds(1260 - delta)).to_rfc3339();
+                    let mut attempt = make_request(expected);
+                    attempt.group_state = &state;
+                    attempt.at = &tick;
+                    attempt.epoch = utc(&tick).timestamp() as f64;
+                    attempt.bottom.confirmed = false;
+                    if delta == 960 && case == "stalled-shifted" {
+                        attempt.latest = &older;
+                    }
+                    let Err(err) = view(db, &attempt, &mut pages, &mut Changes::default()) else {
+                        panic!("must not dismiss the unread batch without checking the endpoint")
+                    };
+                    record_read(db, GROUP, Some(&err), attempt.epoch, &tick).unwrap();
+                    if delta >= 660 {
+                        assert!(err.to_string().contains("未答学生"));
+                        let retry: f64 = db
+                            .query_row("SELECT retry_at FROM groups WHERE name=?", [GROUP], |r| {
+                                r.get(0)
+                            })
+                            .unwrap();
+                        assert_eq!(retry, attempt.epoch + 300.);
+                    }
+                    let notices: i64 = db
+                        .query_row(
+                            "SELECT COUNT(*) FROM events WHERE text LIKE '%未答学生%' AND level='WARN'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(notices, i64::from(delta >= 660));
+                    assert_eq!(pages.asked, 0);
+                }
+            }
             let mut changes = Changes::default();
             let (new, first) = view(db, &make_request(expected), &mut pages, &mut changes)
                 .unwrap_or_else(|e| panic!("{case}: {e:?}"));
@@ -2129,6 +2552,17 @@ mod paging {
             )
             .unwrap();
             reader_data::save_boundary(db, GROUP, &rows, at, "frame", replay).unwrap();
+            if case.starts_with("stalled") {
+                answer_autopilot::cursor::reader::record_read(db, GROUP, None, epoch, at).unwrap();
+                let pending: i64 = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM kv WHERE key=?",
+                        [format!("unconfirmed_reads:{GROUP}")],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(pending, 0);
+            }
             let json: String = db
                 .query_row(
                     "SELECT value FROM kv WHERE key=?",
@@ -2240,7 +2674,7 @@ mod paging {
                     assert_eq!(active[1]["student"], "学生丙");
                 }
                 "ack" | "again" | "fallback" | "configured" | "compact-ack" | "compact-long"
-                | "notice" | "timeline" => {
+                | "notice" | "timeline" | "clock-event" | "clock-notice" | "clock-other" => {
                     assert_eq!(active.len(), 2, "{case} {active:?}");
                     assert_eq!(active[0]["student"], "学生乙");
                     assert_eq!(active[1]["student"], "学生甲");

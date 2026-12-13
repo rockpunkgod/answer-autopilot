@@ -55,7 +55,17 @@ pub(super) fn unanswered(
             continue;
         }
         if row["side"] != "left" {
-            acknowledged = None;
+            // A single time divider is not a new speaker. A recall, notice,
+            // or another divider breaks the link to the acknowledgement.
+            acknowledged = match acknowledged.take() {
+                Some((teacher, name, true))
+                    if row["side"] == "center"
+                        && crate::cursor::locator::clock_time(s(row, "text"), at).is_some() =>
+                {
+                    Some((teacher, name, false))
+                }
+                _ => None,
+            };
             continue;
         }
         let sender = s(row, "sender");
@@ -64,7 +74,7 @@ pub(super) fn unanswered(
             let ack = roles::teacher_ack_text(st, s(row, "text"));
             // A named acknowledgement can be followed immediately by the
             // teacher's actual explanation without a second mention.
-            if let Some((teacher, name)) = acknowledged.take()
+            if let Some((teacher, name, _)) = acknowledged.take()
                 && targets.is_none()
                 && sender == teacher
                 && !ack
@@ -83,7 +93,7 @@ pub(super) fn unanswered(
                     if let Some(indices) = pending.get_mut(&name) {
                         indices.push(i);
                         if single {
-                            acknowledged = Some((sender, name));
+                            acknowledged = Some((sender, name, true));
                         }
                     }
                 } else {

@@ -383,6 +383,7 @@ pub(crate) fn anchor(
         if ["kind", "side", "sender", "cut", "sender_cut", "clock"]
             .iter()
             .any(|&k| prev[k] != now[k])
+            || crate::cursor::read_quote::conflict(prev, now)
             || !aligned
                 && prev["y"].as_i64()?.abs_diff(now["y"].as_i64()?) > 4
                 && !(suffix_confirmed
@@ -477,6 +478,7 @@ pub(crate) fn repeated_tail(
             && ack["clock"] == reply["clock"]
             && q["text"] == question["text"]
             && q["fingerprint"] == question["fingerprint"]
+            && !crate::cursor::read_quote::conflict(question, q)
             && ack["text"].as_str().and_then(words).as_ref() == Some(&label)
     };
     // If the saved screen already contained both copies, moving its
@@ -492,6 +494,7 @@ pub(crate) fn repeated_tail(
             && q["clock"] == question["clock"]
             && ack["clock"] == reply["clock"]
             && q["fingerprint"] == question["fingerprint"]
+            && !crate::cursor::read_quote::conflict(question, q)
             && (ack["fingerprint"] == reply["fingerprint"]
                 || ack["text"].as_str().and_then(words).as_ref() == Some(&label))
     }) {
@@ -754,6 +757,15 @@ mod tests {
         assert_eq!(anchor(pair, &saved, &view, AT, 0), Some(last));
         let same_frame = still(&b, CHAT, &new).unwrap();
         assert_eq!(anchor(same_frame, &saved, &view, AT, 0), Some(last));
+        let mut quoted = view.clone();
+        quoted[4]["side"] = json!("left");
+        quoted[4]["sender"] = json!("乙");
+        quoted[4]["fingerprint"] = json!("合成内容较长的同文问题|前文完全相同的引用");
+        quoted[4]["extra"] = json!({"quote":{"sender":"甲","text":"前文完全相同的引用 11"}});
+        let snapshot = json!({"cursor_state":state::captured(&quoted, AT, &[])});
+        assert_eq!(anchor(pair, &snapshot, &quoted, AT, 0), Some(last));
+        quoted[4]["extra"]["quote"]["text"] = json!("前文完全相同的引用 12");
+        assert_eq!(anchor(pair, &snapshot, &quoted, AT, 0), None);
         assert!(still(&a, CHAT, &old).is_none());
         for (x, y) in [(42, 420), (120, 420), (42, 500)] {
             let mut changed = b.clone();

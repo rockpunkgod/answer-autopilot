@@ -3185,6 +3185,144 @@
       "historical_ref": "AA-147 模拟额外两秒检查和发出时系统校时，保护读群间隔和读回消息的优先级。"
     },
     {
+      "case_id": "FS-READ-113",
+      "domain": "reading",
+      "title": "同一纵向位置的两份冲突文字只占一个未读位置，缩小步幅后收齐前一名学生",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_113_one_disputed_slot_cannot_push_out_an_earlier_unread",
+      "historical_ref": "AA-149，过期读位下跨屏三条未读，保护第一条和原角标"
+    },
+    {
+      "case_id": "FS-READ-114",
+      "domain": "reading",
+      "title": "有新时刻但未确认到底时保留可能被助教回复遮住的学生",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_114_new_clock_does_not_confirm_the_end_of_a_mixed_unread_batch",
+      "historical_ref": "AA-149，没有助教回复的普通学生消息照常读取"
+    },
+    {
+      "case_id": "FS-READ-115",
+      "domain": "reading",
+      "title": "助教点名确认与讲解之间只隔一个时间标签时不重收已答题",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_115_follow_the_ack_across_only_a_time_label",
+      "historical_ref": "AA-149，保留系统通知、群公告和其他学生插话的隔离"
+    },
+    {
+      "case_id": "FS-READ-116",
+      "domain": "reading",
+      "title": "同文追问的引用前二十字相同时，引用不同不作跨屏接点",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_sequence",
+      "test_name": "fs_read_116_quoted_prompts_with_the_same_visible_prefix_do_not_join",
+      "historical_ref": "AA-150，有位移及未测到位移的跨屏读取"
+    },
+    {
+      "case_id": "FS-READ-117",
+      "domain": "reading",
+      "title": "读位重建保留引文差异，不让指纹前缀相同的另一条引用越过旧读位",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_117_reply_quote_survives_saved_and_durable_anchor_reconstruction",
+      "historical_ref": "AA-150，检验持久化消息、屏幕尾部和版本化观察记录"
+    },
+    {
+      "case_id": "FS-READ-118",
+      "domain": "reading",
+      "title": "近期时间标签提前了保留起点时也核对跨屏冲突",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_118_conflict_is_checked_in_the_whole_retained_batch",
+      "historical_ref": "AA-149，角标只有一条，保留范围内有同位冲突时重读，范围外不阻塞"
+    },
+    {
+      "case_id": "FS-READ-119",
+      "domain": "reading",
+      "title": "助教回复遮住未答学生，超过确认时限只告警一次并恢复正常退避",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_119_mixed_batch_timeout_warns_once_and_recovers_only_the_waiting_student",
+      "historical_ref": "AA-149，保留未读，确认到底后只恢复待答学生，再读不建单"
+    },
+    {
+      "case_id": "FS-TICKET-072",
+      "domain": "ticket",
+      "title": "同一批相同追问的不同引用分别保留，同一来源兼容 JSON 键序差异",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_072_same_words_on_distinct_quotes_stay_in_one_ticket",
+      "historical_ref": "AA-150，覆盖同一前缀的不同原句、不同作者和无引用"
+    },
+    {
+      "case_id": "FS-TICKET-073",
+      "domain": "ticket",
+      "title": "两条同文语法追问分别保留引文，重复规划不合并或复制",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_073_parallel_grammar_followups_keep_both_quoted_prompts",
+      "historical_ref": "AA-150，两个 which 例句和独立写作任务"
+    },
+    {
+      "case_id": "FS-TICKET-074",
+      "domain": "ticket",
+      "title": "两条相同语法提问的作答提示各取自己的原句",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "brain::conversation::fs_ticket_074_equal_requests_are_answered_against_their_own_quotes",
+      "historical_ref": "AA-150，两个 that 例句分别传递，不带另一题或检索答案"
+    },
+    {
+      "case_id": "FS-READ-120",
+      "domain": "reading",
+      "title": "置顶遮挡时相同位置的不同引文不重复计数",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_sequence",
+      "test_name": "fs_read_120_pinned_quote_conflict_cannot_count_as_an_extra_slot",
+      "historical_ref": "AA-150，同槽冲突改小步，后续相同地标不得吞掉最早学生"
+    },
+    {
+      "case_id": "FS-READ-121",
+      "domain": "reading",
+      "title": "重启读取旧版读位时，按同批尾部补回可确认的引文",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_121_old_boundary_uses_the_unambiguous_durable_quote_after_restart",
+      "historical_ref": "AA-150，分别覆盖新版定位与并跑定位，原引文可续读，换题不得吞掉"
+    },
+    {
+      "case_id": "FS-READ-122",
+      "domain": "reading",
+      "title": "英语缩写与物主代词分开，直弯撇号与字间空格兼容",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_sequence",
+      "test_name": "fs_read_122_contractions_are_distinct_but_typographic_apostrophes_are_equivalent",
+      "historical_ref": "AA-150，同前缀引文用完整的带撇号单词比对"
+    },
+    {
+      "case_id": "FS-READ-123",
+      "domain": "reading",
+      "title": "混合未读等待超时切到更早画面，仍保留原批并在确认到底后恢复",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_123_mixed_batch_survives_an_older_frame_after_the_timeout",
+      "historical_ref": "AA-149，超时一次告警，换画面不清未读，只接回未答学生"
+    },
+    {
       "case_id": "FS-INFRA-038",
       "domain": "infrastructure",
       "title": "工作进程存活时核对本次启动后读群与企微缺窗证据",

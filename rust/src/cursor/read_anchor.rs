@@ -5,7 +5,7 @@ use super::{
         read_own_lines_alone, read_own_lines_variant, read_sender_variant, text_key,
     },
     ledger::event_timestamp_value,
-    receipts::same,
+    read_quote, receipts,
 };
 use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, Timelike};
 use regex::Regex;
@@ -16,6 +16,9 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 fn clean(v: &Value) -> bool {
     v["sender_cut"] != true && !s(v, "sender").is_empty()
+}
+fn same(a: &Value, b: &Value) -> bool {
+    receipts::same(a, b) && !read_quote::conflict(a, b)
 }
 fn old(m: &Value) -> Vec<&Value> {
     m["extra"]["previous_observations"]
@@ -215,6 +218,7 @@ impl Search<'_> {
                 && r["kind"] == m["kind"]
                 && !s(r, "fingerprint").is_empty()
                 && r["fingerprint"] == m["fingerprint"]
+                && !read_quote::conflict(m, r)
                 && (m["side"] == "right" || clean(m) && clean(r) && m["sender"] == r["sender"])
         };
         if !exact(a, x)
@@ -245,6 +249,9 @@ impl Search<'_> {
     fn variant_at(&self, end: usize, stored: &[(usize, &Value)], pos: usize) -> bool {
         let (index, m) = self.current[end];
         let (j, r) = stored[pos];
+        if read_quote::conflict(m, r) {
+            return false;
+        }
         read_sender_variant(m, r)
             || read_own_lines_variant(m, r)
             || end > 0
@@ -325,7 +332,8 @@ impl Search<'_> {
                 {
                     if run == stored.len()
                         || !(same(before, stored[stored.len() - run - 1].1)
-                            || read_sender_variant(before, stored[stored.len() - run - 1].1))
+                            || read_sender_variant(before, stored[stored.len() - run - 1].1)
+                                && !read_quote::conflict(before, stored[stored.len() - run - 1].1))
                     {
                         break;
                     }
@@ -421,6 +429,7 @@ fn sequence(
                 ["kind", "side", "sender", "fingerprint"]
                     .iter()
                     .all(|&k| last.get(k) == v.get(k))
+                    && !read_quote::conflict(last, v)
             }) {
                 continue;
             }
@@ -778,6 +787,7 @@ pub(super) fn restored_pair(
             && a["kind"] == b["kind"]
             && !s(a, "fingerprint").is_empty()
             && a["fingerprint"] == b["fingerprint"]
+            && !read_quote::conflict(a, b)
             && a["sender"] == b["sender"]
     };
     // Bind the recovered database row to this exact capture, then require

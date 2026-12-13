@@ -42,6 +42,120 @@ fn message(world_y: i32, start: i32, text: &str, sender: &str) -> ChatMessage {
 }
 
 #[test]
+fn fs_read_122_contractions_are_distinct_but_typographic_apostrophes_are_equivalent() {
+    use answer_autopilot::cursor::reader::sequence::wrap;
+    let quoted = |y, text: &str| {
+        let mut m = message(y, 0, "老师为什么这里不能换这个词呀", "甲");
+        m.fingerprint
+            .push_str("|前面这段印刷文字相同后面的搭配不一样");
+        m.extra = json!({"quote":{"sender":"合成助教","text":format!("前面这段印刷文字相同后面的搭配不一样 {text}")}});
+        m
+    };
+    let previous = wrap(
+        vec![message(10, 0, "前面的问题", "乙"), quoted(80, "it's")],
+        1,
+    );
+    for (word, matched) in [
+        ("its", false),
+        ("it’s", true),
+        ("it ’ s", true),
+        ("IT'S", true),
+    ] {
+        let current = wrap(vec![quoted(0, word), message(35, 0, "后面的问题", "丙")], 0);
+        assert_eq!(
+            fresh_join(previous.clone(), &current, &current, Some(80)).is_some(),
+            matched,
+            "{word}"
+        );
+    }
+}
+
+#[test]
+fn fs_read_120_pinned_quote_conflict_cannot_count_as_an_extra_slot() {
+    let (bottom, up) = (frame(40), frame(20));
+    let quoted = |start, n| {
+        let mut m = message(78, start, "老师这里怎么判断呢", "甲");
+        m.fingerprint.push_str("|合成引用前面的相同片段完整");
+        m.extra = json!({"quote":{"sender":"合成助教","text":format!("合成引用前面的相同片段完整，第{n}空")}});
+        m
+    };
+    let first = wrap_viewport(
+        vec![quoted(40, 12), message(112, 40, "下一个问题", "甲")],
+        0,
+        (&bottom, CHAT, VISIBLE),
+    );
+    for i in [11, 12] {
+        let (older, shift) = history_page(
+            vec![
+                message(33, 20, "最早的一个问题", "乙"),
+                quoted(20, i),
+                message(112, 20, "下一个问题", "甲"),
+            ],
+            1,
+            (&bottom, CHAT, VISIBLE),
+            (&up, CHAT, VISIBLE),
+        );
+        assert_eq!(shift, Some(20));
+        let rows = fresh_join(older, &first, &first, shift);
+        if i == 11 {
+            assert!(
+                rows.is_none(),
+                "a confirmed conflict must trigger a smaller scroll step"
+            );
+        } else {
+            let rows = rows.unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].name(), "乙");
+        }
+    }
+}
+
+#[test]
+fn fs_read_116_quoted_prompts_with_the_same_visible_prefix_do_not_join() {
+    use answer_autopilot::cursor::{fingerprint::text_key, reader::sequence::wrap};
+    let quoted = |y, sender: &str, number| {
+        let excerpt = format!("把前面的这句话连起来读就知道空格处的词性了，第{number}空");
+        let mut m = message(y, 0, "老师这里怎么判断呢", "甲");
+        m.fingerprint = format!(
+            "{}|{}",
+            text_key(&m.text),
+            text_key(&excerpt).chars().take(20).collect::<String>()
+        );
+        m.extra = json!({"quote":{"sender":sender,"text":excerpt}});
+        m
+    };
+    let older = wrap(
+        vec![
+            message(10, 0, "请看前面的问题", "乙"),
+            quoted(80, "老师甲", 11),
+        ],
+        1,
+    );
+    for (name, n, same) in [
+        ("老师甲", 12, false),
+        ("老师乙", 11, false),
+        ("老师甲", 11, true),
+    ] {
+        let end = wrap(
+            vec![quoted(0, name, n), message(35, 0, "我还想问下一题", "丙")],
+            0,
+        );
+        assert_eq!(older[1].fingerprint, end[0].fingerprint);
+        assert_eq!(
+            join(older.clone(), &end, None).len(),
+            if same { 3 } else { 4 }
+        );
+        let combined = fresh_join(older.clone(), &end, &end, None);
+        assert_eq!(combined.is_some(), same);
+        if same {
+            assert_eq!(combined.unwrap().len(), 3);
+        }
+        let shifted = fresh_join(older.clone(), &end, &end, Some(80));
+        assert!(!matches!(shifted.as_deref(),Some(r) if r.len()==3 && !same));
+    }
+}
+
+#[test]
 fn fs_read_073_partial_ocr_cannot_count_the_same_slots_twice() {
     use answer_autopilot::cursor::reader::sequence::wrap;
     let page = |shift| {

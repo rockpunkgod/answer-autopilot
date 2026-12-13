@@ -199,6 +199,19 @@ pub fn record_student(
     Ok(result)
 }
 
+// The visible reply and its quoted source are stored separately. The fingerprint
+// only includes a short prefix of the quote, which may be shared by several tasks.
+fn same_quote(previous: Option<&str>, current: Option<&str>) -> bool {
+    let (a, b) = (previous.unwrap_or("").trim(), current.unwrap_or("").trim());
+    a == b
+        || !a.is_empty()
+            && !b.is_empty()
+            && matches!(
+                (serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b)),
+                (Ok(x), Ok(y)) if x == y
+            )
+}
+
 pub(crate) fn record_student_in_batch(
     db: &mut Connection,
     msg: &StudentMessage<'_>,
@@ -213,7 +226,7 @@ pub(crate) fn record_student_in_batch(
     let qid = attach(&tx, msg, local_intent, now, at)?;
     let duplicate = {
         let mut stmt = tx.prepare_cached(
-            "SELECT text,image_path FROM screen_messages WHERE question_id=? AND group_name=? AND sender=? AND role='student' AND kind=? AND seen_at=?",
+            "SELECT text,image_path,quote FROM screen_messages WHERE question_id=? AND group_name=? AND sender=? AND role='student' AND kind=? AND seen_at=?",
         )?;
         let matches = stmt.query_map(params![qid, msg.group, msg.sender, msg.kind, at], |row| {
             let text_field = |index: usize| match row.get_ref(index)? {
@@ -222,13 +235,14 @@ pub(crate) fn record_student_in_batch(
             };
             let text = text_field(0)?;
             let image_path = text_field(1)?;
-            Ok(match msg.kind {
+            let same_body = match msg.kind {
                 "text" => text.is_some_and(|text| text.trim() == msg.text.trim()),
                 "image" => msg.image_path.is_some_and(|path| {
                     !path.is_empty() && image_path.as_deref() == Some(path)
                 }),
                 _ => false,
-            })
+            };
+            Ok(same_body && same_quote(text_field(2)?.as_deref(), msg.quoted_json))
         })?;
         // As before, read the whole result so any malformed row is reported.
         let mut duplicate = false;

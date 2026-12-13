@@ -165,6 +165,9 @@ pub fn match_sequence(view: &[Value], state: &Value, ack: &str) -> Vec<Value> {
     };
     let mut out = Vec::new();
     for (end, &(index, o)) in current.iter().enumerate() {
+        if super::read_quote::conflict(o, last) {
+            continue;
+        }
         let ordinary = same(o, last, 0.8, 0.88);
         let variant = !ordinary && variant_at(end, stored.len() - 1);
         if variant
@@ -188,6 +191,7 @@ pub fn match_sequence(view: &[Value], state: &Value, ack: &str) -> Vec<Value> {
                 && prev["side"] == "left"
                 && prev["kind"] == "text"
                 && string(prev, "fingerprint").chars().count() >= 15
+                && !super::read_quote::conflict(current[end - 1].1, prev)
                 && same(current[end - 1].1, prev, 0.8, 0.88)
                 && ack_name_variant(
                     string(o, "fingerprint"),
@@ -205,6 +209,9 @@ pub fn match_sequence(view: &[Value], state: &Value, ack: &str) -> Vec<Value> {
         while run <= end && run < stored.len() {
             let previous = end - run;
             let pos = stored.len() - 1 - run;
+            if super::read_quote::conflict(current[previous].1, stored[pos]) {
+                break;
+            }
             let ordinary_pair = same(current[previous].1, stored[pos], 0.8, 0.88);
             if !ordinary_pair && !variant_at(previous, pos) {
                 break;

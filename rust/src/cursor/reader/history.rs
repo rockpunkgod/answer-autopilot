@@ -41,17 +41,52 @@ fn unconfirmed<T>(
     now: f64,
     searched: bool,
 ) -> Result<T> {
-    put(
-        db,
-        &unconfirmed_key(g),
-        &json!({
-            "since": waiting["since"].as_f64().unwrap_or(now),
-            "last": now,
-            "reads": waiting["reads"].as_u64().unwrap_or(0) + 1,
-            "searched": searched,
-        }),
-    )?;
-    Err(Error::Viewport(UNCONFIRMED.into()))
+    retry_unconfirmed(db, g, waiting, now, searched, None)
+}
+
+const MIXED: &str = "最新位置未确认，助教回复之前可能有未答学生，保留未读继续重试";
+
+fn wait_mixed<T>(
+    db: &Connection,
+    r: &Request<'_>,
+    last: i64,
+    waiting: &Value,
+    warned: bool,
+) -> Result<T> {
+    let overdue = waiting["reads"].as_u64().unwrap_or(0) >= 3
+        && waiting["since"].as_f64()
+            .is_some_and(|t| r.epoch >= t + unconfirmed_budget(r.st));
+    if overdue && !warned {
+        notice(db, r.group, None, r.at, "WARN", MIXED)?;
+    }
+    let mixed = json!({"last_id":last, "expected":r.expected, "warned":warned || overdue});
+    retry_unconfirmed(db, r.group, waiting, r.epoch, true, Some(mixed))
+}
+
+fn retry_unconfirmed<T>(
+    db: &Connection,
+    g: &str,
+    waiting: &Value,
+    now: f64,
+    searched: bool,
+    mixed: Option<Value>,
+) -> Result<T> {
+    let mut next = json!({
+        "since": waiting["since"].as_f64().unwrap_or(now),
+        "last": now,
+        "reads": waiting["reads"].as_u64().unwrap_or(0) + 1,
+        "searched": searched,
+    });
+    let mut reason = UNCONFIRMED;
+    if let Some(batch) = mixed {
+        if batch["warned"] == true {
+            // Leave the expired fast retry schedule and use regular viewport backoff.
+            reason = MIXED;
+        }
+        next["mixed"] = batch;
+    }
+    put(db, &unconfirmed_key(g), &next)?;
+    Err(Error::Viewport(reason.into()))
 }
 pub struct Older {
     pub rows: Vec<Bubble>,
@@ -283,8 +318,8 @@ pub fn view(
 // missed the bottom bubbles. Resolve only a saved, identical raw screen.
 const SAME_BADGE: &str = "角标已到，画面仍为上次已读内容，保留未读等待刷新";
 
-fn checked_reread(db: &Connection, r: &Request<'_>) -> Result<Option<usize>> {
-    let Some(old) = r.saved["cursor_state"]["observations"].as_array() else {
+fn checked_reread(db: &Connection, r: &Request<'_>, saved: &Value) -> Result<Option<usize>> {
+    let Some(old) = saved["cursor_state"]["observations"].as_array() else {
         return Ok(None);
     };
     let Some(last) = old.iter().rfind(|m| m["side"] != "center") else {
@@ -294,6 +329,7 @@ fn checked_reread(db: &Connection, r: &Request<'_>) -> Result<Option<usize>> {
     let same = |a: &Value, b: &Value| {
         ["side", "kind", "sender", "fingerprint", "text", "y", "cut", "sender_cut"]
             .iter().all(|&k| a[k] == b[k])
+            && !crate::cursor::read_quote::conflict(a, b)
             && (a["clock"] == b["clock"] || b["side"] != "center" && b["clock"].is_null())
     };
     let complete = now.len() >= old.len()
@@ -343,13 +379,14 @@ fn select_view(
     changes: &mut read_anchor::Changes,
 ) -> Result<(Vec<Bubble>, bool)> {
     let g = r.group;
-    let saved = r.saved;
     let tail_all = crate::store::rows(
         db,
-        "SELECT id,side,kind,sender,fingerprint,text,seen_at FROM screen_messages WHERE group_name=? AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 600",
+        "SELECT id,side,kind,sender,fingerprint,text,seen_at,quote FROM screen_messages WHERE group_name=? AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 600",
         [g],
     )?;
     let tail = record_cards::collapse_cards(&tail_all);
+    let enriched = crate::cursor::read_quote::restore(r.saved, &tail);
+    let saved = enriched.as_ref();
     let last = tail.first().and_then(|r| r["id"].as_i64()).unwrap_or(0);
     let screen_tail = if reader_data::boundary_matches(db, g, saved, last)? {
         saved["tail"]
@@ -363,17 +400,37 @@ fn select_view(
     if configured == "active" && !r.bottom.confirmed {
         return Err(Error::Viewport("最新位置未确认，保留已读位置".into()));
     }
+    // A transient old viewport must not turn a previously identified mixed
+    // batch into an ordinary timeout. Its identity survives client restarts,
+    // while only recent reads on a monotone timeline count toward the budget.
+    let prior = ledger::kv(db, &unconfirmed_key(g))?.unwrap_or(Value::Null);
+    let waiting = if prior["last"].as_f64().is_some_and(|t| {
+        (0.0..=LAPSED).contains(&(r.epoch - t))
+            && prior["since"].as_f64().is_none_or(|since| since <= t)
+    }) {
+        &prior
+    } else {
+        &Value::Null
+    };
+    let batch = &prior["mixed"];
+    // Unread counts for an opened batch never shrink (see note_unread).
+    // A smaller count or a new durable tail belongs to a different batch.
+    let pending = configured == "shadow" && last > 0 && batch["last_id"] == last
+        && batch["expected"].as_u64().is_some_and(|n| n > 0 && n <= r.expected as u64);
+    if pending && !r.bottom.confirmed {
+        return wait_mixed(db, r, last, waiting, batch["warned"] == true);
+    }
     let reactions = h.reactions().filter(|_| configured == "shadow" && r.bottom.confirmed);
     let same_screen = screen_tail.is_some() && !r.signature.is_empty()
         && saved["signature"] == r.signature;
-    if same_screen {
+    if same_screen && !pending {
         if r.expected == 0 {
             return Ok((vec![], false));
         }
         // Legacy reads provide stable scroll evidence but never measure gap.
         // This matches a saved screen, without claiming a confirmed bottom.
         if (r.bottom.confirmed || configured == "legacy" && r.bottom.stable && !r.bottom.jump)
-            && let Some(start) = checked_reread(db, r)?
+            && let Some(start) = checked_reread(db, r, saved)?
         {
             return Ok((r.latest[start..].to_vec(), false));
         }
@@ -384,13 +441,6 @@ fn select_view(
     // Our bubbles stored only in part are compared by the text we sent.
     let sent_tail = read_anchor::with_sent_text(&tail, &ledger);
     let sent_screen = screen_tail.map(|t| read_anchor::with_sent_text(t, &ledger));
-    // Reads since the last completed one that had no such evidence and no read position.
-    let waiting = crate::cursor::ledger::kv(db, &unconfirmed_key(g))?
-        .filter(|w| w["last"].as_f64().is_some_and(|t| {
-            (0.0..=LAPSED).contains(&(r.epoch - t))
-                && w["since"].as_f64().is_none_or(|since| since <= t)
-        }))
-        .unwrap_or(Value::Null);
     let unconfirmed_reads = waiting["reads"].as_u64().unwrap_or(0);
     let searched = waiting["searched"] == true;
     let mode = if configured == "active" && r.previous != 0 && (truthy(saved) || !tail.is_empty()) {
@@ -526,7 +576,7 @@ fn select_view(
         }
         // A fallback match on a new copy of the old question and reaction
         // cannot overrule the unread count or a conflicting timestamp.
-        if (reactions.is_some() || same_screen && r.expected > 0) && let Some(i) = anchor {
+        if (reactions.is_some() || pending || same_screen && r.expected > 0) && let Some(i) = anchor {
             let conflict = screen_tail.is_some() && state["boundary_time"].is_string()
                 && observations(&all[..=i], &times, r.at).last().is_some_and(|row| {
                     row["clock"].is_string() && row["clock"] != state["boundary_time"]
@@ -551,7 +601,7 @@ fn select_view(
             && (unconfirmed_reads < 3 || searched)
         {
             h.restore()?;
-            return unconfirmed(db, g, &waiting, r.epoch, searched);
+            return unconfirmed(db, g, waiting, r.epoch, searched);
         }
         if anchor.is_none() && !initialized && !active {
             h.restore()?;
@@ -655,7 +705,7 @@ fn select_view(
         }
         if old_first && !evidence && !overdue {
             h.restore()?;
-            return unconfirmed(db, g, &waiting, r.epoch, searched);
+            return unconfirmed(db, g, waiting, r.epoch, searched);
         }
         if old_first {
             record!(
@@ -690,9 +740,18 @@ fn select_view(
                 true,
                 (date && pages > 0).then_some(unread_pool),
             )?;
-            if !date && initialized && r.bottom.confirmed {
-                changes.confirmed_unread = sequence::unread_start(&rows, r.expected)
-                    .map(|i| i..rows.len());
+            if !date && initialized
+                && let Some(start) = sequence::unread_start(&rows, r.expected)
+            {
+                if r.bottom.confirmed {
+                    changes.confirmed_unread = Some(start..rows.len());
+                } else if configured == "shadow"
+                    && reader_data::needs_reply_boundary(
+                        db, r.st, g, &sequence::records(&rows), &tail_all, start, r.at,
+                    )?
+                {
+                    return wait_mixed(db, r, last, waiting, false);
+                }
             }
             // The alert says the read went on from this screen, so only once it has.
             if overdue {
@@ -758,7 +817,7 @@ fn select_view(
     // group's error count, and is not made again before the read is overdue.
     if !evidence && !overdue {
         record!("anchor_not_found", "retry", true);
-        return unconfirmed(db, g, &waiting, r.epoch, true);
+        return unconfirmed(db, g, waiting, r.epoch, true);
     }
     if active || fail >= 2 || overdue {
         record!(

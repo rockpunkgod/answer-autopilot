@@ -204,16 +204,23 @@ pub fn rules(q: &Value, mut tasks: Vec<Value>) -> Result<Vec<Value>, String> {
             .collect::<BTreeSet<_>>();
         let mut kept = vec![];
         for t in tasks {
+            // An already-bound question belongs to its own quote. Matching
+            // grammar vocabulary can only replace an unbound plan.
+            if truthy(&t["quoted_rule"]) {
+                if t["quoted_rule"] != p["id"] {
+                    kept.push(t);
+                }
+                continue;
+            }
             let ns = named(&field(&t["targets"], ""))?;
             let topic = format!("{}{}", s(&t["material"]), s(&t["focus"]));
-            if t["quoted_rule"] == p["id"]
-                || matches!(s(&t["type"]), "语法填空" | "其他英语问题")
-                    && (!ns.is_empty() && ns.is_subset(&sources)
-                        || ns.is_empty()
-                            && (topic == words
-                                || word.as_ref().is_some_and(|w| {
-                                    topic.to_lowercase().contains(w) && TERM.is_match(&topic)
-                                })))
+            if matches!(s(&t["type"]), "语法填空" | "其他英语问题")
+                && (!ns.is_empty() && ns.is_subset(&sources)
+                    || ns.is_empty()
+                        && (topic == words
+                            || word.as_ref().is_some_and(|w| {
+                                topic.to_lowercase().contains(w) && TERM.is_match(&topic)
+                            })))
             {
                 continue;
             }

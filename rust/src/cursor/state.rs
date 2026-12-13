@@ -33,6 +33,7 @@ fn from_message(v: &Value, page: usize) -> Value {
     o["page"] = json!(page);
     o["cut"] = json!(truthy(&v["cut"]));
     o["sender_cut"] = json!(truthy(&v["sender_cut"]));
+    super::read_quote::remember(v, &mut o);
     o
 }
 pub fn observations(messages: &[Value], observed: &str, page: usize) -> Vec<Value> {
@@ -83,6 +84,7 @@ pub fn from_dict(input: &Value) -> Value {
                         *field = x.clone();
                     }
                 }
+                super::read_quote::remember(v, &mut obs);
                 obs
             })
             .collect::<Vec<_>>()
@@ -114,6 +116,7 @@ pub fn from_legacy(saved: &Value, tail: &[Value]) -> Value {
                     o[k] = r[k].clone();
                 }
             }
+            super::read_quote::remember(r, &mut o);
             o["clock"] = r["clock"].clone();
             o["cut"] = json!(truthy(&r["cut"]));
             o["sender_cut"] = json!(truthy(&r["sender_cut"]));

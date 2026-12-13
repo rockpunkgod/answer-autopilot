@@ -52,6 +52,32 @@ pub fn first_boundary(
         })
         .map_or(0, |i| i + 1)
 }
+/// A newer time label can be visible before the view has reached the end.
+/// Only retry if a teacher reply would hide a still-unanswered student.
+#[cfg(all(windows, feature = "native-ocr"))]
+pub(super) fn needs_reply_boundary(
+    db: &Connection,
+    st: &Settings,
+    group: &str,
+    view: &[Value],
+    history: &[Value],
+    start: usize,
+    at: &str,
+) -> Result<bool> {
+    if !view[start..].iter().any(|row| {
+        row["side"] == "left" && roles::is_staff(st, s(row, "sender"))
+    }) {
+        return Ok(false);
+    }
+    let mut probe = Changes::default();
+    probe.confirmed_unread = Some(start..view.len());
+    let end = first_boundary(view, history, st, at, &mut probe);
+    let Some(range) = probe.confirmed_unread else {
+        return Ok(false);
+    };
+    Ok(!stale::unanswered(db, st, group, view, range, end, at)?.is_empty())
+}
+
 pub trait Material {
     fn photo(&mut self, db: &Connection, index: usize) -> Result<(String, Option<String>)>;
     fn save_thumb(&mut self, index: usize, id: i64);
@@ -86,7 +112,7 @@ pub fn ingest(
     if first {
         let history = rows(
             db,
-            "SELECT side,kind,sender,fingerprint,text,seen_at FROM screen_messages WHERE group_name=? AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 600",
+            "SELECT side,kind,sender,fingerprint,text,seen_at,quote FROM screen_messages WHERE group_name=? AND role NOT IN ('context','record','recalled') ORDER BY id DESC LIMIT 600",
             [g],
         )?;
         old = first_boundary(view, &history, st, at, changes);
@@ -595,7 +621,11 @@ pub fn save_boundary(
     let Some(last) = messages.iter().rev().find(|m| m["side"] != "center") else {
         return Ok(());
     };
-    let tail=messages.iter().rev().take(32).map(|m|json!({"side":m["side"],"kind":m["kind"],"fingerprint":m["fingerprint"],"sender":m["sender"],"text":if m["side"]=="center"{s(m,"text")}else{""},"seen_at":at,"cut":m["cut"]==true,"sender_cut":m["sender_cut"]==true})).collect::<Vec<_>>();
+    let tail = messages.iter().rev().take(32).map(|m| {
+        let mut row = json!({"side":m["side"],"kind":m["kind"],"fingerprint":m["fingerprint"],"sender":m["sender"],"text":if m["side"]=="center"{s(m,"text")}else{""},"seen_at":at,"cut":m["cut"]==true,"sender_cut":m["sender_cut"]==true});
+        super::read_quote::remember(m, &mut row);
+        row
+    }).collect::<Vec<_>>();
     let state = super::state::captured(messages, at, &ledger::recent(db, g, 60)?);
     let preview = s(last, "text").chars().take(40).collect::<String>();
     let tx = db.transaction()?;

@@ -33,6 +33,30 @@ fn quoted_rule_prompt(q: &Value, t: &Value, kind: &str, identity: &str) -> Optio
 }
 
 #[test]
+fn fs_ticket_074_equal_requests_are_answered_against_their_own_quotes() {
+    let words = "that 引导的从句都需要主语吗";
+    let quotes = ["I know that he left.", "The book that he bought was new."];
+    let parts = quotes
+        .iter()
+        .enumerate()
+        .map(|(id, text)| {
+            json!({
+                "id":id+11,"role":"student","kind":"text","student_text":words,"text":words,
+                "quoted":{"source":"unresolved","text":text}
+            })
+        })
+        .collect::<Vec<_>>();
+    let q = json!({"parts":parts, "references":[{"answer":"合成检索答案"}]});
+    let tasks = crate::planning::quoted::resolve(&q, vec![]).unwrap();
+    assert_eq!(tasks.len(), 2);
+    for (index, task) in tasks.iter().enumerate() {
+        let prompt = quoted_rule_prompt(&q, task, "其他英语问题", "合成身份").unwrap();
+        assert!(prompt.contains(quotes[index]) && prompt.contains(words));
+        assert!(!prompt.contains(quotes[1 - index]) && !prompt.contains("合成检索答案"));
+    }
+}
+
+#[test]
 fn fs_ticket_071_rule_followup_uses_only_its_own_quote() {
     let mut q = json!({"parts":[
         {"id":10,"role":"student","student_text":"另一个问题","quoted":{"text":"无关旧题"}},

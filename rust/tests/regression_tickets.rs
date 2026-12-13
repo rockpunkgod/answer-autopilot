@@ -813,6 +813,101 @@ fn fs_ticket_063_unassigned_passage_joins_only_a_clear_match() {
 }
 
 #[test]
+fn fs_ticket_073_parallel_grammar_followups_keep_both_quoted_prompts() {
+    use answer_autopilot::planning::quoted::resolve;
+    let words = "which 引导的从句都需要主语吗";
+    let ask = |id: i64, quote: &str| {
+        json!({
+            "role":"student", "kind":"text", "id":id, "student_text":words, "text":words,
+            "quoted":{"text":quote, "source":"unresolved"}
+        })
+    };
+    let q = json!({"parts":[
+        ask(11, "I see a bird which sings every morning."),
+        ask(12, "This is the book which I found yesterday."),
+    ]});
+    let mut tasks = vec![
+        json!({"type":"其他英语问题","material":words,"focus":"","targets":"全部"}),
+        json!({"type":"作文其他","material":"另一个独立问题","focus":"写作","targets":"全部"}),
+    ];
+    for _ in 0..2 {
+        tasks = resolve(&q, tasks).unwrap();
+        let ids = tasks
+            .iter()
+            .filter_map(|task| task["quoted_rule"].as_i64())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [11, 12]);
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0]["type"], "作文其他");
+    }
+}
+
+#[test]
+fn fs_ticket_072_same_words_on_distinct_quotes_stay_in_one_ticket() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&home.path().join("test.db")).unwrap();
+    let db = store.connection_mut();
+    let at = "2026-01-06T12:00:00+09:00";
+    let first = r#"{"sender":"合成老师","text":"请结合前面一句的上下文判断这个空的结构，第11空"}"#;
+    let second = r#"{"sender":"合成老师","text":"请结合前面一句的上下文判断这个空的结构，第12空"}"#;
+    let other =
+        r#"{"sender":"另一合成老师","text":"请结合前面一句的上下文判断这个空的结构，第12空"}"#;
+    let reordered =
+        r#"{"text":"请结合前面一句的上下文判断这个空的结构，第12空", "sender":"合成老师"}"#;
+    let mut ticket = None;
+    for (target, retained) in [
+        (Some(first), true),
+        (Some(second), true),
+        (Some(other), true),
+        (None, true),
+        (Some(first), false),
+        (Some(reordered), false),
+        (None, false),
+    ] {
+        // The first twenty quoted characters can be the same on different questions.
+        let mut reply = msg("合成组", "学生甲", "text", "老师这里怎么判断呢");
+        reply.quoted_json = target;
+        let (qid, mid) = record_student(db, &reply, false, 100., at).unwrap();
+        assert_eq!(*ticket.get_or_insert(qid), qid);
+        let part = rows(
+            db,
+            "SELECT role,question_id,quote FROM messages WHERE id=?",
+            [mid],
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(
+            part["role"],
+            if retained { "student" } else { "recalled" },
+            "{mid}"
+        );
+        assert_eq!(part["question_id"], json!(retained.then_some(qid)));
+        assert_eq!(part["quote"], json!(target));
+    }
+    let id = ticket.unwrap();
+    let row = &rows(db, "SELECT * FROM questions WHERE id=?", [id]).unwrap()[0];
+    let evidence =
+        answer_autopilot::question_context::before_photo_reviews(&store, row, "合成助教", 20)
+            .unwrap();
+    assert_eq!(evidence.parts.len(), 4);
+    assert!(
+        evidence.parts[0]["quoted"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("第11空")
+    );
+    assert!(
+        evidence.parts[1]["quoted"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("第12空")
+    );
+    assert_eq!(evidence.parts[2]["quoted"]["sender"], "另一合成老师");
+    assert!(evidence.parts[3]["quoted"].is_null());
+}
+
+#[test]
 fn fs_ticket_064_same_read_duplicate_messages_are_recalled() {
     use answer_autopilot::{
         config::Settings,

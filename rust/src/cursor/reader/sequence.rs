@@ -164,9 +164,15 @@ pub fn wrap_viewport(
     rows
 }
 
+fn quote_conflict(a: &Bubble, b: &Bubble) -> bool {
+    a.fingerprint.contains('|') && b.fingerprint.contains('|')
+        && crate::cursor::read_quote::conflict(&a.record(), &b.record())
+}
+
 fn same_pinned_bubble(a: &Bubble, b: &Bubble) -> bool {
     a.kind == b.kind
         && a.side == b.side
+        && !quote_conflict(a, b)
         && (!clean(a) || !clean(b) || a.name() == b.name())
         && (a.pixels.is_some() && a.pixels == b.pixels
             || !a.text.is_empty() && a.text == b.text && a.fingerprint == b.fingerprint)
@@ -257,6 +263,11 @@ fn stitch_pinned(older: &[Bubble], newer: &[Bubble], shift: i32) -> Option<Vec<B
     let (mut i, mut j) = (0, 0);
     while i < older.len() && j < projected.len() {
         let (a, b) = (&older[i], &projected[j]);
+        if same_slot(a, b) && quote_conflict(a, b) {
+            // Matching a nearby landmark must not turn a disputed slot into
+            // two incoming messages. Ask for the smaller scroll step.
+            return None;
+        }
         let photo = same_scrolled_photo(a, b, |i| edge(a, b, i));
         if same_slot(a, b) && same_pinned_bubble(a, b) || photo.is_some() {
             witnessed |= a.fingerprint.chars().count() >= 4 && a.kind != "image"
@@ -306,19 +317,20 @@ fn distinct_landmarks(rows: &[Bubble]) -> bool {
     keys.next()
         .is_some_and(|first| keys.any(|key| key != first))
 }
+fn incoming(v: &Bubble) -> bool {
+    v.side == "left"
+        || v.side == "center" && read_anchor::recall(&v.text).is_some_and(|(mine, _)| !mine)
+}
 pub(super) fn counted(view: &[Bubble]) -> usize {
-    view.iter()
-        .filter(|v| {
-            v.side == "left"
-                || v.side == "center" && read_anchor::recall(&v.text).is_some_and(|(mine, _)| !mine)
-        })
-        .count()
+    // Two incompatible readings of a single measured slot do not prove
+    // two unread messages. Keep both observations for the overlap check.
+    view.iter().filter(|v| !v.retained_conflict && incoming(v)).count()
 }
 pub(super) fn unread_start(view: &[Bubble], count: usize) -> Option<usize> {
     view.iter()
         .enumerate()
         .rev()
-        .filter(|(_, m)| counted(std::slice::from_ref(*m)) != 0)
+        .filter(|(_, m)| !m.retained_conflict && incoming(m))
         .nth(count.checked_sub(1)?)
         .map(|(i, _)| i)
 }
@@ -421,7 +433,7 @@ pub fn join(mut older: Vec<Bubble>, newer: &[Bubble], shift: Option<i32>) -> Vec
                     if pinned {
                         return same_pinned_bubble(a, b);
                     }
-                    receipts::same(&old[i], &new[j])
+                    !quote_conflict(a, b) && receipts::same(&old[i], &new[j])
                         || translated(a, b, shift)
                             && a.side == b.side
                             && a.kind == "image"
@@ -491,8 +503,8 @@ fn exact_text_overlap(older: &[Bubble], newer: &[Bubble]) -> Option<usize> {
 /// a known message in the same measured slot. Neither history lookup nor
 /// unread recovery may treat concatenation as evidence of a complete batch.
 pub(super) fn shared_slot(older: &[Bubble], newer: &[Bubble], shift: Option<i32>) -> bool {
+    let pinned = older.first().is_some_and(|m| m.pinned);
     shift.is_some_and(|d| d > 0)
-        && !older.first().is_some_and(|m| m.pinned)
         && older.iter().any(|a| {
             a.side == "left"
                 && !a.fingerprint.is_empty()
@@ -500,8 +512,9 @@ pub(super) fn shared_slot(older: &[Bubble], newer: &[Bubble], shift: Option<i32>
                     a.side == b.side
                         && a.kind == b.kind
                         && translated(a, b, shift)
-                        && (a.fingerprint == b.fingerprint
-                            || receipts::same(&a.record(), &b.record()))
+                        && (quote_conflict(a, b)
+                            || !pinned && (a.fingerprint == b.fingerprint
+                                || receipts::same(&a.record(), &b.record())))
                 })
         })
 }
@@ -576,6 +589,9 @@ pub fn fresh_join(
         return None;
     }
     let k = older.len() - n;
+    if older[k..].iter().zip(newer).any(|(a,b)| quote_conflict(a,b)) {
+        return None;
+    }
     if n <= all.len() {
         // A measured displacement establishes the slots, not the identity of
         // their contents. Keep a conflicting text without duplicating its
@@ -850,6 +866,11 @@ impl Batch<'_> {
         let Some(&i) = starts.iter().min() else {
             return Ok(self.latest.to_vec());
         };
+        // The time label or a recovered photo can extend the retained batch
+        // before the badge's suffix. Recheck that entire interval at a smaller step.
+        if rows[i..].iter().any(|m| m.retained_conflict && incoming(m)) {
+            return Err(Error::Viewport(history::GAP.into()));
+        }
         let kept = rows[i..].to_vec();
         if kept.len() > self.latest.len() {
             notice(
