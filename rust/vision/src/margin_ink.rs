@@ -442,6 +442,18 @@ pub fn review(
     allow: bool,
     deadline: Option<Instant>,
 ) -> PhotoResult<bool> {
+    review_source(ocr, v, &grade_page::Source::new(path), key, g, allow, deadline)
+}
+
+pub(crate) fn review_source(
+    ocr: &mut PageOcr,
+    v: &mut Value,
+    source: &grade_page::Source<'_>,
+    key: &str,
+    g: &Grader,
+    allow: bool,
+    deadline: Option<Instant>,
+) -> PhotoResult<bool> {
     if v["margin_ink_checked"] == 2 {
         return Ok(false);
     }
@@ -479,15 +491,15 @@ pub fn review(
     if suspects.is_empty() && plain.is_empty() && !grid {
         return Ok(false);
     }
-    let image = grade_page::upright(ocr, path)?;
-    let (ink, _) = grade_page::original_ink(ocr, &image)?;
+    let image = source.upright(ocr)?;
+    let (ink, _) = grade_page::original_ink(ocr, image)?;
     if ink.colour != "红" {
         v["margin_ink_checked"] = 2.into();
         return Ok(true);
     }
     let mut warnings = Vec::new();
     if !plain.is_empty() {
-        let found = circled(&ink.mask, &ocr.rows(&image, true, false)?, &plain)?;
+        let found = circled(&ink.mask, &ocr.rows(image, true, false)?, &plain)?;
         for &(n, p) in &all {
             if !found.contains(&n.to_string()) {
                 continue;
@@ -518,8 +530,8 @@ pub fn review(
             candidates.extend(ids(at(v, *p)));
         }
         let lines = if grid {
-            let ls = ocr.rows(&image, true, false)?;
-            warnings.extend(choices::reconcile(ocr, v, &image, &ink.mask, &boxes, &ls)?);
+            let ls = ocr.rows(image, true, false)?;
+            warnings.extend(choices::reconcile(ocr, v, image, &ink.mask, &boxes, &ls)?);
             Some(ls)
         } else {
             None
@@ -528,7 +540,7 @@ pub fn review(
             let numbers = reading_rows(v).into_iter().map(|(n, _)| n).collect();
             let regions = regions(
                 ocr,
-                &image,
+                image,
                 &ink.mask,
                 &boxes,
                 &candidates,
@@ -536,7 +548,7 @@ pub fn review(
                 lines.as_deref(),
             )?;
             if !regions.is_empty() {
-                let saved = observe(&image, &ink.mask, &regions, key, g, allow, deadline);
+                let saved = observe(image, &ink.mask, &regions, key, g, allow, deadline);
                 pending = regions
                     .iter()
                     .any(|r| saved[r.id.to_string()]["number"] != r.n.to_string());

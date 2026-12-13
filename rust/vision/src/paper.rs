@@ -148,59 +148,151 @@ pub fn photo_text(ocr: &mut PageOcr, image: &RgbImage, max_edge: u32) -> PhotoRe
     Ok(paper_text(&ocr.page_rows(&small)?, small.width()))
 }
 
-type TextResult = Result<String, String>;
-type Pending = std::sync::Arc<(std::sync::Mutex<Option<TextResult>>, std::sync::Condvar)>;
+type Outcome<T> = Result<Option<T>, String>;
+type Pending<T> = std::sync::Arc<(std::sync::Mutex<Option<Outcome<T>>>, std::sync::Condvar)>;
+
 #[derive(Default)]
-struct OriginalCache {
-    completed: std::collections::VecDeque<([u8; 32], String)>,
-    pending: std::collections::HashMap<[u8; 32], Pending>,
+struct Entries<T> {
+    completed: std::collections::VecDeque<([u8; 32], T)>,
+    pending: std::collections::HashMap<[u8; 32], Pending<T>>,
+}
+
+/// One bounded cache per visual pass. Only nonempty successful readings are
+/// kept. A page-specific acceptance decision must be made by the caller.
+#[derive(Default)]
+pub struct ReadCache<T>(std::sync::Mutex<Entries<T>>);
+
+impl<T: Clone> ReadCache<T> {
+    pub fn read(
+        &self,
+        bytes: &[u8],
+        read: impl FnOnce(&[u8]) -> PhotoResult<Option<T>>,
+    ) -> PhotoResult<Option<T>> {
+        use sha2::{Digest, Sha256};
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let (pending, owner) = {
+            let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = cache.completed.iter().position(|(key, _)| key == &digest) {
+                let (key, found) = cache.completed.remove(i).unwrap();
+                cache.completed.push_back((key, found.clone()));
+                return Ok(Some(found));
+            }
+            let owner = !cache.pending.contains_key(&digest);
+            let pending = std::sync::Arc::clone(cache.pending.entry(digest).or_default());
+            (pending, owner)
+        };
+        let (lock, ready) = pending.as_ref();
+        if !owner {
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let value = ready
+                .wait_while(guard, |v| v.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+            return value.as_ref().unwrap().clone().map_err(Into::into);
+        }
+        // Release all waiters on a decoder or inference failure. No model
+        // call runs under the cache lock.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(bytes)))
+            .unwrap_or_else(|_| Err("原图识别异常中断".into()));
+        let shared = result.as_ref().map(Clone::clone).map_err(|e| e.to_string());
+        {
+            let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(Some(text)) = &result {
+                cache.completed.push_back((digest, text.clone()));
+                if cache.completed.len() > 64 {
+                    cache.completed.pop_front();
+                }
+            }
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared);
+            cache.pending.remove(&digest);
+        }
+        ready.notify_all();
+        result
+    }
 }
 
 pub fn original_text(ocr: &mut PageOcr, path: &std::path::Path) -> PhotoResult<String> {
-    use sha2::{Digest, Sha256};
-    use std::sync::{Arc, LazyLock, Mutex};
-    static CACHE: LazyLock<Mutex<OriginalCache>> = LazyLock::new(Mutex::default);
-    let bytes = std::fs::read(path)?;
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    let (pending, owner) = {
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = cache.completed.iter().position(|(key, _)| key == &digest) {
-            let (key, found) = cache.completed.remove(i).unwrap();
-            cache.completed.push_back((key, found.clone()));
-            return Ok(found);
-        }
-        let owner = !cache.pending.contains_key(&digest);
-        let pending = Arc::clone(cache.pending.entry(digest).or_default());
-        (pending, owner)
-    };
-    let (lock, ready) = pending.as_ref();
-    if !owner {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let value = ready
-            .wait_while(guard, |v| v.is_none())
-            .unwrap_or_else(|e| e.into_inner());
-        return value.as_ref().unwrap().clone().map_err(Into::into);
-    }
-    // Wake waiters even if the OCR provider panics while unpacking a broken model.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let image = crate::photos::decode(&bytes)?;
-        photo_text(ocr, &image, 2200)
-    }))
-    .unwrap_or_else(|_| Err("原图识别异常中断".into()));
-    let shared = result.as_ref().map(Clone::clone).map_err(|e| e.to_string());
-    {
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(text) = &result
-            && !text.trim().is_empty()
-        {
-            cache.completed.push_back((digest, text.clone()));
-            if cache.completed.len() > 64 {
-                cache.completed.pop_front();
+    original_text_from_bytes(ocr, &std::fs::read(path)?)
+}
+
+pub fn original_text_from_bytes(ocr: &mut PageOcr, bytes: &[u8]) -> PhotoResult<String> {
+    use std::sync::LazyLock;
+    static CACHE: LazyLock<ReadCache<String>> = LazyLock::new(ReadCache::default);
+    Ok(CACHE
+        .read(bytes, |raw| {
+            let image = crate::photos::decode(raw)?;
+            let text = photo_text(ocr, &image, 2200)?;
+            Ok((!text.trim().is_empty()).then_some(text))
+        })?
+        .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_vision_058_readings_follow_bytes_and_retry_empty_or_failed_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = ReadCache::<String>::default();
+        assert!(cache.read(b"snapshot", |_| Ok(None)).unwrap().is_none());
+        assert!(cache.read(b"snapshot", |_| Err("retry".into())).is_err());
+        assert!(
+            cache
+                .read(b"snapshot", |_| panic!("decoder failed"))
+                .is_err()
+        );
+        let calls = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|threads| {
+            for _ in 0..6 {
+                threads.spawn(|| {
+                    start.wait();
+                    let got = cache
+                        .read(b"snapshot", |b| {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                            Ok(Some(String::from_utf8(b.to_vec())?))
+                        })
+                        .unwrap();
+                    assert_eq!(got.as_deref(), Some("snapshot"));
+                });
             }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.bmp");
+        let a = RgbImage::from_pixel(32, 16, image::Rgb([15, 41, 12]));
+        let b = RgbImage::from_pixel(32, 16, image::Rgb([29, 43, 50]));
+        a.save(&path).unwrap();
+        let prior = std::fs::read(&path).unwrap();
+        b.save(&path).unwrap();
+        let current = std::fs::read(&path).unwrap();
+        assert_eq!(current.len(), prior.len());
+        let read = |bytes: &[u8]| Ok(Some(crate::photos::decode(bytes)?[(0, 0)][0].to_string()));
+        assert_eq!(cache.read(&prior, read).unwrap().as_deref(), Some("15"));
+        assert_eq!(cache.read(&current, read).unwrap().as_deref(), Some("29"));
+        let other = ReadCache::<String>::default();
+        assert_eq!(
+            other
+                .read(&prior, |_| Ok(Some("print".into())))
+                .unwrap()
+                .as_deref(),
+            Some("print")
+        );
+        assert_eq!(
+            cache.read(&prior, |_| panic!("hit")).unwrap().as_deref(),
+            Some("15")
+        );
+        for n in 0..65u8 {
+            cache.read(&[n], |_| Ok(Some(n.to_string()))).unwrap();
         }
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared);
-        cache.pending.remove(&digest);
+        assert_eq!(cache.0.lock().unwrap().completed.len(), 64);
+        assert_eq!(
+            cache
+                .read(&prior, |_| Ok(Some("evicted".into())))
+                .unwrap()
+                .as_deref(),
+            Some("evicted")
+        );
     }
-    ready.notify_all();
-    result
 }

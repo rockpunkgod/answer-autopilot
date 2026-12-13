@@ -98,6 +98,106 @@ mod scope_tests {
     use super::*;
 
     #[test]
+    fn fs_ticket_092_partial_or_truncated_grading_never_ends_the_ticket() {
+        let page = |id| json!({"kind":"image","question_id":1,"role":"student","id":id});
+        let row = |id| json!({"question_id":1,"status":"GRADED","message_id":id});
+        let mut q = json!({"id":1,"marking_check":true,"parts":[page(1),page(2),{"role":"context","kind":"image","id":3}],
+       "grading":{"images":[row(2)]}});
+        assert!(!checked_entire_batch(&q));
+        q["grading"]["images"] = json!([row(2), row(2)]);
+        assert!(!checked_entire_batch(&q));
+        q["grading"]["images"] = json!([row(2), row(1)]);
+        assert!(checked_entire_batch(&q));
+        q["grading"]["images"][0]["status"] = "FAILED".into();
+        assert!(!checked_entire_batch(&q));
+        q["grading"]["images"][0] = row(1);
+        q["grading"]["images"][1] = row(2);
+        q["grading"]["images"][1]["question_id"] = 2.into();
+        assert!(!checked_entire_batch(&q));
+        q["parts"] = json!((1..=13).map(page).collect::<Vec<_>>());
+        q["grading"]["images"] = json!((1..=12).map(row).collect::<Vec<_>>());
+        assert!(!checked_entire_batch(&q));
+    }
+
+    #[test]
+    fn fs_ticket_090_stale_aliases_and_unavailable_compositions_are_rechecked() {
+        use answer_vision::checked_papers::fingerprint;
+        let dir = tempfile::tempdir().unwrap();
+        let essay = dir.path().join("draft.bmp");
+        let independent = dir.path().join("reading.bmp");
+        let pixels = |n| image::RgbImage::from_pixel(16, 24, image::Rgb([n, 2, 4]));
+        pixels(7u8).save(&essay).unwrap();
+        pixels(6u8).save(&independent).unwrap();
+        let a = fingerprint(&essay).unwrap();
+        let b = fingerprint(&independent).unwrap();
+        let q = json!({"id":1,"marking_check":true,"reading":{"writing":false},"image_catalog":[
+            {"id":1,"question_id":1,"image_path":essay,"text":"读后续写","sha256":b},
+            {"id":2,"question_id":1,"image_path":independent,"text":"21. Why?\n22. What?\n23. Where?","image_sha256":a}
+        ]});
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let row = json!({"id":1});
+        let probe = |allowed: bool| {
+            let scope = writing::images::Scope::with_history(store.connection(), &q, &[]);
+            let page = &q["image_catalog"][1];
+            let mut unused = |_: &Path| panic!("unexpected ink scan");
+            let selection =
+                grading_selection(&store, &row, &q, false, &scope, &mut unused).unwrap();
+            assert_eq!(selection.len(), usize::from(allowed));
+            assert_eq!(scope.permits_snapshot(page, &b), allowed);
+            assert_eq!(scope.searchable(page), allowed);
+            assert!(!scope.searchable(&q["image_catalog"][0]));
+            assert!(scope.protects(&q["image_catalog"][0]));
+        };
+        probe(true);
+        let held = dir.path().join("held.bmp");
+        std::fs::rename(&essay, &held).unwrap();
+        probe(false);
+        std::fs::rename(&held, &essay).unwrap();
+        probe(true);
+    }
+
+    #[test]
+    fn fs_ticket_089_missing_or_stale_hash_cannot_disclose_a_writing_alias() {
+        use image::{Rgb, RgbImage};
+        let dir = tempfile::tempdir().unwrap();
+        let file = |id| dir.path().join(format!("sample-{id}.bmp"));
+        let page = |n| RgbImage::from_pixel(24, 16, Rgb([n, 80, 35]));
+        page(11u8).save(file(1)).unwrap();
+        page(11u8).save(file(2)).unwrap();
+        page(23u8).save(file(3)).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let row = json!({"id":1});
+        let print = "21. What happened?\n22. Which one?\n23. When?";
+        let mut q = json!({"id":1,"reading":{"writing":false},"marking_check":true,"image_catalog":[
+            {"id":1,"question_id":1,"image_path":file(1),"text":"读后续写"},
+            {"id":2,"question_id":1,"image_path":file(2),"text":print},
+            {"id":3,"question_id":1,"image_path":file(3),"text":print},
+            {"id":4,"question_id":1,"text":print,"crop_source_id":2}
+        ]});
+        for reverse in [false, true] {
+            if reverse {
+                q["image_catalog"].as_array_mut().unwrap().reverse();
+                q["image_catalog"][2]["image_sha256"] = "stale".into();
+                q["image_catalog"][3]["sha256"] = "old".into();
+            }
+            let scope = writing::images::Scope::with_history(store.connection(), &q, &[]);
+            for p in items(&q["image_catalog"]) {
+                assert_eq!(scope.protects(p), p["id"] != 3, "page {}", p["id"]);
+            }
+            let mut unused = |_: &Path| panic!("unexpected page inspection");
+            let selected = grading_selection(&store, &row, &q, false, &scope, &mut unused).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0]["id"], 3);
+            let digest = answer_vision::checked_papers::fingerprint(&file(3)).unwrap();
+            let private = answer_vision::checked_papers::fingerprint(&file(1)).unwrap();
+            assert_eq!(selected[0]["_grade_sha256"], digest);
+            assert!(scope.permits_snapshot(&selected[0], &digest));
+            assert!(!scope.permits_snapshot(&selected[0], &private));
+            assert!(items(&q["image_catalog"]).iter().all(|p| p.get("_grade_sha256").is_none()));
+        }
+    }
+
+    #[test]
     fn fs_ticket_088_marking_check_keeps_only_independent_objective_pages() {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let row = json!({"id":1});
@@ -118,6 +218,32 @@ mod scope_tests {
     }
 }
 
+// Only a complete check of the student's own current photos can finish a
+// ticket early. Mixed sheets, a truncated batch, or a duplicate row need a plan.
+fn checked_entire_batch(q: &Value) -> bool {
+    let mut expected = HashSet::new();
+    for page in items(&q["parts"])
+        .iter()
+        .filter(|p| p["kind"] == "image" && p["role"] != "context")
+    {
+        let Some(id) = page["id"].as_i64() else {
+            return false;
+        };
+        if page["question_id"] != q["id"] || !expected.insert(id) {
+            return false;
+        }
+    }
+    !expected.is_empty()
+        && items(&q["grading"]["images"]).len() == expected.len()
+        && items(&q["grading"]["images"]).iter().all(|row| {
+            row["question_id"] == q["id"]
+                && row["status"] == "GRADED"
+                && row["message_id"]
+                    .as_i64()
+                    .is_some_and(|id| expected.remove(&id))
+        })
+}
+
 fn grading_selection(
     store: &Store,
     row: &Value,
@@ -132,7 +258,23 @@ fn grading_selection(
     // marking_check can reselect a page. Apply the disclosure check last,
     // keeping the complete catalogue for local OCR and official writing.
     let mut photos = marking::grading_photos(store, row, q, pending, ink)?;
-    photos.retain(|page| !scope.protects(page));
+    photos.retain_mut(|page| {
+        if scope.protects(page) {
+            return false;
+        }
+        // Bind the disclosure decision to the bytes used by the grader.
+        // Keep the original catalogue unchanged for the writing pipeline.
+        if scope.any() && !s(&page["image_path"]).is_empty() {
+            let Some(digest) = scope.snapshot(page) else {
+                return false;
+            };
+            if !scope.permits_snapshot(page, digest) {
+                return false;
+            }
+            page["_grade_sha256"] = digest.into();
+        }
+        true
+    });
     Ok(photos)
 }
 
@@ -160,9 +302,13 @@ fn grade(
     if pending {
         q["_writing_pending"] = true.into();
     }
-    let scope = writing::images::Scope::with_history(db, q, &[]);
-    let photos = grading_selection(store, row, q, pending, &scope, &mut ink)?;
-    if truthy(&st.values["u2_enabled"]) && !photos.is_empty() {
+    let photos = if truthy(&st.values["u2_enabled"]) {
+        let scope = writing::images::Scope::for_submission(db, q, &[], false);
+        grading_selection(store, row, q, pending, &scope, &mut ink)?
+    } else {
+        Vec::new()
+    };
+    if !photos.is_empty() {
         let mut input = q.clone();
         input["image_catalog"] = photos.into();
         activity(
@@ -237,7 +383,10 @@ fn grade(
             }
         }
         q["grading"] = grade;
-        if truthy(&q["marking_check"]) && marking::settle(store, st, row, &q["grading"])? {
+        if truthy(&q["marking_check"])
+            && checked_entire_batch(q)
+            && marking::settle(store, st, row, &q["grading"])?
+        {
             return Ok(false);
         }
     }

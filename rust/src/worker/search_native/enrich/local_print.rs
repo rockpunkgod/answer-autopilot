@@ -14,15 +14,14 @@ use sequence::Matcher;
 const SIDE: u32 = 2200;
 
 pub(super) fn reread(ocr: &mut PageOcr, bytes: &[u8], hash: &str, original: &str) -> Option<Value> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        from_bytes(bytes, hash, original, |page| {
-            paper::photo_text(ocr, page, SIDE).ok()
-        })
-    }))
-    .ok()?
+    static PRINT: LazyLock<paper::ReadCache<Value>> = LazyLock::new(Default::default);
+    with_cache(&PRINT, bytes, hash, original, |page| {
+        paper::photo_text(ocr, page, SIDE).ok()
+    })
 }
 
-fn from_bytes(
+fn with_cache(
+    cache: &paper::ReadCache<Value>,
     bytes: &[u8],
     hash: &str,
     original: &str,
@@ -31,6 +30,19 @@ fn from_bytes(
     if original.trim().is_empty() || journal::sha(bytes) != hash {
         return None;
     }
+    // Cache the independent visual reading, never a decision about a
+    // specific transcript. A corrected original can change the verdict.
+    let layer = cache
+        .read(bytes, |snapshot| Ok(extract(snapshot, hash, read)))
+        .ok()??;
+    preserves(original, layer["text"].as_str()?).then_some(layer)
+}
+
+fn extract(
+    bytes: &[u8],
+    hash: &str,
+    read: impl FnOnce(&RgbImage) -> Option<String>,
+) -> Option<Value> {
     // 与 photos::load 共用解码和 EXIF 校正，尺寸、哈希和复读绑定同一份字节。
     let (w, h) = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -78,7 +90,7 @@ fn from_bytes(
     if before < 30 || before * 25 > mask.as_raw().len() {
         return None;
     }
-    let (print, _) = ink::separate(&page, &mask).ok()?;
+    let print = ink::print_layer(&page, &mask).ok()?;
     // 至少去掉四分之三的强色像素，且卷面仍有深色字迹。
     let dark = print
         .pixels()
@@ -89,9 +101,10 @@ fn from_bytes(
         return None;
     }
     let text = read(&print)?;
-    preserves(original, &text).then(|| {
+    let text = text.trim();
+    (!text.is_empty() && !text.contains('\u{fffd}')).then(|| {
         json!({
-            "reader": "本地印刷层", "text": text.trim(), "original_sha256": hash,
+            "reader": "本地印刷层", "text": text, "original_sha256": hash,
             "ink_colour": detected.colour, "mark_count": boxes.len()
         })
     })
@@ -105,6 +118,110 @@ fn coloured(page: &RgbImage, mask: &GrayImage) -> usize {
             m[0] != 0 && r.max(g).max(b) - r.min(g).min(b) >= 32
         })
         .count()
+}
+
+fn fully_aligned(raw: &str, candidate: &Value) -> bool {
+    let Some(number) = candidate["questions"][0]["number"].as_str() else {
+        return false;
+    };
+    let aligned = super::align::align(candidate, raw);
+    let anchor = &aligned["anchors"][number];
+    anchor["number"] == number
+        && ["A", "B", "C", "D"]
+            .iter()
+            .all(|letter| anchor["labels"][*letter] == *letter)
+}
+
+// Intake already uses the full-sized original. A second lookup in that
+// cache is not an independent visual reading. Use another scale and its own
+// byte-keyed cache. Never reuse the page-specific match decision.
+fn second_scale(page: &RgbImage) -> u32 {
+    page.width().max(page.height()).min(SIDE).saturating_mul(4) / 5
+}
+pub(super) fn alternate(ocr: &mut PageOcr, bytes: &[u8]) -> Option<String> {
+    static SECOND: LazyLock<paper::ReadCache<String>> = LazyLock::new(Default::default);
+    reread_at_scale(&SECOND, bytes, |image, side| {
+        paper::photo_text(ocr, image, side).ok()
+    })
+}
+fn reread_at_scale(
+    cache: &paper::ReadCache<String>,
+    bytes: &[u8],
+    read: impl FnOnce(&RgbImage, u32) -> Option<String>,
+) -> Option<String> {
+    cache
+        .read(bytes, |raw| {
+            let img = photos::decode(raw)?;
+            let side = second_scale(&img);
+            if side < 256
+                || img.width().min(img.height()).saturating_mul(8) < img.width().max(img.height())
+            {
+                return Ok(None);
+            }
+            Ok(read(&img, side).filter(|t| !t.trim().is_empty() && !t.contains('\u{fffd}')))
+        })
+        .ok()?
+}
+
+// Only a unique, complete edition gives a useful independent check. Never feed
+// its text or answers to OCR, and do not use an edition as the transcription.
+pub(super) fn eligible_edition(raw: &str, candidates: &[Value]) -> bool {
+    use crate::worker::marking::local_choice::single;
+    let [candidate] = candidates else {
+        return false;
+    };
+    let text = super::text(candidate, "text");
+    if raw.trim().is_empty()
+        || candidate["text_structure_complete"] != true
+        || !candidate["missing_fields"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        || super::text(candidate, "hint_id").is_empty()
+        || text.len() > 12_000
+        || raw.len() > 12_000
+    {
+        return false;
+    }
+    single(text).is_some_and(|page| {
+        page["questions"] == candidate["questions"]
+            && page["passage"] == candidate["passage"]
+            && preserves(raw, text)
+            && single(raw).is_some_and(|old| old["questions"] == page["questions"])
+            && fully_aligned(raw, candidate)
+    })
+}
+
+pub(super) fn confirms_edition(raw: &str, recovered: &str, candidates: &[Value]) -> bool {
+    let [candidate] = candidates else {
+        return false;
+    };
+    let same = super::text(candidate, "text")
+        .split_whitespace()
+        .eq(recovered.split_whitespace());
+    same && preserves(raw, recovered)
+        && crate::worker::marking::local_choice::single(recovered).is_some_and(|page| {
+            page["questions"] == candidate["questions"] && page["passage"] == candidate["passage"]
+        })
+        && fully_aligned(recovered, candidate)
+        && super::matching::confirm(recovered, candidates).0.len() == 1
+}
+
+fn options_unchanged(raw: &str, layer: &str) -> bool {
+    use crate::worker::search_native::provider::projection;
+    // Label counts can survive removal or exchanging the bodies of two options.
+    // Compare every complete block from the original, including its printed stem.
+    if !raw.contains('A') || !raw.contains('D') {
+        return true;
+    }
+    let first = projection::structure(raw);
+    if !first["questions"]
+        .as_array()
+        .is_some_and(|qs| !qs.is_empty())
+    {
+        return true;
+    }
+    let second = projection::structure(layer);
+    first["questions"] == second["questions"]
 }
 
 fn preserves(original: &str, text: &str) -> bool {
@@ -126,6 +243,7 @@ fn preserves(original: &str, text: &str) -> bool {
         || new.trim().is_empty()
         || new.contains('\u{fffd}')
         || !anchors(&old).eq(anchors(&new))
+        || !options_unchanged(original, text)
     {
         return false;
     }
@@ -186,6 +304,96 @@ mod tests {
                 page.put_pixel(89 - i, 100 + i + d, Rgb([210, 25, 35]));
             }
         }
+    }
+
+    fn from_bytes(
+        bytes: &[u8],
+        hash: &str,
+        original: &str,
+        read: impl FnOnce(&RgbImage) -> Option<String>,
+    ) -> Option<Value> {
+        with_cache(&Default::default(), bytes, hash, original, read)
+    }
+
+    #[test]
+    fn fs_vision_063_local_separation_cannot_change_option_bodies() {
+        use crate::worker::marking::local_choice::SHEET;
+        let raw = SHEET.replace("welcomed", "welcamed");
+        assert!(preserves(&raw, SHEET));
+        for changed in [
+            SHEET.replace("Do homework.", ""),
+            SHEET.replace("Buy", "Sell"),
+            SHEET
+                .replace("Find space.", "Buy books.")
+                .replace("B. Buy books.", "B. Find space."),
+            SHEET.replace("start", "leave"),
+        ] {
+            assert_ne!(changed, SHEET);
+            assert!(!preserves(&raw, &changed), "{changed}");
+            let second = "\n5. How did the children leave?\nA. By car.\nB. By boat.\nC. On foot.\nD. By train.";
+            assert!(!preserves(
+                &format!("{raw}{second}"),
+                &format!("{changed}{second}")
+            ));
+        }
+    }
+
+    #[test]
+    fn fs_vision_062_second_scale_is_not_the_cached_intake_pass() {
+        let page = sheet();
+        let data = rgb_png(&page).unwrap();
+        let cache = paper::ReadCache::<String>::default();
+        assert_eq!(second_scale(&page), 320);
+        assert_eq!(second_scale(&RgbImage::new(100, 2550)), 1760);
+        assert!(reread_at_scale(&cache, &data, |_, _| Some(String::new())).is_none());
+        assert!(reread_at_scale(&cache, &data, |_, _| Some("\u{fffd}".to_owned())).is_none());
+        let first = reread_at_scale(&cache, &data, |img, n| {
+            assert_eq!(img.dimensions(), page.dimensions());
+            assert!(n < img.width());
+            Some(CLEAN.into())
+        });
+        assert_eq!(first.as_deref(), Some(CLEAN));
+        assert_eq!(
+            reread_at_scale(&cache, &data, |_, _| panic!("second decode")),
+            first
+        );
+        let narrow = rgb_png(&RgbImage::new(36, 390)).unwrap();
+        assert!(reread_at_scale(&cache, &narrow, |_, _| panic!("too narrow")).is_none());
+    }
+
+    #[test]
+    fn fs_vision_059_cache_shares_visual_text_but_not_the_acceptance_decision() {
+        let mut page = sheet();
+        mark(&mut page);
+        let bytes = rgb_png(&page).unwrap();
+        let hash = journal::sha(&bytes);
+        let cache = paper::ReadCache::default();
+        let changed = RAW.replace("22.", "28.");
+        let calls = std::cell::Cell::new(0);
+        let read = |response: Option<&str>, old: &str| {
+            with_cache(&cache, &bytes, &hash, old, |_| {
+                calls.set(calls.get() + 1);
+                response.map(String::from)
+            })
+        };
+        assert!(read(None, RAW).is_none());
+        assert!(read(Some("   "), RAW).is_none());
+        assert!(read(Some(CLEAN), &changed).is_none());
+        assert_eq!(calls.get(), 3);
+        let accepted = read(None, RAW).unwrap();
+        assert_eq!(accepted["text"], CLEAN);
+        assert!(read(None, &changed).is_none());
+        assert!(read(None, CLEAN).is_none());
+        assert!(read(None, "").is_none());
+        assert_eq!(calls.get(), 3);
+        page.put_pixel(1, 1, Rgb([53; 3]));
+        let other = rgb_png(&page).unwrap();
+        assert!(with_cache(&cache, &other, &hash, RAW, |_| panic!("stale")).is_none());
+        let v = with_cache(&cache, &other, &journal::sha(&other), RAW, |_| {
+            Some(CLEAN.into())
+        })
+        .unwrap();
+        assert_ne!(accepted["original_sha256"], v["original_sha256"]);
     }
 
     #[test]

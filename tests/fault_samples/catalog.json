@@ -4332,6 +4332,165 @@
       "historical_ref": "AA-159 模拟气泡尾部噪声，保留真实人工讲解接管"
     },
     {
+      "case_id": "FS-TICKET-089",
+      "domain": "ticket",
+      "title": "混排卷面不同路径同内容及裁剪别名不外发",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::process::scope_tests::fs_ticket_089_missing_or_stale_hash_cannot_disclose_a_writing_alias",
+      "historical_ref": "AA-160 正逆序、旧摘要、缺失摘要与独立客观原图。"
+    },
+    {
+      "case_id": "FS-TICKET-090",
+      "domain": "ticket",
+      "title": "混排卷面文件被占用或摘要过期时重新核对身份",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::process::scope_tests::fs_ticket_090_stale_aliases_and_unavailable_compositions_are_rechecked",
+      "historical_ref": "AA-160 作文来源不可读时保留本地阅读，恢复后重新核实客观页，不沿用过期摘要。"
+    },
+    {
+      "case_id": "FS-TICKET-091",
+      "domain": "ticket",
+      "title": "明确问单题选项且本机确认完整无彩笔时保留题目、略过批改",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::marking::local_choice::tests::fs_ticket_091_skip_only_verified_single_unmarked_explanation",
+      "historical_ref": "AA-160 圈画、旧批改、引用、重号、缺选项、短选项或未知笔迹均保留原流程。"
+    },
+    {
+      "case_id": "FS-TICKET-092",
+      "domain": "ticket",
+      "title": "部分批改不能将整单提前结为请先批改",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::process::scope_tests::fs_ticket_092_partial_or_truncated_grading_never_ends_the_ticket",
+      "historical_ref": "AA-160 对照当前学生消息，缺图、错工单、重复或截断批次须继续规划。"
+    },
+    {
+      "case_id": "FS-TICKET-093",
+      "domain": "ticket",
+      "title": "已核实的作文原图在换图与重试后仍受保护",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::writing::images::tests::fs_ticket_093_verified_mixed_page_stays_private_across_attempts_and_replacement",
+      "historical_ref": "AA-160 仅记录核实过的摘要，保留只读回放，重开库后保护旧内容，独立页可用。"
+    },
+    {
+      "case_id": "FS-TICKET-094",
+      "domain": "ticket",
+      "title": "历史搜题探针再次核实作文保护",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::trust::tests::fs_ticket_094_probe_rechecks_the_original_even_after_a_successful_lookup",
+      "historical_ref": "AA-160 混合卷面不另取旧图自检，历史命中也不能覆盖已核实的作文原图身份。"
+    },
+    {
+      "case_id": "FS-VISION-057",
+      "domain": "vision_text",
+      "title": "批改绑定同一份原图并复用已校正画面",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "grade_page::source::tests::fs_vision_057_grade_reuses_only_the_approved_photo_snapshot",
+      "historical_ref": "AA-160 同大小文件替换、临时不可读、解码和旋转失败不复用错误页面。"
+    },
+    {
+      "case_id": "FS-VISION-058",
+      "domain": "vision_text",
+      "title": "同内容的并发读图只执行一次且失败可重试",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "paper::tests::fs_vision_058_readings_follow_bytes_and_retry_empty_or_failed_reads",
+      "historical_ref": "AA-160 按字节而非路径复用，空值、异常和解码失败不进入缓存。"
+    },
+    {
+      "case_id": "FS-VISION-059",
+      "domain": "vision_text",
+      "title": "印刷层复用识别文字，每次重新核对题号与原文",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_059_cache_shares_visual_text_but_not_the_acceptance_decision",
+      "historical_ref": "AA-160 原文订正、内容替换或文件摘要不匹配均不沿用旧判定。"
+    },
+    {
+      "case_id": "FS-VISION-060",
+      "domain": "vision_text",
+      "title": "原图替换纳入批改重试次数限制",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "grade_page::tests::fs_vision_060_replaced_page_gets_a_bounded_fresh_attempt",
+      "historical_ref": "AA-160 绑定失败也记录尝试次数，换图不能重置为无上限重试。"
+    },
+    {
+      "case_id": "FS-VISION-061",
+      "domain": "vision_text",
+      "title": "联合模式仅凭独立复读和原卷完整映射替代去手写",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::tests::fs_vision_061_only_independent_complete_choice_replaces_erase",
+      "historical_ref": "AA-160 核对唯一原卷、题干、四个选项、题号与否定词，失败保留原回退及错误凭证。"
+    },
+    {
+      "case_id": "FS-VISION-062",
+      "domain": "vision_text",
+      "title": "第二尺度与收图原始识别互不污染",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_062_second_scale_is_not_the_cached_intake_pass",
+      "historical_ref": "AA-160 复读改用独立缩放与缓存，空结果和异常窄图不进入后续判断。"
+    },
+    {
+      "case_id": "FS-VISION-063",
+      "domain": "vision_text",
+      "title": "分色前后不能交换选项、丢弃选项正文或改变完整题干",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_063_local_separation_cannot_change_option_bodies",
+      "historical_ref": "AA-160 选项标号和词序覆盖相似时，逐题比对原本可完整提取的选择块。"
+    },
+    {
+      "case_id": "FS-TICKET-095",
+      "domain": "ticket",
+      "title": "补充后整单判为写作时保留原图保护并继承早期卷面内容",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::writing::images::tests::fs_ticket_095_a_new_writing_decision_protects_earlier_editions_and_survives_missing_history",
+      "historical_ref": "AA-160 只对已核实摘要且历史文件确实不存在的情况恢复独立页，当前未知来源保持本地。"
+    },
+    {
+      "case_id": "FS-TICKET-096",
+      "domain": "ticket",
+      "title": "搜题探针两次请求之间被重新绑定为作文时不再发送",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::trust::tests::fs_ticket_096_recheck_after_a_pause_cannot_reuse_a_restricted_photo",
+      "historical_ref": "AA-160 第二次发起请求前重新检查图片身份与已核实的作文记录。"
+    },
+    {
+      "case_id": "FS-TICKET-097",
+      "domain": "ticket",
+      "title": "回翻的同单语境图不扩大学生当次批改检查范围",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "worker::marking::tests::fs_ticket_097_context_only_page_cannot_expand_the_marking_check",
+      "historical_ref": "AA-160 选图与提前结案检查使用相同的当前学生图片集合。"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

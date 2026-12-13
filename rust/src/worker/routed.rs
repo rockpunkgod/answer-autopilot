@@ -179,7 +179,7 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
         // The figure reader also handles unnumbered full-page fallbacks.
         // Never give that reader access to a protected catalogue.
         let allow_figures = truthy(&st.values["u2_enabled"])
-            && !writing::images::Scope::with_history(db, q, &tasks).any();
+            && !writing::images::Scope::has_writing(db, q, &tasks);
         let mut requests = writing_retry::WritingRetry::new(
             &mut self.transport,
             db,

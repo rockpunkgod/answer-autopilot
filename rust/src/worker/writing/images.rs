@@ -12,6 +12,72 @@ const LINKS: [(&str, &str); 2] = [
     ("crop_source_id", "crop_source_question"),
 ];
 
+fn fingerprint(path: &str) -> Option<String> {
+    for delay in [0, 20, 60] {
+        if delay != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        match answer_vision::checked_papers::fingerprint(path.as_ref()) {
+            Ok(digest) => return Some(digest),
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+// Preserve only verified SHA-256 values. A file at the original path
+// can be replaced between grading, retries and reference lookup.
+fn recorded(db: &Connection, id: i64) -> rusqlite::Result<HashSet<String>> {
+    db.prepare_cached("SELECT substr(key,-64) FROM kv WHERE key GLOB ?1")?
+        .query_map([format!("writing_snapshot:{id}:*")], |r| r.get(0))?
+        .collect()
+}
+fn prior_hashes(db: &Connection, q: &Value) -> rusqlite::Result<HashSet<String>> {
+    let mut owners = HashSet::new();
+    owners.extend(q["id"].as_i64());
+    for p in items(&q["image_catalog"]) {
+        for (_, owner) in LINKS {
+            owners.extend(p[owner].as_i64());
+        }
+    }
+    let mut seen = HashSet::new();
+    for id in owners {
+        seen.extend(recorded(db, id)?);
+    }
+    Ok(seen)
+}
+// Only a previously fingerprinted, now missing historical path can be
+// covered by the saved digest. A locked or newly supplied file must be retried.
+fn known_missing_history(db: &Connection, q: &Value, page: &Value) -> bool {
+    let (Some(id), Some(current), Some(mid)) = (
+        page["question_id"].as_i64(),
+        q["id"].as_i64(),
+        page["id"].as_i64(),
+    ) else {
+        return false;
+    };
+    id < current
+        && std::fs::metadata(s(&page["image_path"]))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE key GLOB ?1 AND value=?2)",
+                rusqlite::params![format!("writing_snapshot:{id}:*"), mid.to_string()],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+}
+
+pub(crate) fn probe_allowed(db: &Connection, id: i64, digest: &str) -> bool {
+    db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM kv WHERE key=?1)",
+        [format!("writing_snapshot:{id}:{digest}")],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 #[derive(Default)]
 pub(crate) struct Scope {
     all: bool,
@@ -20,6 +86,9 @@ pub(crate) struct Scope {
     messages: HashSet<i64>,
     paths: HashSet<String>,
     hashes: HashSet<String>,
+    // Only populated for mixed catalogues. A path is not a content identity.
+    snapshots: HashMap<String, String>,
+    unresolved: bool,
 }
 fn writing_role(r: &Value) -> bool {
     truthy(&r["writing"])
@@ -90,14 +159,67 @@ fn history(db: &Connection, id: i64) -> rusqlite::Result<Value> {
 impl Scope {
     #[cfg(test)]
     fn new(q: &Value, tasks: &[Value]) -> Self {
-        Self::build(None, q, tasks)
+        Self::build(None, q, tasks, false, HashSet::new())
     }
 
     pub(crate) fn with_history(db: &Connection, q: &Value, tasks: &[Value]) -> Self {
-        Self::build(Some(db), q, tasks)
+        Self::build(Some(db), q, tasks, true, HashSet::new())
     }
 
-    fn build(db: Option<&Connection>, q: &Value, tasks: &[Value]) -> Self {
+    pub(crate) fn has_writing(db: &Connection, q: &Value, tasks: &[Value]) -> bool {
+        Self::build(Some(db), q, tasks, false, HashSet::new()).any()
+            || !prior_hashes(db, q).is_ok_and(|seen| seen.is_empty())
+    }
+
+    pub(crate) fn for_submission(
+        db: &Connection,
+        q: &Value,
+        tasks: &[Value],
+        cache_only: bool,
+    ) -> Self {
+        let Some(id) = q["id"].as_i64() else {
+            return Self::with_history(db, q, tasks);
+        };
+        let Ok(known) = prior_hashes(db, q) else {
+            return Self {
+                all: true,
+                ..Default::default()
+            };
+        };
+        let mut scope = Self::build(Some(db), q, tasks, true, known);
+        if !cache_only && !scope.snapshots.is_empty() {
+            for p in items(&q["image_catalog"]) {
+                if !scope.protects(p) {
+                    continue;
+                }
+                let Some(digest) = scope.snapshot(p) else {
+                    continue;
+                };
+                let owner = p["question_id"].as_i64().unwrap_or(id);
+                for ticket in std::iter::once(id).chain((owner != id).then_some(owner)) {
+                    if db
+                        .execute(
+                            "INSERT OR IGNORE INTO kv(key,value) VALUES (?1,?2)",
+                            [format!("writing_snapshot:{ticket}:{digest}"), p["id"].to_string()],
+                        )
+                        .is_err()
+                    {
+                        scope.unresolved = true;
+                        return scope;
+                    }
+                }
+            }
+        }
+        scope
+    }
+
+    fn build(
+        db: Option<&Connection>,
+        q: &Value,
+        tasks: &[Value],
+        external: bool,
+        known: HashSet<String>,
+    ) -> Self {
         let all = truthy(&q["_writing_pending"])
             || is_writing(s(&q["kind"]))
             || writing_role(&q["reading"])
@@ -110,10 +232,32 @@ impl Scope {
             all,
             ..Default::default()
         };
+        let pages = items(&q["image_catalog"]);
         if all {
+            if external {
+                // Keep an old provider receipt from making a newly recognised
+                // writing original eligible for an unrelated health probe.
+                for p in pages {
+                    let path = s(&p["image_path"]);
+                    if !path.is_empty()
+                        && (p["question_id"] == q["id"]
+                            || prompt(s(&p["text"]))
+                            || WRITING.is_match(s(&p["text"]))
+                            || tasks.iter().filter(|t| task(t)).any(|t| {
+                                items(&t["images"]).contains(&p["image_number"])
+                                    || items(&t["writing_sources"]).iter().any(|src| {
+                                        p["id"].is_i64() && (src == &p["id"] || src["id"] == p["id"])
+                                    })
+                            }))
+                        && !scope.snapshots.contains_key(path)
+                        && let Some(digest) = fingerprint(path)
+                    {
+                        scope.snapshots.insert(path.to_owned(), digest);
+                    }
+                }
+            }
             return scope;
         }
-        let pages = items(&q["image_catalog"]);
         scope.pending(&q["context_plan"]);
         scope.pending(q);
         for page in pages {
@@ -131,6 +275,20 @@ impl Scope {
             return scope;
         }
         scope.inherit(db, q["id"].as_i64(), pages);
+        if external && (scope.any() || !known.is_empty()) {
+            // Rebuild the hash set from current bytes. Direct IDs and paths
+            // still protect originals even when an old digest was stale.
+            scope.hashes = known;
+            for page in pages {
+                let path = s(&page["image_path"]);
+                if !path.is_empty()
+                    && !scope.snapshots.contains_key(path)
+                    && let Some(digest) = fingerprint(path)
+                {
+                    scope.snapshots.insert(path.to_owned(), digest);
+                }
+            }
+        }
         // Carry the restriction to crops and aliases in older catalogues.
         // A crop may precede its source, and another record may carry
         // only the crop hash. Reach the same closure in either order.
@@ -145,6 +303,14 @@ impl Scope {
                 break;
             }
         }
+        // If a protected file is busy, another path could still alias it.
+        // Continue with the local material and recheck on the next attempt.
+        scope.unresolved = external && pages.iter().any(|page| {
+            !s(&page["image_path"]).is_empty()
+                && scope.protects(page)
+                && scope.snapshot(page).is_none()
+                && !db.is_some_and(|db| known_missing_history(db, q, page))
+        });
         scope
     }
 
@@ -276,12 +442,19 @@ impl Scope {
             }
         }
         if let Some(path) = p["image_path"].as_str().filter(|p| !p.is_empty()) {
+            if let Some(digest) = self.snapshots.get(path) {
+                self.hashes.insert(digest.clone());
+            }
             self.paths
                 .insert(path.replace('/', "\\").to_ascii_lowercase());
         }
-        for field in ["image_sha256", "original_sha256", "sha256"] {
-            if let Some(hash) = p[field].as_str().filter(|h| !h.is_empty()) {
-                self.hashes.insert(hash.to_ascii_lowercase());
+        // A stale saved digest must not attach a different objective page
+        // to this one when the bytes of both are available.
+        if self.snapshot(p).is_none() {
+            for field in ["image_sha256", "original_sha256", "sha256"] {
+                if let Some(hash) = p[field].as_str().filter(|h| !h.is_empty()) {
+                    self.hashes.insert(hash.to_ascii_lowercase());
+                }
             }
         }
     }
@@ -305,10 +478,32 @@ impl Scope {
                     .paths
                     .contains(&s(&p["image_path"]).replace('/', "\\").to_ascii_lowercase())
             || !self.hashes.is_empty()
-                && ["image_sha256", "original_sha256", "sha256"]
-                    .iter()
-                    .any(|&k| self.hashes.contains(&s(&p[k]).to_ascii_lowercase()))
+                && match self.snapshot(p) {
+                    Some(digest) => self.hashes.contains(digest),
+                    None => ["image_sha256", "original_sha256", "sha256"]
+                        .iter()
+                        .any(|&k| self.hashes.contains(&s(&p[k]).to_ascii_lowercase())),
+                }
     }
+    pub(crate) fn snapshot(&self, page: &Value) -> Option<&str> {
+        self.snapshots.get(s(&page["image_path"])).map(String::as_str)
+    }
+
+    /// A mixed page with an unresolved source stays eligible for local OCR.
+    /// The actual bytes are checked again when opening a selected original.
+    pub(crate) fn searchable(&self, page: &Value) -> bool {
+        !self.any()
+            || self.snapshot(page).is_some_and(|digest| self.permits_snapshot(page, digest))
+    }
+
+    pub(crate) fn permits_snapshot(&self, page: &Value, digest: &str) -> bool {
+        !self.any()
+            || !self.unresolved
+                && !self.protects(page)
+                && !self.hashes.contains(digest)
+                && self.snapshot(page) == Some(digest)
+    }
+
     pub(crate) fn any(&self) -> bool {
         self.all
             || !self.failed.is_empty()
@@ -322,6 +517,89 @@ impl Scope {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn fs_ticket_095_a_new_writing_decision_protects_earlier_editions_and_survives_missing_history()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |n| dir.path().join(format!("synthetic-{n}.jpg"));
+        for n in 1..=3 {
+            std::fs::write(file(n), [if n == 3 { 7u8 } else { 3u8 }; 32]).unwrap();
+        }
+        let digest = fingerprint(file(1).to_str().unwrap()).unwrap();
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = store.connection();
+        db.execute("INSERT INTO questions(id,student,group_name,status,kind)VALUES (5,'s','g','SENT','读后续写')",[]).unwrap();
+        let essay = json!({"id":1,"question_id":5,"image_path":file(1),"text":"读后续写"});
+        let original = json!({"id":5,"reading":{"writing":true},"image_catalog":[essay]});
+        let protected = Scope::for_submission(db, &original, &[], false);
+        assert!(protected.any());
+        assert!(!probe_allowed(db, 5, &digest));
+        let text = "21. Why?\n22. When?\n23. Where?";
+        let next = json!({"id":7,"image_catalog":[essay,{"id":2,"question_id":7,"image_path":file(2),"text":text},
+                {"id":3,"question_id":7,"image_path":file(3),"text":text}]});
+        for missing in [true, false] {
+            if missing {
+                std::fs::rename(file(1), file(4)).unwrap();
+            } else {
+                std::fs::write(file(1), [9u8; 32]).unwrap();
+            }
+            let scope = Scope::for_submission(db, &next, &[], true);
+            for (p, allowed) in items(&next["image_catalog"])
+                .iter()
+                .zip([false, false, true])
+            {
+                assert_eq!(scope.searchable(p), allowed, "{missing}: {}", p["id"]);
+            }
+            assert!(recorded(db, 7).unwrap().is_empty());
+        }
+        let mut unknown = next.clone();
+        unknown["image_catalog"][0]["id"] = 10.into();
+        unknown["image_catalog"][0]["image_path"] = json!(file(10));
+        let scope = Scope::for_submission(db, &unknown, &[], true);
+        assert!(!scope.searchable(&unknown["image_catalog"][2]));
+    }
+
+    #[test]
+    fn fs_ticket_093_verified_mixed_page_stays_private_across_attempts_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("source.jpg");
+        let alias = dir.path().join("other.jpg");
+        let reading = dir.path().join("independent.jpg");
+        std::fs::write(&original, b"private").unwrap();
+        std::fs::write(&alias, b"private").unwrap();
+        std::fs::write(&reading, b"public").unwrap();
+        let database = dir.path().join("temporary.db");
+        let store = crate::store::Store::open(&database).unwrap();
+        let db = store.connection();
+        let print = "21. First?\n22. Second?\n23. Last?";
+        let q = json!({"id":5,"image_catalog":[{"id":1,"question_id":5,"text":"读后续写","image_path":original},
+        {"id":2,"question_id":5,"text":print,"image_path":alias},
+        {"id":3,"question_id":5,"text":print,"image_path":reading}]});
+        let digest = fingerprint(original.to_str().unwrap()).unwrap();
+        let observe = Scope::for_submission(db, &q, &[], true);
+        assert!(!observe.searchable(&q["image_catalog"][1]));
+        assert!(recorded(db, 5).unwrap().is_empty());
+        let admission = Scope::for_submission(db, &q, &[], false);
+        assert!(!admission.searchable(&q["image_catalog"][1]));
+        assert!(admission.searchable(&q["image_catalog"][2]));
+        assert_eq!(recorded(db, 5).unwrap(), HashSet::from([digest.clone()]));
+        assert!(!probe_allowed(db, 5, &digest));
+        drop(store);
+        std::fs::write(&original, b"replaced").unwrap();
+        let store = crate::store::Store::open(&database).unwrap();
+        let db = store.connection();
+        let mut retry = q.clone();
+        retry["image_catalog"].as_array_mut().unwrap().remove(0);
+        let lookup = Scope::for_submission(db, &retry, &[], false);
+        assert!(!lookup.searchable(&retry["image_catalog"][0]));
+        assert!(lookup.searchable(&retry["image_catalog"][1]));
+        assert!(Scope::has_writing(db, &retry, &[]));
+        let latest = Scope::for_submission(db, &q, &[], false);
+        assert!(!latest.searchable(&q["image_catalog"][1]));
+        assert_eq!(recorded(db, 5).unwrap().len(), 2);
+        assert!(recorded(db, 6).unwrap().is_empty());
+    }
+
     #[test]
     fn fs_ticket_080_writing_pages_cover_drafts_history_and_crops() {
         let q = json!({"id":1,"reading":{"writing":false},"image_catalog":[

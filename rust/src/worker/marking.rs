@@ -6,6 +6,8 @@ use super::{
 use crate::intake_text::{question_numbers, quoted_text};
 use regex::Regex;
 use std::{collections::HashSet, path::Path, sync::LazyLock};
+#[cfg(all(windows, feature = "native-ocr"))]
+pub(crate) mod local_choice;
 static EXERCISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"语法填空|完形|七选五|阅读理解|阅读下面").unwrap()
 });
@@ -236,7 +238,11 @@ pub fn grading_photos(
         catalog.iter().filter(objective).collect::<Vec<_>>()
     };
     if truthy(&q["marking_check"]) {
-        photos = catalog.iter().filter(|p| p["question_id"] == id).filter(objective).collect();
+        photos = catalog
+            .iter()
+            .filter(|p| p["question_id"] == id && p["role"] != "context")
+            .filter(objective)
+            .collect();
     } else {
         let r = &q["reading"];
         let skip = truthy(&q["resend"])
@@ -246,6 +252,17 @@ pub fn grading_photos(
                 !question_numbers(&words(q, false)?.join(" "))?.is_empty()
             };
         if skip {
+            #[cfg(all(windows, feature = "native-ocr"))]
+            if needs_ink_read && !pending_writing
+                && let [page] = photos.as_slice()
+                && local_choice::can_explain(q, id, page, ink)
+            {
+                event(
+                    store.connection(), &iso(), "INFO",
+                    "已在本机核对指定选择题原文、题干和四个选项，未发现彩笔，无需另行批改", row,
+                )?;
+                return Ok(Vec::new());
+            }
             photos.retain(|p| {
                 p["question_id"] == id
                     && (needs_ink_read || p["image_path"]
@@ -450,6 +467,17 @@ mod tests {
         ] {
             assert!(gate(words), "{words}");
         }
+    }
+
+    #[test]
+    fn fs_ticket_097_context_only_page_cannot_expand_the_marking_check() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let student = json!({"question_id":1,"id":3,"kind":"image","role":"student","text":"21. Read\n22. Find\n23. Choose"});
+        let context = json!({"question_id":1,"id":5,"kind":"image","role":"context","text":"21. Read\n22. Find\n23. Choose"});
+        let q = json!({"id":1,"parts":[student,context],"marking_check":true,"image_catalog":[student,context]});
+        let selected =
+            grading_photos(&store, &json!({"id":1}), &q, false, &mut |_| panic!()).unwrap();
+        assert_eq!(selected, [student]);
     }
 
     #[test]

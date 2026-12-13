@@ -621,7 +621,8 @@ pub fn detect(image: &RgbImage) -> PhotoResult<Ink> {
     })
 }
 
-pub fn separate(image: &RgbImage, mask: &GrayImage) -> PhotoResult<(RgbImage, RgbImage)> {
+/// Restore the page without allocating the red annotation preview.
+pub fn print_layer(image: &RgbImage, mask: &GrayImage) -> PhotoResult<RgbImage> {
     let (w, h) = image.dimensions();
     if mask.dimensions() != (w, h) {
         return Err("mask/image size mismatch".into());
@@ -640,6 +641,12 @@ pub fn separate(image: &RgbImage, mask: &GrayImage) -> PhotoResult<(RgbImage, Rg
     } {
         return Err("inpaint failed".into());
     }
+    Ok(student)
+}
+
+pub fn separate(image: &RgbImage, mask: &GrayImage) -> PhotoResult<(RgbImage, RgbImage)> {
+    let student = print_layer(image, mask)?;
+    let (w, h) = image.dimensions();
     let red = RgbImage::from_fn(w, h, |x, y| {
         if mask.get_pixel(x, y)[0] > 0 {
             Rgb([215, 0, 0])
@@ -690,13 +697,20 @@ pub fn has_marks(
 }
 
 pub fn can_reuse_grade(prior: &serde_json::Value, path: &std::path::Path) -> PhotoResult<bool> {
+    can_reuse_with(prior, || photo_ink(path, 1600))
+}
+
+pub(crate) fn can_reuse_with(
+    prior: &serde_json::Value,
+    read: impl FnOnce() -> PhotoResult<Ink>,
+) -> PhotoResult<bool> {
     if prior["status"] != "GRADED" || !prior["materials"].is_array() {
         return Ok(false);
     }
     if prior["red_marks"] != 0 || crate::checked_papers::truthy(&prior["sparse_red_checked"]) {
         return Ok(true);
     }
-    Ok(!photo_ink(path, 1600)?.recovered_sparse)
+    Ok(!read()?.recovered_sparse)
 }
 
 #[cfg(test)]

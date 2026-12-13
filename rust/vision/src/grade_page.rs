@@ -21,6 +21,9 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant},
 };
+mod source;
+pub(crate) use source::Source;
+
 pub struct Grader<'a> {
     pub home: &'a Path,
     pub model: &'a str,
@@ -38,10 +41,32 @@ pub fn source_key(digest: &str, model: &str) -> String {
         Sha256::digest(format!("grade-v27-printed-blank-crops:{model}:{digest}"))
     )
 }
+fn failed(row: &mut Value, previous: &Value, error: String, limit: u64) {
+    if error == "GRADE_SOURCE_CHANGED" {
+        let prior = if previous["error"] == error {
+            previous["attempt"].as_u64().unwrap_or(0)
+        } else {
+            0
+        };
+        row["attempt"] = prior.saturating_add(1).into();
+    }
+    let transient =
+        retryable(&error) || unnumbered_once(&error, row["attempt"].as_u64().unwrap_or(0));
+    let exhausted = row["attempt"].as_u64().unwrap_or(0) >= limit.max(1);
+    extend(
+        row,
+        &json!({"status":"FAILED","error":error,"retryable":transient&&!exhausted}),
+    );
+    if transient {
+        row["retry_exhausted"] = exhausted.into();
+    }
+}
+
 pub(crate) fn retryable(error: &str) -> bool {
     matches!(
         error,
-        "U2_INCOMPLETE_STREAM"
+        "GRADE_SOURCE_CHANGED"
+            | "U2_INCOMPLETE_STREAM"
             | "EMPTY_COMPLETION"
             | "TimeoutError"
             | "URLError"
@@ -79,10 +104,7 @@ pub(crate) fn save(path: &Path, data: &Value) -> PhotoResult<()> {
     file.persist(target)?;
     Ok(())
 }
-pub(crate) fn upright(ocr: &mut PageOcr, path: &Path) -> PhotoResult<RgbImage> {
-    let (_, image) = ocr.upright(&photos::load(path)?)?;
-    Ok(photos::thumbnail(&image, 2048))
-}
+
 pub(crate) fn original_ink(
     ocr: &mut PageOcr,
     image: &RgbImage,
@@ -91,18 +113,18 @@ pub(crate) fn original_ink(
     let desk = desk::recover(ocr, image, &mut ink)?;
     Ok((ink, desk))
 }
-fn needs_frame(ocr: &mut PageOcr, prior: &Value, path: &Path) -> PhotoResult<bool> {
+fn needs_frame(ocr: &mut PageOcr, prior: &Value, source: &Source<'_>) -> PhotoResult<bool> {
     if !reading_ink::unread_reading(prior) {
         return Ok(false);
     }
-    let thumb = photos::thumbnail(&photos::load(path)?, 2048);
+    let thumb = photos::thumbnail(&source.decode()?, 2048);
     let (ink, _) = original_ink(ocr, &thumb)?;
     if ink.colour != "红" || reading_ink::detached_marks(&ink.mask, &[])?.is_empty() {
         return Ok(false);
     }
-    let image = upright(ocr, path)?;
-    let (ink, _) = original_ink(ocr, &image)?;
-    Ok(!reading_ink::framed_rows(ocr, &image, &ink, &ink::red_marks(&ink.mask)?)?.is_empty())
+    let image = source.upright(ocr)?;
+    let (ink, _) = original_ink(ocr, image)?;
+    Ok(!reading_ink::framed_rows(ocr, image, &ink, &ink::red_marks(&ink.mask)?)?.is_empty())
 }
 pub(crate) fn add_warning(v: &mut Value, note: &str) {
     let mut existing = rows(&v["mark_warnings"]).to_vec();
@@ -120,16 +142,16 @@ fn pending(prior: &Value) -> Value {
     );
     v
 }
-fn verify_saved(ocr: &mut PageOcr, prior: &mut Value, path: &Path) -> PhotoResult<bool> {
+fn verify_saved(ocr: &mut PageOcr, prior: &mut Value, source: &Source<'_>) -> PhotoResult<bool> {
     if !mark_geometry::needs_saved_check(prior) {
         return Ok(false);
     }
-    let image = upright(ocr, path)?;
-    let (ink, _) = original_ink(ocr, &image)?;
+    let image = source.upright(ocr)?;
+    let (ink, _) = original_ink(ocr, image)?;
     let mut boxes = ink::red_marks(&ink.mask)?;
     if truthy(&prior["reading_frame_added"]) {
         boxes.extend(
-            reading_ink::framed_rows(ocr, &image, &ink, &boxes)?
+            reading_ink::framed_rows(ocr, image, &ink, &boxes)?
                 .into_values()
                 .flat_map(|r| r.boxes),
         );
@@ -138,11 +160,11 @@ fn verify_saved(ocr: &mut PageOcr, prior: &mut Value, path: &Path) -> PhotoResul
         serde_json::from_value::<Vec<ink::BoxRect>>(prior["bottom_ink_boxes"].clone())
             .unwrap_or_default(),
     );
-    mark_geometry::verify(ocr, prior, &image, &ink.mask, ink.colour, &boxes)?;
+    mark_geometry::verify(ocr, prior, image, &ink.mask, ink.colour, &boxes)?;
     prior["mark_geometry_checked"] = mark_geometry::CHECK_VERSION.into();
     Ok(true)
 }
-fn restore_bottom(ocr: &mut PageOcr, record: &mut Value, path: &Path) -> PhotoResult<bool> {
+fn restore_bottom(ocr: &mut PageOcr, record: &mut Value, source: &Source<'_>) -> PhotoResult<bool> {
     if truthy(&record["bottom_ink_checked"])
         || !rows(&record["materials"])
             .iter()
@@ -150,9 +172,9 @@ fn restore_bottom(ocr: &mut PageOcr, record: &mut Value, path: &Path) -> PhotoRe
     {
         return Ok(false);
     }
-    let image = upright(ocr, path)?;
-    let (ink, _) = original_ink(ocr, &image)?;
-    let found = bottom::find(ocr, &image, &ink)?;
+    let image = source.upright(ocr)?;
+    let (ink, _) = original_ink(ocr, image)?;
+    let found = bottom::find(ocr, image, &ink)?;
     let first = record["red_marks"].as_i64().unwrap_or(0) + 1;
     bottom::apply(record, found.as_ref(), first);
     Ok(true)
@@ -160,7 +182,7 @@ fn restore_bottom(ocr: &mut PageOcr, record: &mut Value, path: &Path) -> PhotoRe
 fn restore_desk(
     ocr: &mut PageOcr,
     record: &mut Value,
-    path: &Path,
+    source: &Source<'_>,
     digest: &str,
     bank: &Value,
 ) -> PhotoResult<bool> {
@@ -171,8 +193,8 @@ fn restore_desk(
     let info = if truthy(&record["desk_ink"]) {
         Some(desk::Evidence::from_record(&record["desk_ink"])?)
     } else {
-        let image = upright(ocr, path)?;
-        original_ink(ocr, &image)?.1
+        let image = source.upright(ocr)?;
+        original_ink(ocr, image)?.1
     };
     if let Some(info) = info {
         desk::reconcile(record, bank, digest, &info, legacy);
@@ -190,7 +212,7 @@ impl Grader<'_> {
         &self,
         ocr: &mut PageOcr,
         record: &mut Value,
-        path: &Path,
+        source: &Source<'_>,
         key: &str,
         digest: &str,
         allow: bool,
@@ -198,14 +220,14 @@ impl Grader<'_> {
         prior: bool,
     ) -> bool {
         let mut changed = false;
-        if prior && let Err(e) = verify_saved(ocr, record, path) {
+        if prior && let Err(e) = verify_saved(ocr, record, source) {
             (self.warn)(&format!("缓存笔迹几何复核未完成，保留已有材料：{e}"));
         }
         let stacked = |ocr: &mut PageOcr, v: &mut Value| {
-            stacked_margin::review(
+            stacked_margin::review_source(
                 ocr,
                 v,
-                path,
+                source,
                 self.home,
                 key,
                 allow,
@@ -227,7 +249,7 @@ impl Grader<'_> {
                 Err(e) => (self.warn)(&format!("跨行红笔复读未完成：{e}")),
             }
         }
-        match restore_bottom(ocr, record, path) {
+        match restore_bottom(ocr, record, source) {
             Ok(value) => changed |= value,
             Err(e) => {
                 add_warning(record, "页底笔迹复核暂未完成，保留已有卷面记录。");
@@ -241,14 +263,14 @@ impl Grader<'_> {
             }
         }
         // A page with no applicable margin reading keeps its previous inspection state.
-        match crate::margin_ink::review(ocr, record, path, key, self, allow, deadline) {
+        match crate::margin_ink::review_source(ocr, record, source, key, self, allow, deadline) {
             Ok(value) => changed |= value,
             Err(e) => {
                 add_warning(record, "卷面笔迹复核未完成，保留已有材料。");
                 (self.warn)(&format!("卷面笔迹复核未完成：{e}"));
             }
         }
-        match restore_desk(ocr, record, path, digest, self.verified) {
+        match restore_desk(ocr, record, source, digest, self.verified) {
             Ok(value) => changed |= value,
             Err(e) => (self.warn)(&format!("纸外笔杆复核未完成：{e}")),
         }
@@ -295,7 +317,7 @@ impl Grader<'_> {
     fn picture(
         &self,
         ocr: &mut PageOcr,
-        path: &Path,
+        source: &Source<'_>,
         digest: &str,
         key: &str,
         cache_only: bool,
@@ -312,10 +334,10 @@ impl Grader<'_> {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or(Value::Null);
-        let reusable = ink::can_reuse_grade(&old, path)?;
-        let refresh = reusable && needs_frame(ocr, &old, path)?;
+        let reusable = source.reusable(&old)?;
+        let refresh = reusable && needs_frame(ocr, &old, source)?;
         let mut record = if reusable && !refresh {
-            match verify_saved(ocr, &mut old, path) {
+            match verify_saved(ocr, &mut old, source) {
                 Ok(true) => self.save(&file, &old),
                 Ok(false) => (),
                 Err(e) => (self.warn)(&format!("已有图的批改位置暂未完成复核：{e}")),
@@ -329,16 +351,16 @@ impl Grader<'_> {
             pending(&old)
         } else {
             let start = Instant::now();
-            let image = upright(ocr, path)?;
+            let image = source.upright(ocr)?;
             let mut frame_only = false;
             if refresh {
-                let (ink, _) = original_ink(ocr, &image)?;
+                let (ink, _) = original_ink(ocr, image)?;
                 let boxes = ink::red_marks(&ink.mask)?;
-                let frame = reading_ink::framed_rows(ocr, &image, &ink, &boxes)?;
+                let frame = reading_ink::framed_rows(ocr, image, &ink, &boxes)?;
                 if !frame.is_empty() {
                     reading_frame::read(
                         &mut old,
-                        &image,
+                        image,
                         &ink.mask,
                         &frame,
                         boxes.len() + 1,
@@ -354,7 +376,7 @@ impl Grader<'_> {
                 old["reused"] = false.into();
                 old
             } else {
-                match self.fresh(ocr, &image) {
+                match self.fresh(ocr, image) {
                     Err(_) if refresh => pending(&old),
                     Err(e) => return Err(e),
                     Ok(mut v) => {
@@ -372,7 +394,7 @@ impl Grader<'_> {
         if self.checked(
             ocr,
             &mut record,
-            path,
+            source,
             key,
             digest,
             !cache_only,
@@ -396,12 +418,13 @@ impl Grader<'_> {
     ) -> Value {
         let mut row = json!({"image":part["image_number"],"message_id":part["id"],"question_id":part["question_id"],"status":"NO_ORIGINAL","materials":[],"note":""});
         let path = Path::new(text(&part["image_path"]));
-        if !path.is_file() {
+        if part["_grade_sha256"].as_str().is_none() && !path.is_file() {
             row["error"] = "只有聊天缩略图，看不清字".into();
             return row;
         }
         let mut prepare = |row: &mut Value| -> PhotoResult<()> {
-            let digest = checked_papers::fingerprint(path)?;
+            let source = Source::new(path);
+            let digest = source.bind(part["_grade_sha256"].as_str())?;
             let key = source_key(&digest, self.model);
             row["source_key"] = key.clone().into();
             let prior = if previous["source_key"] == key {
@@ -409,8 +432,8 @@ impl Grader<'_> {
             } else {
                 &Value::Null
             };
-            let reuse = ink::can_reuse_grade(prior, path)?;
-            let refresh = reuse && needs_frame(ocr, prior, path)?;
+            let reuse = source.reusable(prior)?;
+            let refresh = reuse && needs_frame(ocr, prior, &source)?;
             let expired = || deadline.is_some_and(|d| d <= Instant::now());
             let numbered = |mut v: Value| {
                 v["image"] = part["image_number"].clone();
@@ -428,7 +451,7 @@ impl Grader<'_> {
                     self.checked(
                         ocr,
                         &mut saved,
-                        path,
+                        &source,
                         &key,
                         &digest,
                         self.has_key,
@@ -446,7 +469,7 @@ impl Grader<'_> {
                 row["attempt"] = attempt.into();
                 let read = self.picture(
                     ocr,
-                    path,
+                    &source,
                     &digest,
                     &key,
                     terminal || !self.has_key,
@@ -481,16 +504,7 @@ impl Grader<'_> {
         };
         if let Err(e) = prepare(&mut row) {
             let error = e.to_string();
-            let transient =
-                retryable(&error) || unnumbered_once(&error, row["attempt"].as_u64().unwrap_or(0));
-            let exhausted = row["attempt"].as_u64().unwrap_or(0) >= self.max_attempts.max(1);
-            extend(
-                &mut row,
-                &json!({"status":"FAILED","error":error,"retryable":transient&&!exhausted}),
-            );
-            if transient {
-                row["retry_exhausted"] = exhausted.into();
-            }
+            failed(&mut row, previous, error, self.max_attempts);
         }
         row
     }
@@ -518,6 +532,20 @@ mod tests {
 
     /// Asking U2 again cannot add numbers a page never printed, so an unnumbered reply gets one
     /// more try and then stands (AA-046); broken or interrupted replies are retried as before.
+    #[test]
+    fn fs_vision_060_replaced_page_gets_a_bounded_fresh_attempt() {
+        let mut prior = serde_json::json!({"error":"OTHER","attempt":9});
+        for attempt in 1..=3 {
+            let mut row = serde_json::json!({});
+            super::failed(&mut row, &prior, "GRADE_SOURCE_CHANGED".into(), 3);
+            assert_eq!(row["status"], "FAILED");
+            assert_eq!(row["attempt"], attempt);
+            assert_eq!(row["retryable"], attempt < 3);
+            assert_eq!(row["retry_exhausted"], attempt == 3);
+            prior = row;
+        }
+    }
+
     #[test]
     fn fs_vision_029_unnumbered_rows_are_retried_once() {
         assert!(!retryable("U2_UNNUMBERED_ITEMS"));

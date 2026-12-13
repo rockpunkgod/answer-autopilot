@@ -197,6 +197,33 @@ pub fn review<F>(
     allow_model: bool,
     timeout: Duration,
     deadline: Option<Instant>,
+    ask: F,
+) -> PhotoResult<bool>
+where
+    F: FnMut(&str, &RgbImage, Duration) -> PhotoResult<Value>,
+{
+    review_source(
+        ocr,
+        record,
+        &crate::grade_page::Source::new(path),
+        data_dir,
+        key,
+        allow_model,
+        timeout,
+        deadline,
+        ask,
+    )
+}
+
+pub(crate) fn review_source<F>(
+    ocr: &mut PageOcr,
+    record: &mut Value,
+    source: &crate::grade_page::Source<'_>,
+    data_dir: &Path,
+    key: &str,
+    allow_model: bool,
+    timeout: Duration,
+    deadline: Option<Instant>,
     mut ask: F,
 ) -> PhotoResult<bool>
 where
@@ -217,17 +244,15 @@ where
     if !allow_model {
         return Ok(false);
     }
-    let photo = photos::load(path)?;
-    let (_, up) = ocr.upright(&photo)?;
-    let image = photos::thumbnail(&up, 2048);
-    let mut marks = ink::detect(&image)?;
-    desk::recover(ocr, &image, &mut marks)?;
+    let image = source.upright(ocr)?;
+    let mut marks = ink::detect(image)?;
+    desk::recover(ocr, image, &mut marks)?;
     if marks.colour != "红" {
         return Ok(false);
     }
     let boxes = ink::red_marks(&marks.mask)?;
-    let lines = ocr.rows(&image, true, false)?;
-    let Some(views) = panels(&image, &marks.mask, items, &boxes, &lines) else {
+    let lines = ocr.rows(image, true, false)?;
+    let Some(views) = panels(image, &marks.mask, items, &boxes, &lines) else {
         return Ok(false);
     };
     let end = Instant::now() + timeout;

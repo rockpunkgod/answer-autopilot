@@ -37,13 +37,16 @@ fn photo_id(digest: &str) -> &str {
     digest.get(..12).unwrap_or(digest)
 }
 
-fn eligible(v: &Value, config: &provider::ZybConfig) -> bool {
+fn eligible(db: &Connection, v: &Value, config: &provider::ZybConfig) -> bool {
     let digest = text(v, "sha256");
     // Older journals also contain writing prompts. A matching hash alone
     // cannot authorize uploading one again for a health probe.
     v["objective_original"] == true
         && !text(v, "text").is_empty()
         && !digest.is_empty()
+        && v["question"].as_i64().is_some_and(|id| {
+            crate::worker::writing::images::probe_allowed(db, id, digest)
+        })
         && config
             .authorized_image_sha256
             .as_ref()
@@ -99,7 +102,7 @@ fn known_good_from_history(
                     "path":image["image_path"],"sha256":digest,"text":candidate["text"],
                     "question":row["id"],"image":r["image"],"found_at":null,"objective_original":true
                 });
-                if eligible(&reference, config) {
+                if eligible(db, &reference, config) {
                     return Ok(Some(reference));
                 }
             }
@@ -147,7 +150,10 @@ impl Recheck<'_> {
         save(self.home, &state)
     }
 
-    pub fn check(&self) -> Value {
+    pub fn check(&self, has_writing: bool) -> Value {
+        if has_writing {
+            return json!({"verdict":"unknown","reason":"混合卷面保留本地核验，不另取旧图复查"});
+        }
         self.check_with(
             &provider::post_search,
             wall_now,
@@ -184,7 +190,7 @@ impl Recheck<'_> {
             );
         }
         let mut reference = initial["reference"].clone();
-        if !eligible(&reference, self.config) {
+        if !eligible(self.db, &reference, self.config) {
             let Some(found) = known_good_from_history(self.db, self.config, "")? else {
                 return Ok(
                     json!({"verdict":"unknown","reason":"没有之前确认过原题的照片可供复查"}),
@@ -212,6 +218,9 @@ impl Recheck<'_> {
             let result = if waiting() {
                 Err("ZYB_RATE_LIMIT_WAIT".to_owned())
             } else {
+                if !eligible(self.db, &reference, self.config) {
+                    return Ok(json!({"verdict":"unknown","reason":"复查前原图或可用范围变更"}));
+                }
                 let snapshot = json!({"attachments":[{"path":reference["path"],"sha256":reference["sha256"]}]});
                 provider::search_originals(
                     &snapshot,
@@ -331,7 +340,8 @@ mod tests {
     fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE questions(id INTEGER, search_result TEXT);
+            "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT);
+                          CREATE TABLE questions(id INTEGER, search_result TEXT);
                           CREATE TABLE messages(id INTEGER, question_id INTEGER, image_path TEXT);",
         )
         .unwrap();
@@ -374,6 +384,70 @@ mod tests {
         json!({"metadata":{"imageSha256":journal::sha(bytes),"protocolVersion":journal::PROTOCOL},
                "summary":{"matchCount":1},
                "decoded":{"mainPageInfo":[{"tidInfo":{"question":{"content":content}}}]}})
+    }
+
+    #[test]
+    fn fs_ticket_096_recheck_after_a_pause_cannot_reuse_a_restricted_photo() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db = db();
+        let cfg = config();
+        let old = image(home, "probe.png", 87);
+        add_known(&db, &old, 1, None);
+        save(home, &json!({"reference":old})).unwrap();
+        let check = Recheck {
+            home,
+            db: &db,
+            config: &cfg,
+        };
+        let calls = Cell::new(0);
+        let result = check.check_with(
+            &|_, bytes| {
+                calls.set(calls.get() + 1);
+                Ok(response(bytes, "A completely different passage."))
+            },
+            || 1600.,
+            || {
+                db.execute(
+                    "INSERT INTO kv(key,value) VALUES (?,'1')",
+                    [format!("writing_snapshot:1:{}", text(&old, "sha256"))],
+                )
+                .unwrap();
+            },
+            || false,
+        );
+        assert_eq!(result["verdict"], "unknown");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn fs_ticket_094_probe_rechecks_the_original_even_after_a_successful_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db = db();
+        let cfg = config();
+        let old = image(home, "origin.png", 32);
+        add_known(&db, &old, 1, None);
+        save(home, &json!({"reference":old})).unwrap();
+        let check = Recheck {
+            home,
+            db: &db,
+            config: &cfg,
+        };
+        assert!(eligible(&db, &old, &cfg));
+        assert_eq!(check.check(true)["verdict"], "unknown");
+        let key = format!("writing_snapshot:1:{}", text(&old, "sha256"));
+        db.execute("INSERT INTO kv(key,value) VALUES (?,'true')", [key])
+            .unwrap();
+        assert!(!eligible(&db, &old, &cfg));
+        assert!(known_good_from_history(&db, &cfg, "").unwrap().is_none());
+        let result = check.check_with(
+            &|_, _| panic!("private page sent"),
+            || 1600.,
+            || panic!(),
+            || false,
+        );
+        assert_eq!(result["verdict"], "unknown");
     }
 
     #[test]
