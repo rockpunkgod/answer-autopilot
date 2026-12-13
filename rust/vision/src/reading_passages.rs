@@ -1,7 +1,7 @@
 //! Recover English paragraphs from the photographed columns, preserving section and question boundaries.
 use crate::{detector::{PageOcr,Row},paper,photos::{self,PhotoResult}};
 use image::{RgbImage,imageops::crop_imm};
-use std::{collections::VecDeque,path::{Path,PathBuf},sync::{LazyLock,Mutex},time::SystemTime};
+use std::{collections::VecDeque,path::Path,sync::{LazyLock,Mutex}};
 use regex::Regex;
 use serde_json::{Value,json};
 
@@ -103,11 +103,12 @@ fn sparse(ocr:&mut PageOcr,page:&RgbImage,mut rows:Vec<Row>)->PhotoResult<Vec<Ro
 }
 type Columns=Vec<Vec<(String,bool)>>;
 pub fn photo(ocr:&mut PageOcr,path:&Path)->PhotoResult<Columns>{
-    type Cached=((PathBuf,SystemTime,u64),Columns);
+    type Cached=(photos::PhotoDigest,Columns);
     static CACHE:LazyLock<Mutex<VecDeque<Cached>>>=LazyLock::new(||Mutex::new(VecDeque::new()));
-    let meta=path.metadata()?;let key=(path.to_path_buf(),meta.modified()?,meta.len());
+    let (key,bytes)=photos::snapshot(path)?;
     if let Some(cols)=CACHE.lock().unwrap_or_else(|e|e.into_inner()).iter().find(|(k,_)|k==&key).map(|e|e.1.clone()){return Ok(cols)}
-    let (_,upright)=ocr.upright(&photos::load(path)?)?;let page=photos::lanczos_thumbnail(&upright,2200);let raw=ocr.rows(&page,true,false)?;
+    let (_,upright)=ocr.upright(&photos::decode(&bytes)?)?;drop(bytes);
+    let page=photos::lanczos_thumbnail(&upright,2200);let raw=ocr.rows(&page,true,false)?;
     let columns=if let Some(g)=gutter(&raw,page.width() as i32){
         let mut cols=vec![];for (a,b) in [(0,g as u32),(g as u32,page.width())]{let p=crop_imm(&page,a,0,b-a,page.height()).to_image();cols.push(lines(&ocr.rows(&p,true,false)?,b-a));}cols
     }else{vec![lines(&sparse(ocr,&page,raw)?,page.width())]};

@@ -82,19 +82,10 @@ impl WindowJobs {
             let id = request["id"]
                 .as_i64()
                 .ok_or_else(|| error("缺少工单编号"))?;
-            let progress = |db: &Connection| {
-                db.query_row("SELECT COALESCE(ack_state,''),COALESCE(sent_segments,0),status FROM questions WHERE id=? AND group_name=?",params![id,group],
-                |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))
-            };
-            let before = progress(&db)?;
+            let before = DeliveryProgress::get(&db, id, group)?;
             delivery::send_due(&mut db, ui, group, &cfg, Some(&expected))?;
-            let after = progress(&db)?;
-            let confirmed = if kind == "ack" {
-                before.0 != after.0 && after.0 == "SENT"
-            } else {
-                after.1 > before.1 || (before.2 != after.2 && after.2 == "SENT")
-            };
-            if !confirmed {
+            let after = DeliveryProgress::get(&db, id, group)?;
+            if !before.confirmed(kind, &after) {
                 return Ok(json!({"executed":false}));
             }
             self.reader.mark_sent(group);

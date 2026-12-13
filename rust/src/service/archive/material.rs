@@ -9,29 +9,29 @@ pub fn collect(
     archived: Option<&BTreeSet<i64>>,
     max: usize,
 ) -> Result<Vec<Value>, String> {
-    let records = if archived.is_some() {
+    // Work from IDs first. Previously every historical answer, search result
+    // and plan was materialized even on an empty sweep. A known set can have
+    // holes below the watermark. Exclude grading-only rows before the limit.
+    let limit = i64::try_from(max).unwrap_or(i64::MAX);
+    let records = if let Some(done) = archived {
         rows(
             db,
-            "SELECT * FROM questions WHERE status IN ('SENT','HUMAN') ORDER BY id",
-            [],
+            "SELECT * FROM questions WHERE status IN ('SENT','HUMAN')
+             AND kind IS NOT '请先批改' AND id NOT IN (SELECT value FROM json_each(?))
+             ORDER BY id LIMIT ?",
+            params![serde_json::to_string(done).map_err(err)?, limit],
         )
     } else {
         rows(
             db,
-            "SELECT * FROM questions WHERE id>? AND status IN ('SENT','HUMAN') ORDER BY id LIMIT ?",
-            params![after, max as i64],
+            "SELECT * FROM questions WHERE id>? AND status IN ('SENT','HUMAN')
+             AND kind IS NOT '请先批改' ORDER BY id LIMIT ?",
+            params![after, limit],
         )
     }
     .map_err(err)?;
-    let mut entries = vec![];
-    for r in records
-        .into_iter()
-        .filter(|r| !archived.is_some_and(|d| d.contains(&id(r))))
-        .take(max)
-    {
-        if r["kind"] == "请先批改" {
-            continue;
-        }
+    let mut entries = Vec::with_capacity(records.len());
+    for r in records {
         let parts = rows(
             db,
             "SELECT id,kind,text,image_path,role FROM messages WHERE question_id=? ORDER BY id",
@@ -225,6 +225,58 @@ pub fn problem_key(e: &Value) -> String {
         )
     }
 }
+// The matching blocks form a common subsequence. Even their sum cannot
+// exceed the LCS, so a cheap exact upper bound can reject unrelated English
+// texts before running the full block matcher. Keep the original matcher
+// for the score, threshold and tie order of every remaining candidate.
+struct EnglishText {
+    letters: [[u64; 13]; 26],
+    words: usize,
+}
+
+impl EnglishText {
+    fn new(text: &str) -> Option<Self> {
+        // problem_key keeps at most 800 Latin letters. Older non-standard
+        // archive keys use the same Unicode fallback as question text.
+        if !(64..=800).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_lowercase()) {
+            return None;
+        }
+        let mut letters = [[0u64; 13]; 26];
+        for (i, c) in text.bytes().enumerate() {
+            letters[(c - b'a') as usize][i / 64] |= 1u64 << (i % 64);
+        }
+        Some(Self {
+            letters,
+            words: text.len().div_ceil(64),
+        })
+    }
+
+    fn common(&self, other: &str) -> Option<usize> {
+        let mut row = [0u64; 13];
+        for c in other.bytes() {
+            let matches = self.letters.get(c.wrapping_sub(b'a') as usize)?;
+            // The set bits in a row mark positions where the LCS length
+            // increases. Propagate shift and subtraction across word edges.
+            let (mut carry, mut borrow) = (1, false);
+            for (bits, mask) in row[..self.words].iter_mut().zip(matches) {
+                let x = *bits | mask;
+                let y = (*bits << 1) | carry;
+                carry = *bits >> 63;
+                let (z, b1) = x.overflowing_sub(y);
+                let (z, b2) = z.overflowing_sub(u64::from(borrow));
+                borrow = b1 || b2;
+                *bits = x & !z;
+            }
+        }
+        Some(
+            row[..self.words]
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum(),
+        )
+    }
+}
+
 pub fn duplicate(items: &[Value], key: &str) -> Option<usize> {
     let (kind, body) = key.split_once(':')?;
     if body.chars().count() < 20 {
@@ -234,6 +286,11 @@ pub fn duplicate(items: &[Value], key: &str) -> Option<usize> {
     let mut best = 0.;
     let threshold = if kind == "text" { 0.8 } else { 0.9 };
     let chars = body.chars().count();
+    let english = if kind == "text" {
+        EnglishText::new(body)
+    } else {
+        None
+    };
     let mut histogram = std::collections::HashMap::new();
     for c in body.chars() {
         *histogram.entry(c).or_insert(0usize) += 1;
@@ -249,21 +306,29 @@ pub fn duplicate(items: &[Value], key: &str) -> Option<usize> {
         if 2. * (chars.min(count) as f64) < 0.8 * (chars + count) as f64 {
             continue;
         }
-        let mut remaining = histogram.clone();
-        let matched = o
-            .chars()
-            .filter(|c| {
-                remaining.get_mut(c).is_some_and(|v| {
-                    if *v > 0 {
-                        *v -= 1;
-                        true
-                    } else {
-                        false
-                    }
-                })
-            })
-            .count();
-        if 2. * (matched as f64) < 0.8 * (chars + count) as f64 {
+        if body == o {
+            return Some(n);
+        }
+        let matched = english
+            .as_ref()
+            .and_then(|text| text.common(o))
+            .unwrap_or_else(|| {
+                let mut remaining = histogram.clone();
+                o.chars()
+                    .filter(|c| {
+                        remaining.get_mut(c).is_some_and(|v| {
+                            if *v > 0 {
+                                *v -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    })
+                    .count()
+            });
+        let upper = (2 * matched) as f64 / (chars + count) as f64;
+        if upper < threshold || upper <= best {
             continue;
         }
         let ratio = crate::cursor::fingerprint::sequence_ratio(body, o, false);
@@ -274,6 +339,65 @@ pub fn duplicate(items: &[Value], key: &str) -> Option<usize> {
     }
     found.filter(|_| best >= threshold)
 }
+#[test]
+fn fs_infra_067_english_bound_preserves_matching_blocks_and_archive_selection() {
+    fn lcs(a: &str, b: &str) -> usize {
+        let mut score = vec![0usize; b.len() + 1];
+        for x in a.bytes() {
+            let mut diagonal = 0;
+            for (j, y) in b.bytes().enumerate() {
+                let old = score[j + 1];
+                score[j + 1] = if x == y {
+                    diagonal + 1
+                } else {
+                    score[j + 1].max(score[j])
+                };
+                diagonal = old;
+            }
+        }
+        score[b.len()]
+    }
+    let make = |n: usize, mut seed: u64| -> String {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (b'a' + ((seed >> 32) % 11) as u8) as char
+            })
+            .collect()
+    };
+    for n in [64, 65, 127, 128, 129, 255, 256, 511, 512, 799, 800] {
+        let a = make(n, 1);
+        let bounds = EnglishText::new(&a).unwrap();
+        for b in [
+            String::new(),
+            make(n + 1, 3),
+            make(n - 1, 7),
+            a.clone(),
+            "a".repeat(n),
+            format!("x{}", &a[2..]),
+        ] {
+            let matched = bounds.common(&b).unwrap();
+            assert_eq!(matched, lcs(&a, &b), "{n}");
+            let bound = (2 * matched) as f64 / (a.len() + b.len()) as f64;
+            assert!(crate::cursor::fingerprint::sequence_ratio(&a, &b, false) <= bound);
+        }
+        assert!(bounds.common("合成").is_none());
+        let near = format!("{}zzzz", &a[..n - 4]);
+        let items = [
+            json!({"key":format!("text:{}",make(n,3))}),
+            json!({"key":format!("text:{near}")}),
+            json!({"key":format!("text:{near}")}),
+        ];
+        assert_eq!(duplicate(&items, &format!("text:{a}")), Some(1));
+    }
+    assert!(EnglishText::new(&"b".repeat(801)).is_none());
+    let items = [json!({"key":format!("ask:{}","合成提问".repeat(7))})];
+    assert_eq!(
+        duplicate(&items, &format!("ask:{}", "合成提问".repeat(7))),
+        Some(0)
+    );
+}
+
 pub fn groups(
     model: &mut Model<'_>,
     purpose: &str,

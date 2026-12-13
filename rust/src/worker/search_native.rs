@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     io::Read,
-    sync::{LazyLock, Mutex, mpsc},
+    sync::{LazyLock, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 

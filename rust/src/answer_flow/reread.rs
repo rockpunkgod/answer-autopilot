@@ -61,7 +61,11 @@ pub fn unclear<T: Transport>(
         "原句"
     };
     let target = unknown.join("、");
-    if !truthy(&ctx.cfg.values["u2_enabled"]) || list(&q["image_catalog"]).is_empty() {
+    if teacher.figure_reader.is_none()
+        || crate::planning::is_writing(s(t, "type"))
+        || !truthy(&ctx.cfg.values["u2_enabled"])
+        || list(&q["image_catalog"]).is_empty()
+    {
         ctx.event(
             "WARN",
             &format!(

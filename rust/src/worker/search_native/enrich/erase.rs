@@ -7,7 +7,12 @@ use std::{io::Read, time::Duration};
 
 fn save_receipt(path: &Path, value: &Value) -> Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    clean_png::save_locked(path, &bytes).map_err(|e| e.to_string())
+    let label = if path.file_stem().is_some_and(|s| s.to_string_lossy().ends_with(".response")) {
+        "擦除响应"
+    } else {
+        "擦除状态"
+    };
+    clean_png::save_locked(path, &bytes).map_err(|e| format!("{label}写入失败：{e}"))
 }
 
 pub(super) fn page(
@@ -24,8 +29,9 @@ pub(super) fn page(
     let acct = journal::sha(format!("{key}:{secret}"));
     let digest = journal::sha(format!("erase-v3:angle1:{hash}:{acct}"));
     let root = st.home.join("youdao-erase");
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let _lock = journal::hold(&root.join(format!("{digest}.lock")), Duration::from_secs(2))?;
+    fs::create_dir_all(&root).map_err(|e| format!("擦除缓存目录不可用：{e}"))?;
+    let _lock = journal::hold(&root.join(format!("{digest}.lock")), Duration::from_secs(2))
+        .map_err(|e| format!("擦除缓存锁不可用：{e}"))?;
     let marker = root.join(format!("{digest}.json"));
     let receipt = root.join(format!("{digest}.response.json"));
     let output = root.join(format!("{digest}.png"));

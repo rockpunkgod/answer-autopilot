@@ -299,7 +299,10 @@ pub fn check<T: crate::brain::Transport>(
         .filter(|i| i.3 != "reused" && t["items"].get(&i.0).is_none())
         .map(|i| i.0.clone())
         .collect::<Vec<_>>();
-    if truthy(&ctx.cfg.values["u2_enabled"]) && !numbers.is_empty() {
+    if teacher.figure_reader.is_some()
+        && truthy(&ctx.cfg.values["u2_enabled"])
+        && !numbers.is_empty()
+    {
         ctx.activity(&format!(
             "U2-Flash 看图重读第 {} 题的题干和选项",
             numbers.join("、")

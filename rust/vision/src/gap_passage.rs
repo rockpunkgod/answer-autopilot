@@ -10,9 +10,8 @@ use regex::Regex;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{LazyLock, Mutex},
-    time::SystemTime,
 };
 
 static HEADING: LazyLock<Regex> = LazyLock::new(|| {
@@ -20,7 +19,7 @@ static HEADING: LazyLock<Regex> = LazyLock::new(|| {
 });
 static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z]+").unwrap());
 static ENGLISH: LazyLock<Regex> = LazyLock::new(|| Regex::new("[A-Za-z]{2,}").unwrap());
-type Key = (PathBuf, SystemTime, u64, String);
+type Key = (photos::PhotoDigest, String);
 static CACHE: LazyLock<Mutex<VecDeque<(Key, String)>>> = LazyLock::new(Mutex::default);
 
 fn words(text: &str) -> Vec<String> {
@@ -29,8 +28,8 @@ fn words(text: &str) -> Vec<String> {
         .map(|m| m.as_str().to_string())
         .collect()
 }
-fn read(ocr: &mut PageOcr, path: &Path, first: &str) -> PhotoResult<String> {
-    let page = photos::load(path)?;
+fn read(ocr: &mut PageOcr, bytes: &[u8], first: &str) -> PhotoResult<String> {
+    let page = photos::decode(bytes)?;
     let (_, page) = ocr.upright(&page)?;
     let page = photos::lanczos_thumbnail(&page, 2200);
     let rows = ocr.rows(&page, true, false)?;
@@ -93,13 +92,8 @@ pub fn split_gap_passage(ocr: &mut PageOcr, photo: &Value, first_option: &str) -
     };
     let path = Path::new(p);
     let result = (|| -> PhotoResult<String> {
-        let meta = path.metadata()?;
-        let key = (
-            path.to_owned(),
-            meta.modified()?,
-            meta.len(),
-            first_option.to_owned(),
-        );
+        let (digest, bytes) = photos::snapshot(path)?;
+        let key = (digest, first_option.to_owned());
         if let Ok(mut cache) = CACHE.lock()
             && let Some(i) = cache.iter().position(|v| v.0 == key)
         {
@@ -108,7 +102,7 @@ pub fn split_gap_passage(ocr: &mut PageOcr, photo: &Value, first_option: &str) -
             cache.push_back(hit);
             return Ok(answer);
         }
-        let text = read(ocr, path, first_option)?;
+        let text = read(ocr, &bytes, first_option)?;
         if let Ok(mut cache) = CACHE.lock() {
             cache.push_back((key, text.clone()));
             if cache.len() > 48 {

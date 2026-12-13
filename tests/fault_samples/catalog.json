@@ -1564,11 +1564,11 @@
     {
       "case_id": "FS-DELIVERY-014",
       "domain": "delivery",
-      "title": "同一群里按工单先后发；讲解发到一半等重试时，同群只放行“收到”、不开始另一篇讲解；轮到发送时先发各群的“收到”，再按工单开始时间（或重算起点）先后发讲解",
+      "title": "先发各群到期回执，首次讲解仍按工单起点排序。同群不同学生的回执可在已确认段间先发，同一学生保持串行",
       "reproducible_offline": true,
       "suite": "regression_delivery",
       "test_name": "fs_delivery_014_tickets_keep_their_order_in_a_group_and_a_retry_wait_lets_only_acks_through",
-      "historical_ref": "AA-062 多群同时待发时按群逐段轮转；同群顺序与等重试时只放行“收到”经用户 12-07 确认，合成工单"
+      "historical_ref": "AA-062 初始顺序。AA-154 按 12-13 授权调整段间回执与跨群轮转，保留首段顺序和回读约束。"
     },
     {
       "case_id": "FS-DELIVERY-015",
@@ -3466,6 +3466,624 @@
       "suite": "regression_infra",
       "test_name": "fs_infra_044_stale_phone_input_cannot_operate_after_handoff",
       "historical_ref": "AA-148 用模拟设备在提交后交接，旧接管不得执行后续操作，包括同一设备立即重新接管。"
+    },
+    {
+      "case_id": "FS-INFRA-045",
+      "domain": "infrastructure",
+      "title": "未配置 Git 身份时只为单次归档提交提供默认身份",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_045_archive_identity_is_local_to_the_commit_process",
+      "historical_ref": "AA-151，便携环境提交身份为空"
+    },
+    {
+      "case_id": "FS-INFRA-046",
+      "domain": "infrastructure",
+      "title": "归档提交失败后没有新题也能续交一次",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_046_failed_commit_is_recovered_once_without_new_material",
+      "historical_ref": "AA-151，覆盖有批次记录和只有旧版索引的失败场景"
+    },
+    {
+      "case_id": "FS-INFRA-047",
+      "domain": "infrastructure",
+      "title": "归档不提交其他暂存、删除和未跟踪文件",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_047_archive_commit_does_not_take_other_worktree_changes",
+      "historical_ref": "AA-151，整库暂存误收个人文件"
+    },
+    {
+      "case_id": "FS-INFRA-048",
+      "domain": "infrastructure",
+      "title": "先排除请先批改再限制待归档数量",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_048_archive_collection_excludes_grading_before_applying_limit",
+      "historical_ref": "AA-151，兼顾游标和已知题号集合"
+    },
+    {
+      "case_id": "FS-INFRA-049",
+      "domain": "infrastructure",
+      "title": "提交成功但进度更新失败后不重复提交",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_049_resume_after_commit_but_before_archive_cursor_update",
+      "historical_ref": "AA-151，模拟 SQLite 写入失败"
+    },
+    {
+      "case_id": "FS-INFRA-050",
+      "domain": "infrastructure",
+      "title": "归档重试时保留用户修改并维持上次进度",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_050_retry_does_not_commit_or_overwrite_user_edits",
+      "historical_ref": "AA-151，重试前复核内容摘要"
+    },
+    {
+      "case_id": "FS-INFRA-051",
+      "domain": "infrastructure",
+      "title": "含方括号的群目录按字面处理且保留已配置的部分身份",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_051_brackets_and_partial_identity_do_not_change_archive_scope",
+      "historical_ref": "AA-151，验证 Git 路径和提交参数"
+    },
+    {
+      "case_id": "FS-INFRA-052",
+      "domain": "infrastructure",
+      "title": "批次记录落库失败不留下会被误认成已归档的文件",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_052_failed_journal_write_leaves_the_archive_retryable",
+      "historical_ref": "AA-151，模拟写批次失败后重新整理"
+    },
+    {
+      "case_id": "FS-INFRA-053",
+      "domain": "infrastructure",
+      "title": "旧归档与用户修改冲突后连续两次重试都不误报成功",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_053_manual_target_and_incomplete_legacy_evidence_are_preserved",
+      "historical_ref": "AA-151，验证文件恢复后可续交"
+    },
+    {
+      "case_id": "FS-INFRA-054",
+      "domain": "infrastructure",
+      "title": "只提交部分产物时禁止推进整个归档批次",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_054_unrelated_successor_cannot_acknowledge_a_partial_batch",
+      "historical_ref": "AA-151，索引已入库且其他文件未跟踪"
+    },
+    {
+      "case_id": "FS-INFRA-055",
+      "domain": "infrastructure",
+      "title": "旧批次恢复包括游标以下迟完成的工单并保留私人汇总",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_055_legacy_delta_includes_late_orders_without_claiming_private_files",
+      "historical_ref": "AA-151，空跑已覆盖上次错误时仍按已提交记录复核"
+    },
+    {
+      "case_id": "FS-INFRA-056",
+      "domain": "infrastructure",
+      "title": "文件替换进行到一半时可继续安装剩余文件",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_056_replay_resumes_between_atomic_file_replacements",
+      "historical_ref": "AA-151，模拟同批文件替换之间中断"
+    },
+    {
+      "case_id": "FS-INFRA-057",
+      "domain": "infrastructure",
+      "title": "同批次多道同题合并保留所有出现记录和汇总链接",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_057_merged_pages_use_the_staged_sidecar_and_keep_all_occurrences",
+      "historical_ref": "AA-151，新侧车覆盖旧内容前先由后续工单读取"
+    },
+    {
+      "case_id": "FS-INFRA-058",
+      "domain": "infrastructure",
+      "title": "初次归档后进度写入失败且另有后续提交仍可恢复",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_058_archive_without_head_recovers_after_an_unrelated_followup",
+      "historical_ref": "AA-151，无 HEAD 的仓库首次归档"
+    },
+    {
+      "case_id": "FS-INFRA-059",
+      "domain": "infrastructure",
+      "title": "待提交归档在隐私或目的地变化时不得继续同步",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_059_recovery_respects_privacy_and_destination_changes",
+      "historical_ref": "AA-151，沿用原批次策略"
+    },
+    {
+      "case_id": "FS-INFRA-060",
+      "domain": "infrastructure",
+      "title": "恢复归档后只推送已核对的提交",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_060_recovery_pushes_only_the_verified_commit",
+      "historical_ref": "AA-151，避免把另一个本地提交带到远端"
+    },
+    {
+      "case_id": "FS-INFRA-061",
+      "domain": "infrastructure",
+      "title": "旧归档中出现非模板字段时保留现场",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_061_unknown_legacy_fields_are_not_adopted",
+      "historical_ref": "AA-151，拒绝夹带附加内容"
+    },
+    {
+      "case_id": "FS-INFRA-062",
+      "domain": "infrastructure",
+      "title": "生成期间的人工改动不能作为程序归档输入",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_062_edits_during_generation_do_not_become_archive_input",
+      "historical_ref": "AA-151，并发修改后复核初始摘要"
+    },
+    {
+      "case_id": "FS-INFRA-063",
+      "domain": "infrastructure",
+      "title": "手工编辑的痛点汇总不阻塞新题页",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_063_edited_summary_does_not_block_new_pages",
+      "historical_ref": "AA-151，保护本地笔记，继续提交其他生成文件"
+    },
+    {
+      "case_id": "FS-INFRA-064",
+      "domain": "infrastructure",
+      "title": "匿名归档清除内嵌的显示名",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_064_anonymized_archives_do_not_publish_display_mentions",
+      "historical_ref": "AA-151，题面、计划和讲解中的全半角提及"
+    },
+    {
+      "case_id": "FS-READ-132",
+      "domain": "reading",
+      "title": "缩放的双动画逐帧变化仅在两幅画面、文字和标志都吻合时判稳",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::reactions::tests::fs_read_132_resampled_twin_motion_does_not_hide_other_changes",
+      "historical_ref": "AA-153，保留动画外的改动、上方未读、异色或不同文字"
+    },
+    {
+      "case_id": "FS-READ-133",
+      "domain": "reading",
+      "title": "首次回底让出窗口保留读位，自动恢复且不可反复让出",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::schedule::tests::fs_read_133_a_yield_preserves_unread_and_resumes_without_waiting_a_full_poll",
+      "historical_ref": "AA-153，尊重群开关、补发复核和发送时限"
+    },
+    {
+      "case_id": "FS-READ-134",
+      "domain": "reading",
+      "title": "连续滚动未判稳时可提前处理其他群的到期消息",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::navigation::panel_test::fs_read_134_only_slow_initial_intake_can_give_delivery_a_turn",
+      "historical_ref": "AA-153，正常定位和发送回读不受影响"
+    },
+    {
+      "case_id": "FS-DELIVERY-029",
+      "domain": "delivery",
+      "title": "空转、补发打断或未确认的提交不能视作刚已发送",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::kernel::dispatch_tests::fs_delivery_029_noop_or_superseded_turn_does_not_mask_incoming_messages",
+      "historical_ref": "AA-153，单窗口调度与分组调度共同核对收到或已发段数"
+    },
+    {
+      "case_id": "FS-DELIVERY-030",
+      "domain": "delivery",
+      "title": "收到输入失败或回读超时，讲解不继承先前的重试退避",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_030_failed_ack_does_not_delay_the_answer_with_an_old_retry",
+      "historical_ref": "AA-153，回执状态与重试记录同事务更新"
+    },
+    {
+      "case_id": "FS-INFRA-065",
+      "domain": "infrastructure",
+      "title": "旧归档恢复时同步清理页面、元数据和索引中的提及",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_065_legacy_resume_scrubs_the_whole_page_and_does_not_process_new_orders",
+      "historical_ref": "AA-151，手动重试仅处理已核对批次，不调用模型或夹带新单"
+    },
+    {
+      "case_id": "FS-INFRA-066",
+      "domain": "infrastructure",
+      "title": "旧归档汇总需完整匹配编号、链接、计数和模板",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::publish::legacy::fs_infra_066_summary_requires_exact_links_membership_and_template",
+      "historical_ref": "AA-151，拒绝覆盖手工补注及异常链接"
+    },
+    {
+      "case_id": "FS-INFRA-067",
+      "domain": "infrastructure",
+      "title": "英文查重的最长公共子序列上界和原始匹配一致",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::material::fs_infra_067_english_bound_preserves_matching_blocks_and_archive_selection",
+      "historical_ref": "AA-151，覆盖位边界、重复候选、非英文键和异常长度"
+    },
+    {
+      "case_id": "FS-INFRA-068",
+      "domain": "infrastructure",
+      "title": "独立归档首推前保留未核对的本地历史",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_068_unverified_local_history_is_not_folded_into_a_first_push",
+      "historical_ref": "AA-151，不将其他提交作为归档前缀上传"
+    },
+    {
+      "case_id": "FS-INFRA-069",
+      "domain": "infrastructure",
+      "title": "跨卷联接下更新擦除状态、响应和图像时保留同名前次暂存文件",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_infra",
+      "test_name": "fs_infra_069_erase_receipts_follow_junctions_without_claiming_a_shared_stage",
+      "historical_ref": "AA-152，固定暂存名删除已有文件可离线重现。现场 error 80 原因另见 FS-INFRA-GAP-002"
+    },
+    {
+      "case_id": "FS-INFRA-070",
+      "domain": "infrastructure",
+      "title": "本地提交成功而同步失败时只重试原提交，核对远端上的真正起点",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_070_manual_sync_retries_the_sanitized_tip_before_any_new_orders",
+      "historical_ref": "AA-151，远端被换成空仓库时不上传旧历史"
+    },
+    {
+      "case_id": "FS-INFRA-071",
+      "domain": "infrastructure",
+      "title": "旧归档拒绝冒用真实工单号的重复条目",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_071_legacy_rejects_a_second_occurrence_of_a_valid_order",
+      "historical_ref": "AA-151，题页原始记录和新增记录须顺序及数量一致"
+    },
+    {
+      "case_id": "FS-INFRA-072",
+      "domain": "infrastructure",
+      "title": "原文、题面、讲解和计划中的已知实名同步脱敏",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_072_hidden_names_are_removed_from_raw_and_derived_fields",
+      "historical_ref": "AA-151，保护常用课程词汇并覆盖非提及字段"
+    },
+    {
+      "case_id": "FS-READ-135",
+      "domain": "reading",
+      "title": "末图无 OCR 行时需要原图核实完整暗色截图",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::cached_screenshots::fs_read_135_last_dark_screenshot_without_ocr_needs_original",
+      "historical_ref": "AA-154 末图在普通文字分带中消失，仍能按完整矩形取回且不保存帧内标记。"
+    },
+    {
+      "case_id": "FS-READ-136",
+      "domain": "reading",
+      "title": "稳定同帧的完整末图可补正收题底部证据",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::cached_screenshots::fs_read_136_same_stable_frame_only_confirms_a_complete_last_photo",
+      "historical_ref": "AA-154 保持触底距离、昵称、跳转、稳定性与读取模式约束，禁止影响发送回读。"
+    },
+    {
+      "case_id": "FS-READ-137",
+      "domain": "reading",
+      "title": "手机截图内部标题不得替代外部昵称",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::cached_screenshots::fs_read_137_inner_header_is_not_a_sender_when_full_tile_matches",
+      "historical_ref": "AA-154 浅色行切掉长图上沿造成错误拆单，按完整原图核实，保留两人发送相同图片的边界。"
+    },
+    {
+      "case_id": "FS-READ-138",
+      "domain": "reading",
+      "title": "图片批次普通锚点只覆盖末尾两张时保留旧位",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::history::tests::fs_read_138_photo_suffix",
+      "historical_ref": "AA-154 核对新旧读位的 8 条未读、末尾补齐与再次追加。"
+    },
+    {
+      "case_id": "FS-READ-139",
+      "domain": "reading",
+      "title": "断屏及重复图拼接冲突缩步重试",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::history::tests::fs_read_139_photo_gap",
+      "historical_ref": "AA-154 已读锚点与最新页须连续，避免断页重排或压掉两张相同图片。"
+    },
+    {
+      "case_id": "FS-READ-140",
+      "domain": "reading",
+      "title": "角标持续虚高时按原锚点接收连续消息",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::history::tests::fs_read_140_badge_surplus",
+      "historical_ref": "AA-154 撤回、时间戳或重复角标不会片取更早历史或永久等待。"
+    },
+    {
+      "case_id": "FS-READ-141",
+      "domain": "reading",
+      "title": "过期读位和已确认同屏保持原有语义",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::history::tests::fs_read_141_expiry_and_same_screen",
+      "historical_ref": "AA-154 覆盖三小时界限、同屏角标复核和滚动尚未确认。"
+    },
+    {
+      "case_id": "FS-DELIVERY-031",
+      "domain": "delivery",
+      "title": "另一同学的回执只在确认的段间优先",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_031_ack_between_paragraphs_keeps_same_student_and_readback_serial",
+      "historical_ref": "AA-154 保留首段、冷却、同人串行、未决草稿及同群不交错讲解。"
+    },
+    {
+      "case_id": "FS-DELIVERY-032",
+      "domain": "delivery",
+      "title": "多群讲解轮转，已到期回执优先",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_032_other_groups_get_turns_even_with_an_older_long_answer",
+      "historical_ref": "AA-154 三个群连续 12 轮不因最早工单反复胜出而长时间停发。"
+    },
+    {
+      "case_id": "FS-DELIVERY-033",
+      "domain": "delivery",
+      "title": "首段等待回读与跨群回执不能饿死读群或续段",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::kernel::dispatch_tests::fs_delivery_033_first_attempts_rotate_and_receipts_do_not_steal_reads",
+      "historical_ref": "AA-154 各群轮转槽与实际讲解尝试分离，覆盖首段零确认、连续回执和高优先级读取。"
+    },
+    {
+      "case_id": "FS-TICKET-075",
+      "domain": "ticket",
+      "title": "作文输出长度超限只重试当前篇",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::routed::writing_retry::tests::fs_ticket_075_length_retries_only_the_unfinished_essay",
+      "historical_ref": "AA-155 三篇作文中前两篇已生成，末篇达到输出限制曾触发整单重答。"
+    },
+    {
+      "case_id": "FS-TICKET-076",
+      "domain": "ticket",
+      "title": "两次超限后精确复用已核对各篇的完整响应",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::routed::writing_retry::tests::fs_ticket_076_two_truncations_preserve_only_checked_replies",
+      "historical_ref": "AA-155 三篇作文中前两篇已生成，末篇达到输出限制曾触发整单重答。"
+    },
+    {
+      "case_id": "FS-TICKET-077",
+      "domain": "ticket",
+      "title": "作文换图、换模型、补发或跳过后旧响应无效",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::routed::writing_retry::tests::fs_ticket_077_new_source_or_revision_never_uses_an_old_draft",
+      "historical_ref": "AA-155 三篇作文中前两篇已生成，末篇达到输出限制曾触发整单重答。"
+    },
+    {
+      "case_id": "FS-DELIVERY-034",
+      "domain": "delivery",
+      "title": "回执插入讲解后中断，全群等该回执完成回读",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_034_pending_receipt_owns_group_during_readback_and_backoff",
+      "historical_ref": "AA-154 覆盖已提交、退避中和已确认，另一群仍可发送。"
+    },
+    {
+      "case_id": "FS-DELIVERY-035",
+      "domain": "delivery",
+      "title": "等候回读的学生补图时保留该群草稿和发送记录",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_035_supplement_keeps_the_group_reserved_until_receipt_resumes",
+      "historical_ref": "AA-154 检查重新归题前后队列锁与无待核对记录的对照。"
+    },
+    {
+      "case_id": "FS-TICKET-078",
+      "domain": "ticket",
+      "title": "作文缩图成功后复用同样的处理链，复核失败时丢弃已读缓存",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::routed::writing_retry::tests::fs_ticket_078_resize_and_rejected_hit_do_not_loop",
+      "historical_ref": "AA-155 覆盖相同原图缩图、校验未通过后重新请求。"
+    },
+    {
+      "case_id": "FS-TICKET-079",
+      "domain": "ticket",
+      "title": "跳过、人工接管、重新归题或终态不再保留作文进度",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::routed::writing_retry::tests::fs_ticket_079_scheduler_discards_replies_after_manual_or_terminal_changes",
+      "historical_ref": "AA-155 覆盖工单状态与版本变化对已核对正文的影响。"
+    },
+    {
+      "case_id": "FS-TICKET-080",
+      "domain": "ticket",
+      "title": "作文材料在同批手稿、历史页和裁剪图间继承外发限制",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::writing::images::tests::fs_ticket_080_writing_pages_cover_drafts_history_and_crops",
+      "historical_ref": "AA-152 不依赖单个意图判断，保留无关的客观题原图。"
+    },
+    {
+      "case_id": "FS-TICKET-081",
+      "domain": "ticket",
+      "title": "混合计划和明确否定写作意图时仍保护作文原图",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::writing::images::tests::fs_ticket_081_mixed_task_and_declined_writing_intent_do_not_authorize_uploads",
+      "historical_ref": "AA-152 覆盖作文单元、分图角色、来源和混合卷面。"
+    },
+    {
+      "case_id": "FS-TICKET-083",
+      "domain": "ticket",
+      "title": "反向排列的多层裁剪和同批独立客观页分别判断",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::writing::images::tests::fs_ticket_083_reversed_crops_and_objective_siblings_are_scoped",
+      "historical_ref": "AA-152 混合卷面的作文提示只约束相关来源，不漏掉反向别名。"
+    },
+    {
+      "case_id": "FS-TICKET-082",
+      "domain": "ticket",
+      "title": "未核对来源的历史原图不能用来探测搜题是否恢复",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::trust::tests::fs_ticket_082_unscoped_historical_original_is_not_a_probe",
+      "historical_ref": "AA-152 旧记录缺少客观题证明或原图摘要不符时不访问。"
+    },
+    {
+      "case_id": "FS-TICKET-086",
+      "domain": "ticket",
+      "title": "多篇中的每一篇都必须有可发送的正文",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "answer_flow::execute::tests::fs_ticket_086_each_essay_needs_a_visible_body_after_cleanup",
+      "historical_ref": "AA-155 只有汇总、空白或清理后无正文时不能沿用前篇的成功状态。"
+    },
+    {
+      "case_id": "FS-VISION-051",
+      "domain": "vision_text",
+      "title": "先分离彩笔再本机识别，排除遮挡和异常图片",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_051_local_print_separates_ink_before_ocr",
+      "historical_ref": "AA-152 验证印刷字、彩笔、损坏数据、窄图、空白和大色块。"
+    },
+    {
+      "case_id": "FS-VISION-052",
+      "domain": "vision_text",
+      "title": "题号、选项、否定词与英文正文变化时不采纳不可靠的复读",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_052_local_print_preserves_numbers_and_english",
+      "historical_ref": "AA-152 验证题号错序、否定词遗漏、乱码及英文词序。"
+    },
+    {
+      "case_id": "FS-VISION-053",
+      "domain": "vision_text",
+      "title": "印刷层本地优先，关闭去手写时不查有道",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::tests::fs_vision_053_native_print_precedes_erase_and_honors_settings",
+      "historical_ref": "AA-152 纯写作任务不进入搜题，并验证联合和本地模式的取舍。"
+    },
+    {
+      "case_id": "FS-VISION-054",
+      "domain": "vision_text",
+      "title": "同路径等长图片替换后重新编码并隔离不同缩图尺寸",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "photo_url::tests::fs_vision_054_cache_tracks_image_bytes_and_side",
+      "historical_ref": "AA-155 按实际图片内容与尺寸缓存，避免保留时间戳的重拍图误用旧图。"
+    },
+    {
+      "case_id": "FS-TICKET-084",
+      "domain": "ticket",
+      "title": "历史作文按原工单、原图编号和裁图继承处理范围",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::writing::images::tests::fs_ticket_084_history_binds_originals_sources_and_crops",
+      "historical_ref": "AA-152 保留历史作文同图、源消息和经过裁剪的手稿。"
+    },
+    {
+      "case_id": "FS-TICKET-085",
+      "domain": "ticket",
+      "title": "同一批混合页和历史查询异常只影响相关页面",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::writing::images::tests::fs_ticket_085_mixed_siblings_and_history_errors_stay_scoped",
+      "historical_ref": "AA-152 测试独立客观题、未标明手稿和读取失败的工单。"
+    },
+    {
+      "case_id": "FS-TICKET-087",
+      "domain": "ticket",
+      "title": "同一学生在上一单答完待发和正在发送时不启动后单",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_087_same_student_waits_for_final_delivery_receipt",
+      "historical_ref": "AA-154 入队和实际出队均复核，覆盖手工重开、同群异人和异群同名。"
+    },
+    {
+      "case_id": "FS-VISION-055",
+      "domain": "vision_text",
+      "title": "替换同大小同修改时间的卷面后复核依据与新图一致",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "checked_papers::tests::fs_vision_055_same_metadata_replacement_changes_fingerprint_and_snapshot",
+      "historical_ref": "AA-155 指纹与识别快照绑定同一份图片内容。"
+    },
+    {
+      "case_id": "FS-VISION-056",
+      "domain": "vision_text",
+      "title": "只有同张原图且完整核实的印刷内容可以省略额外去手写",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::tests::fs_vision_056_partial_or_shadow_bank_matches_never_skip_print_verification",
+      "historical_ref": "AA-152 不使用影子库、相似题命中或部分题页代替完整原卷。"
+    },
+    {
+      "case_id": "FS-TICKET-088",
+      "domain": "ticket",
+      "title": "批改确认重新选择照片时仍保护作文来源",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::process::scope_tests::fs_ticket_088_marking_check_keeps_only_independent_objective_pages",
+      "historical_ref": "AA-152 只保留能独立确证的客观页，保留完整图片目录供本机识别和官方作文处理。"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

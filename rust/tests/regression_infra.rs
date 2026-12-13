@@ -84,6 +84,42 @@ fn fs_infra_026_instance_locks_follow_the_physical_home_and_role() {
     assert!(home.is_dir());
 }
 
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_infra_069_erase_receipts_follow_junctions_without_claiming_a_shared_stage() {
+    use answer_vision::clean_png;
+    use std::{os::windows::process::CommandExt, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let physical = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let made = Command::new("cmd")
+        .current_dir(root.path())
+        .env("AA_TARGET", physical.path())
+        .args(["/D", "/C"])
+        .raw_arg(r#"mklink /J youdao-erase "%AA_TARGET%""#)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let logical = root.path().join("youdao-erase");
+    for suffix in ["json", "response.json", "png"] {
+        let name = format!("{}.{suffix}", "a".repeat(64));
+        let path = logical.join(&name);
+        let output = physical.path().join(&name);
+        clean_png::save_locked(&path, b"first").unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"first");
+        let old = physical.path().join(format!("{name}.stage"));
+        fs::write(&old, b"preserve").unwrap();
+        clean_png::save_locked(&path, b"second").unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"second");
+        assert_eq!(fs::read(&old).unwrap(), b"preserve");
+        clean_png::save_locked(&output, b"third").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+    }
+    assert_eq!(fs::read_dir(physical.path()).unwrap().count(), 6);
+    fs::remove_dir(&logical).unwrap();
+    assert!(physical.path().is_dir());
+}
+
 /// AA-107. Exercise a real Windows junction, across volumes when the build
 /// directory and the OS temp directory are on different drives.
 #[cfg(all(windows, feature = "native-ocr"))]

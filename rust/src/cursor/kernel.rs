@@ -63,7 +63,7 @@ fn error(msg: impl ToString) -> Error {
 fn number(st: &Settings, k: &str, n: f64) -> f64 {
     st.values[k].as_f64().unwrap_or(n)
 }
-fn enabled(db: &Connection, st: &Settings) -> Result<(Vec<Value>, Vec<String>)> {
+pub(super) fn enabled(db: &Connection, st: &Settings) -> Result<(Vec<Value>, Vec<String>)> {
     let known = st.values["groups"]
         .as_array()
         .into_iter()
@@ -408,10 +408,48 @@ impl Background {
         Ok(())
     }
 }
+/// A turn can lose its ticket while scrolling, waiting on a readback, or
+/// taking a pause. Ok(()) alone does not mean a new bubble appeared.
+struct DeliveryProgress {
+    ack: String,
+    segments: i64,
+    status: String,
+}
+
+impl DeliveryProgress {
+    fn get(db: &Connection, id: i64, group: &str) -> rusqlite::Result<Self> {
+        db.query_row(
+            "SELECT COALESCE(ack_state,''),COALESCE(sent_segments,0),status
+             FROM questions WHERE id=? AND group_name=?",
+            params![id, group],
+            |row| {
+                Ok(Self {
+                    ack: row.get(0)?,
+                    segments: row.get(1)?,
+                    status: row.get(2)?,
+                })
+            },
+        )
+    }
+
+    fn confirmed(&self, kind: &str, after: &Self) -> bool {
+        match kind {
+            "ack" => self.ack != "SENT" && after.ack == "SENT",
+            "answer" => {
+                after.segments > self.segments
+                    || (self.status != "SENT" && after.status == "SENT")
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     reader: Reader,
     sends: BTreeMap<String, (f64, u64)>,
+    send_slots: BTreeMap<String, (f64, u64)>,
+    answer_order: Vec<String>,
     last_deadline: f64,
 }
 pub fn select_job(
@@ -438,24 +476,48 @@ pub fn select_job(
         .next()
         .map(|(_, _, _, name, send)| (name, send))
 }
-/// A send turn comes round exactly as before; what it sends is the most urgent due job
-/// (`queue::pick`). Returns the job to run, whether it is a send, and for a send the group
-/// whose place in the rotation the turn used.
+/// Keep read slots independent from which group uses each send slot.
 pub fn urgent_send(
     selected: Option<(String, bool)>,
     sends: &serde_json::Map<String, Value>,
+) -> Option<(String, bool, Option<String>)> {
+    send_turn(selected, sends, &[])
+}
+/// The oldest ticket wins the first turn. Every actual answer attempt
+/// rotates that group, even if the first paragraph needs readback. ACKs
+/// take priority without moving any group's answer position.
+pub fn send_turn(
+    selected: Option<(String, bool)>,
+    sends: &serde_json::Map<String, Value>,
+    order: &[String],
 ) -> Option<(String, bool, Option<String>)> {
     let (name, send) = selected?;
     let slot = name
         .strip_prefix("send:")
         .filter(|_| send)
         .map(str::to_owned);
-    Some(match queue::pick(sends).filter(|_| slot.is_some()) {
-        Some(g) => (format!("send:{g}"), send, slot),
-        None => (name, send, slot),
-    })
+    Some(
+        match queue::pick_rotating(sends, order).filter(|_| slot.is_some()) {
+            Some(g) => (format!("send:{g}"), send, slot),
+            None => (name, send, slot),
+        },
+    )
 }
 impl State {
+    fn charge_turn(&mut self, slot: &str, group: &str, job: &Value, time: f64) {
+        // Charge the scheduler slot even if an ACK borrowed it. Otherwise a
+        // stream of ACKs can starve an equally urgent read. Attribute the
+        // observable attempt and answer rotation to the actual destination.
+        self.send_slots.entry(slot.to_owned()).or_default().0 = time;
+        let served = self.sends.entry(group.to_owned()).or_default();
+        served.0 = time;
+        served.1 += 1;
+        if job["kind"] == "answer" {
+            self.answer_order.retain(|g| g != group);
+            self.answer_order.push(group.to_owned());
+        }
+    }
+
     fn turn(
         &mut self,
         db: &mut Connection,
@@ -471,6 +533,9 @@ impl State {
         if check_at < self.last_deadline || check_at - self.last_deadline >= 30. {
             self.last_deadline = check_at;
             watch_deadlines(db, st, check_at)?;
+            if let Err(e) = crate::worker::prune_writing_progress(db) {
+                let _ = event(db, "WARN", &format!("清理已失效的作文进度失败，稍后重试：{e}"), &Value::Null);
+            }
         }
         // Deadline queries can wait on SQLite. Pair a fresh wall time with
         // the reader's monotonic sample after that wait.
@@ -483,7 +548,12 @@ impl State {
             number(st, "answer_delay_seconds", 300.),
             true,
         )?;
-        let selected = urgent_send(select_job(&ready, &sends.ready, &self.sends), &sends.ready);
+        self.answer_order.retain(|g| sends.due.contains_key(g));
+        let selected = send_turn(
+            select_job(&ready, &sends.ready, &self.send_slots),
+            &sends.ready,
+            &self.answer_order,
+        );
         let (mut table, mut idle) = self.reader.table(db, st, time, &ready)?;
         for group in groups {
             let g = s(group, "name");
@@ -561,14 +631,8 @@ impl State {
             }
             Some((name, true, slot)) => {
                 let g = name.strip_prefix("send:").unwrap();
-                // The turn is charged to the group whose place in the rotation it used, so
-                // reads keep the share of the window they had.
-                self.sends
-                    .entry(slot.unwrap_or_else(|| g.to_owned()))
-                    .or_default()
-                    .0 = time;
-                self.sends.entry(g.to_string()).or_default().1 += 1;
                 let job = &sends.ready[g];
+                self.charge_turn(slot.as_deref().unwrap_or(g), g, job, time);
                 let row = &job["row"];
                 if sends.ready.len() > 1 {
                     event(
@@ -607,6 +671,11 @@ impl State {
                     answer_delay: number(st, "answer_delay_seconds", 300.),
                     segment_interval: number(st, "segment_interval_seconds", 2.),
                 };
+                let before = DeliveryProgress {
+                    ack: s(row, "ack_state").to_owned(),
+                    status: s(row, "status").to_owned(),
+                    segments: row["sent_segments"].as_i64().unwrap_or(0),
+                };
                 if let Err(e) = delivery::send_due(db, ui, g, &cfg, Some(job)) {
                     let msg = e.to_string();
                     // Keep the first screen examined after a clicked send that could not be
@@ -620,11 +689,12 @@ impl State {
                         ui.navigation.record_unconfirmed_send(g, &pending);
                     }
                     send_failed(db, row, &msg, epoch())?
-                } else {
-                    db.execute(
-                        "DELETE FROM kv WHERE key=?",
-                        [format!("delivery_retry:{}", row["id"])],
-                    )?;
+                } else if before.confirmed(
+                    s(job, "kind"),
+                    &DeliveryProgress::get(db, row["id"].as_i64().unwrap_or(0), g)?,
+                ) {
+                    // confirm_at cleared this attempt's retry in the same
+                    // transaction. Never clear a later retry on a stale turn.
                     self.reader.mark_sent(g)
                 }
                 Ok(0.)
@@ -817,6 +887,89 @@ pub fn run(
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+    #[test]
+    fn fs_delivery_033_first_attempts_rotate_and_receipts_do_not_steal_reads() {
+        let mut state = State::default();
+        let mut jobs = json!({"A":{"kind":"answer","since":1.,"row":{"status":"SENDING","sent_segments":0}},"B":{"kind":"answer","since":2.,"row":{"status":"SENDING","sent_segments":2}}});
+        let mut served = vec![];
+        for time in 1..=6 {
+            let ready = jobs.as_object().unwrap();
+            let (name, _, slot) = send_turn(
+                select_job(&[], ready, &state.send_slots),
+                ready,
+                &state.answer_order,
+            )
+            .unwrap();
+            let group = name.strip_prefix("send:").unwrap();
+            served.push(group.to_owned());
+            state.charge_turn(&slot.unwrap(), group, &ready[group], time as f64);
+            // A failed start and a succession of older single-paragraph answers
+            // must each leave B another chance on the next turn.
+            if time == 3 {
+                jobs["A"]["row"]["status"] = "ANSWERED".into();
+            }
+        }
+        assert_eq!(served, ["A", "B", "A", "B", "A", "B"]);
+        let old = state.answer_order.clone();
+        jobs["B"]["kind"] = "ack".into();
+        let ready = jobs.as_object().unwrap();
+        let mut read = ReadJob::dispatched("C", Value::Null);
+        read.last_run = 7.;
+        read.priority = 3;
+        for time in [8., 9.] {
+            let (name, send, slot) = send_turn(
+                select_job(std::slice::from_ref(&read), ready, &state.send_slots),
+                ready,
+                &state.answer_order,
+            )
+            .unwrap();
+            assert_eq!(name, "send:B");
+            assert!(send);
+            state.charge_turn(&slot.unwrap(), "B", &ready["B"], time);
+        }
+        assert_eq!(state.answer_order, old);
+        assert_eq!(state.sends["A"], (5., 3));
+        assert_eq!(state.sends["B"], (9., 5));
+        assert_eq!(
+            send_turn(
+                select_job(&[read], ready, &state.send_slots),
+                ready,
+                &state.answer_order
+            ),
+            Some(("read:C".into(), false, None))
+        );
+    }
+
+    #[test]
+    fn fs_delivery_029_noop_or_superseded_turn_does_not_mask_incoming_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("fixture.db")).unwrap();
+        let db = store.connection();
+        db.execute("INSERT INTO questions(id,student,group_name,status,ack_state,sent_segments)
+            VALUES(1,'A','fixture','ANSWERED','DUE',0)", []).unwrap();
+        let progress = || DeliveryProgress::get(db, 1, "fixture").unwrap();
+        let before = progress();
+        assert!(DeliveryProgress::get(db, 1, "other").is_err());
+        assert!(!before.confirmed("ack", &progress()));
+        assert!(!before.confirmed("answer", &progress()));
+        for state in ["FAILED", "SKIPPED", "SENT"] {
+            db.execute("UPDATE questions SET ack_state=?", [state]).unwrap();
+            assert_eq!(before.confirmed("ack", &progress()), state == "SENT");
+            assert!(!before.confirmed("answer", &progress()));
+        }
+        let acknowledged = progress();
+        db.execute("UPDATE questions SET status='SENDING'", []).unwrap();
+        assert!(!acknowledged.confirmed("answer", &progress()));
+        db.execute("UPDATE questions SET sent_segments=1", []).unwrap();
+        assert!(acknowledged.confirmed("answer", &progress()));
+        assert!(!acknowledged.confirmed("ack", &progress()));
+        let sent = progress();
+        for state in ["HUMAN", "SKIPPED", "COLLECTING", "SENT"] {
+            db.execute("UPDATE questions SET status=?", [state]).unwrap();
+            assert_eq!(sent.confirmed("answer", &progress()), state == "SENT");
+        }
+        assert!(!progress().confirmed("answer", &progress()));
+    }
     #[test]
     fn fs_infra_043_takeover_clock_is_sampled_under_lock_and_keeps_new_heartbeat() {
         let dir = tempfile::tempdir().unwrap();

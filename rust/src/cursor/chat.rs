@@ -1,6 +1,8 @@
 //! Parse a single immutable chat frame. Pixel coordinates in messages refer to the whole window.
 mod bands;
 mod emoji_names;
+#[cfg(test)]
+mod cached_screenshots;
 pub fn dhash(image: &image::RgbImage, size: usize) -> String {
     bands::dhash(image, size)
 }
@@ -40,6 +42,7 @@ impl ChatMessage {
         let mut extra = self.extra.clone();
         if let Some(fields) = extra.as_object_mut() {
             fields.remove("_label");
+            fields.remove("_cached_photo");
         }
         json!({"side":self.side,"sender":self.sender,"kind":self.kind,"text":self.text,
             "box":self.bounds,"fingerprint":self.fingerprint,"cut":self.cut,"sender_cut":self.sender_cut,"extra":extra})
@@ -364,7 +367,28 @@ fn parse_content_rows(
                 && 2 * (b[0] + layout.chat.left) <= l + r
                 && l + r <= 2 * (b[2] + layout.chat.left)
         });
-        if inside && photo.as_mut().is_some_and(|check| check(&sub(crop, b))) {
+        // Dark phone screenshots may have no OCR text at all. Pale rows
+        // inside the same rectangle can also split an apparent nickname
+        // from the rest of the picture. Re-read only the complete tile, and
+        // only if every intersecting message is an enclosed fragment.
+        let [l, t, r, bt] = b;
+        let (x, y) = (layout.chat.left, layout.chat.top);
+        let tile = [l + x, t + y, r + x, bt + y];
+        let incomplete = t > 2
+            && bt < h - 3
+            && bt - t >= 59
+            && messages.iter().all(|m| {
+                let [left, top, right, bottom] = m.bounds;
+                right < tile[0]
+                    || bottom < tile[1]
+                    || left > tile[2]
+                    || top > tile[3]
+                    || (m.side == "left"
+                        && m.kind == "image"
+                        && within_tile(tile, m.bounds)
+                        && !within_tile(m.bounds, tile))
+            });
+        if (inside || incomplete) && photo.as_mut().is_some_and(|check| check(&sub(crop, b))) {
             recovered.insert(b);
         }
     }
@@ -390,8 +414,17 @@ fn parse_content_rows(
         for &i in &pill {
             ink[i] = 0;
         }
-        paper.extend(recovered);
+        paper.extend(recovered.iter().copied());
         messages = bands::read(crop, layout, &ink, &rows, &paper, name_ocr)?;
+        // Only a full, re-parsed rectangle carries cache evidence. Do not
+        // persist this frame-local fact in the read cursor or send ledger.
+        for m in &mut messages {
+            let [l, t, r, b] = m.bounds;
+            let (x, y) = (layout.chat.left, layout.chat.top);
+            if m.kind == "image" && recovered.contains(&[l - x, t - y, r - x, b - y]) {
+                m.extra["_cached_photo"] = true.into();
+            }
+        }
     }
     if let Some(old) = previous {
         for m in &mut messages {

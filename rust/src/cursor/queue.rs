@@ -34,7 +34,7 @@ pub fn schedule(
     delay: f64,
     summary_only: bool,
 ) -> Result<Schedule> {
-    let mut ready = Map::new();
+    let mut ready = Map::<String, Value>::new();
     let mut due = Map::<String, Value>::new();
     if enabled.is_empty() {
         return Ok(Schedule { ready, due });
@@ -48,15 +48,21 @@ pub fn schedule(
     let marks = std::iter::repeat_n("?", enabled.len())
         .collect::<Vec<_>>()
         .join(",");
-    // Within a group tickets keep their order. While an answer is part-way sent (also while it
-    // waits to retry) no other answer starts there; only a "收到" may go out.
-    let sql=format!("SELECT {columns},review.value AS review_json,retry.value AS retry_json,restart.value AS restart_json FROM questions q
+    // A partial answer holds the group for other answers. A different
+    // student's due receipt can use the next turn between paragraphs.
+    let sql=format!("SELECT {columns},review.value AS review_json,retry.value AS retry_json,restart.value AS restart_json,
+        pending.key IS NOT NULL AS resolving FROM questions q
         LEFT JOIN kv review ON review.key='review:' || q.id LEFT JOIN kv retry ON retry.key='delivery_retry:' || q.id
         LEFT JOIN kv restart ON restart.key='deadline_from:' || q.id
-        WHERE q.group_name IN ({marks}) AND ({OUTSTANDING}) ORDER BY (q.status='SENDING') DESC,q.id");
+        LEFT JOIN kv pending ON pending.key='delivery_pending:' || q.id
+        WHERE q.group_name IN ({marks}) AND (({OUTSTANDING})
+        OR (q.status='COLLECTING' AND pending.key IS NOT NULL))
+        ORDER BY resolving DESC,(q.status='SENDING') DESC,q.id");
     let mut st = db.prepare_cached(&sql)?;
     let status_col = st.column_index("status")?;
     let group_col = st.column_index("group_name")?;
+    let resolving_col = st.column_index("resolving")?;
+    let student_col = st.column_index("student")?;
     let ack_state_col = st.column_index("ack_state")?;
     let ack_at_col = st.column_index("ack_at")?;
     let names = st
@@ -64,15 +70,36 @@ pub fn schedule(
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let fields = names.len() - 3;
+    let fields = names.len() - 4;
     let mut rows = st.query(params_from_iter(enabled.iter()))?;
     let mut sending = HashSet::new();
+    let mut resolving = HashSet::new();
+    let mut students = HashSet::new();
     while let Some(row) = rows.next()? {
         // An answer part-way sent holds its group even while it is under review.
         let status: String = row.get(status_col)?;
         let group: String = row.get(group_col)?;
+        // The previous draft or submission owns this group's composer
+        // during readback, including when a receipt interrupted an answer.
+        if resolving.contains(&group) {
+            continue;
+        }
+        if row.get::<_, bool>(resolving_col)? {
+            resolving.insert(group.clone());
+        }
+        // A supplement can put a ticket back into collection while its
+        // receipt is unconfirmed. Keep this composer reserved, but never
+        // send from COLLECTING. The settled ticket resumes its own readback.
+        if status == "COLLECTING" {
+            continue;
+        }
         if status == "SENDING" {
             sending.insert(group.clone());
+        }
+        // A later receipt may not pass the same student's unfinished work,
+        // even during review, backoff or a group cooldown.
+        if !students.insert((group.clone(), row.get::<_, String>(student_col)?)) {
+            continue;
         }
         if let Some(raw) = row.get::<_, Option<String>>(fields)?
             && !raw.is_empty()
@@ -109,8 +136,16 @@ pub fn schedule(
             .unwrap_or(due_at)
             .min(due_at);
         due.insert(group.clone(), earliest.into());
-        if due_at <= now && !ready.contains_key(&group) {
-            // Only the first eligible job in each group needs its full text and plan.
+        if due_at <= now {
+            if let Some(earlier) = ready.get(&group) {
+                if kind != "ack"
+                    || earlier["kind"] == "ack"
+                    || earlier["row"]["status"] != "SENDING"
+                    || earlier["row"]["sent_segments"].as_i64().unwrap_or(0) == 0
+                {
+                    continue;
+                }
+            }
             let mut obj = Map::with_capacity(fields);
             for (idx, k) in names[..fields].iter().enumerate() {
                 let value = match row.get_ref(idx)? {
@@ -147,12 +182,27 @@ pub fn schedule(
 /// The group to send to on a send turn: any due "收到" before any answer paragraph, then the
 /// ticket that started earliest (its deadlines come first), then the group name.
 pub fn pick(ready: &Map<String, Value>) -> Option<&str> {
+    pick_rotating(ready, &[])
+}
+
+pub(super) fn pick_rotating<'a>(
+    ready: &'a Map<String, Value>,
+    order: &[String],
+) -> Option<&'a str> {
+    let turn = |group: &str, job: &Value| {
+        if job["kind"] == "ack" {
+            0
+        } else {
+            order.iter().position(|g| g == group).map_or(0, |i| i + 1)
+        }
+    };
     let since = |job: &Value| job["since"].as_f64().unwrap_or(f64::INFINITY);
     ready
         .iter()
         .min_by(|(a, x), (b, y)| {
             (x["kind"] != "ack")
                 .cmp(&(y["kind"] != "ack"))
+                .then_with(|| turn(a, x).cmp(&turn(b, y)))
                 .then(since(x).total_cmp(&since(y)))
                 .then(a.cmp(b))
         })
@@ -205,7 +255,10 @@ pub fn next_job(
             order.push(g.clone());
         }
     }
-    let result = order.iter().find_map(|g| {
+    let ack = pick(&ready)
+        .filter(|g| ready[*g]["kind"] == "ack")
+        .map(str::to_owned);
+    let result = ack.iter().chain(&order).find_map(|g| {
         ready.remove(g).map(|mut job| {
             job["group"] = g.clone().into();
             job

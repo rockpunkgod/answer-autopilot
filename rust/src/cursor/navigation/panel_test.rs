@@ -2,6 +2,27 @@ use super::*;
 use crate::cursor::{chat::ChatMessage, controls::Rect, fingerprint::text_key};
 use serde_json::json;
 
+#[test]
+fn fs_read_134_only_slow_initial_intake_can_give_delivery_a_turn() {
+    let mut checked = 0;
+    let mut pending = || {
+        checked += 1;
+        Ok(true)
+    };
+    let mut due: Option<&mut dyn FnMut() -> Result<bool>> = Some(&mut pending);
+    assert!(!yield_initial_read(true, true, 2, &mut due).unwrap());
+    assert!(!yield_initial_read(false, false, 2, &mut due).unwrap());
+    assert!(!yield_initial_read(false, true, 25, &mut due).unwrap());
+    let rounds = (1..=25)
+        .find(|&round| yield_initial_read(false, true, round, &mut due).unwrap());
+    assert_eq!(rounds, Some(2));
+    assert_eq!(checked, 1);
+    for round in 1..=25 {
+        assert!(!yield_initial_read(false, true, round, &mut None).unwrap());
+        assert!(!yield_initial_read(false, true, round, &mut Some(&mut || Ok(false))).unwrap());
+    }
+}
+
 struct Replay(ParsedChat);
 
 impl Pages for Replay {

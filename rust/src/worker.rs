@@ -28,6 +28,8 @@ pub mod pool;
 pub mod process;
 #[cfg(all(windows, feature = "native-ocr"))]
 pub mod routed;
+#[cfg(all(windows, feature = "native-ocr"))]
+pub(crate) use routed::writing_retry::prune as prune_writing_progress;
 pub mod reading;
 pub(crate) mod requested_material;
 pub mod review;
@@ -144,14 +146,16 @@ fn ready_jobs(store: &Store, time: f64, on_duty: bool) -> WorkResult<Vec<Job>> {
 
 fn model_candidates() -> String {
     // Finish work that already started (including an explicit reclassification) before the next
-    // new ticket for this student. Within each class keep the existing ticket order.
+    // new ticket for this student. Keep the student reserved through the last
+    // delivery receipt, even with an older manual job waiting to run. Within
+    // each class keep the existing ticket order.
     format!("WITH open AS (
         SELECT q.id,q.group_name,q.student,q.status,q.next_try_at,q.created_at,{NOT_STARTED} AS waiting
-        FROM questions q WHERE q.status IN ('READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING'))
+        FROM questions q WHERE q.status IN ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED','SENDING'))
         SELECT q.id,q.waiting,q.created_at FROM open q WHERE q.status IN ('READY','CLASSIFIED')
         AND q.next_try_at<=?2 AND (?1 OR NOT q.waiting)
         AND NOT EXISTS (SELECT 1 FROM open other WHERE other.group_name=q.group_name
-            AND other.student=q.student AND other.id<>q.id AND (other.status IN ('CLASSIFYING','ANSWERING')
+            AND other.student=q.student AND other.id<>q.id AND (other.status IN ('CLASSIFYING','ANSWERING','ANSWERED','SENDING')
             OR other.waiting<q.waiting OR (other.waiting=q.waiting AND other.id<q.id)))")
 }
 

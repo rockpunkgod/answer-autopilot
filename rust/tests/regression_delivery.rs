@@ -113,6 +113,9 @@ impl WindowDelivery for MockWindow {
         !self.unreadable_draft && self.editor.iter().copied().eq(body.encode_utf16())
     }
     fn focus_editor(&mut self) -> delivery::Result<()> {
+        if self.fail_on == Some("input") {
+            return Err(Error::Input("synthetic input error".into()));
+        }
         if self.fail_on == Some("focus") {
             return Err(Error::Navigation("focus failed".into()));
         }
@@ -935,6 +938,45 @@ fn fs_delivery_022_answer_readback_requires_consecutive_absence_or_times_out() {
 }
 
 #[test]
+fn fs_delivery_030_failed_ack_does_not_delay_the_answer_with_an_old_retry() {
+    for timed_out in [false, true] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let group = "合成重试群";
+        let id = seed_answered(&store, group, "甲", "ANSWERED", "DUE", "合成讲解");
+        let retry = format!("delivery_retry:{id}");
+        store
+            .put(&retry, &json!({"attempts":8,"retry_at":2500.}))
+            .unwrap();
+        let pending = journal::pending_key(id);
+        let mut ui = MockWindow::new(2600.);
+        if timed_out {
+            let text = format!("＠甲 {}", cfg().ack_text);
+            store
+                .put(
+                    &pending,
+                    &json!({
+                        "kind":"ack","at":2000.,"text":text,"index":0,
+                        "before":{"version":4},"phase":"submitting"
+                    }),
+                )
+                .unwrap();
+            ui.find.after_anchor = true;
+        } else {
+            ui.fail_on = Some("input");
+        }
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+        assert_eq!(ui.sent_clicks, 0);
+        assert!(store.get(&pending).unwrap().is_none());
+        assert!(store.get(&retry).unwrap().is_none());
+        let mut answer = MockWindow::new(2601.);
+        answer.recovered.push_back(Some(true));
+        delivery::send_due(store.connection_mut(), &mut answer, group, &cfg(), None).unwrap();
+        assert_eq!(answer.sent_clicks, 1);
+        assert_eq!(answer.typed, ["＠甲 合成讲解"]);
+    }
+}
+
+#[test]
 fn fs_delivery_023_superseded_readback_preserves_live_checkpoint() {
     let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let ticket = seed_answered(&store, "合成回读群", "学生甲", "READY", "DUE", "");
@@ -1625,6 +1667,217 @@ fn fs_delivery_021_short_ack_across_reader_watermark() {
 }
 
 #[test]
+fn fs_delivery_035_supplement_keeps_the_group_reserved_until_receipt_resumes() {
+    let s = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let first = seed_answered(&s, "甲群", "学生甲", "SENDING", "SENT", "上。下。");
+    let receipt = seed_answered(&s, "甲群", "学生乙", "COLLECTING", "DUE", "");
+    let other = seed_answered(&s, "乙群", "学生乙", "ANSWERED", "SENT", "合成。");
+    let db = s.connection();
+    db.execute("UPDATE questions SET sent_segments=1 WHERE id=?", [first])
+        .unwrap();
+    let groups = ["甲群", "乙群"].map(str::to_string);
+    let jobs = queue::jobs(db, &groups, 2030., 0., true).unwrap();
+    assert_eq!(jobs["甲群"]["row"]["id"], first);
+    db.execute(
+        "INSERT INTO kv VALUES(?,?)",
+        params![
+            format!("delivery_pending:{receipt}"),
+            r#"{"phase":"submitting","kind":"ack","index":0}"#
+        ],
+    )
+    .unwrap();
+    for summary in [false, true] {
+        let held = queue::schedule(db, &groups, 2030., 0., summary).unwrap();
+        assert!(!held.ready.contains_key("甲群"));
+        assert!(!held.due.contains_key("甲群"));
+        assert_eq!(held.ready["乙群"]["row"]["id"], other);
+    }
+    db.execute("UPDATE questions SET status='READY' WHERE id=?", [receipt])
+        .unwrap();
+    let ready = queue::jobs(db, &groups, 2150., 0., false).unwrap();
+    assert_eq!(ready["甲群"]["row"]["id"], receipt);
+    assert_eq!(ready["甲群"]["kind"], "ack");
+}
+
+#[test]
+fn fs_delivery_034_pending_receipt_owns_group_during_readback_and_backoff() {
+    let s = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let first = seed_answered(&s, "甲群", "学生甲", "SENDING", "SENT", "一。二。");
+    let receipt = seed_answered(&s, "甲群", "学生乙", "READY", "DUE", "");
+    let third = seed_answered(&s, "甲群", "学生丙", "READY", "DUE", "");
+    let other = seed_answered(&s, "乙群", "学生乙", "ANSWERED", "SENT", "合成。");
+    let db = s.connection();
+    db.execute("UPDATE questions SET sent_segments=1 WHERE id=?", [first])
+        .unwrap();
+    db.execute(
+        "INSERT INTO kv VALUES(?,?)",
+        params![
+            format!("delivery_pending:{receipt}"),
+            r#"{"phase":"submitting","kind":"ack"}"#
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO kv VALUES(?,?)",
+        params![
+            format!("delivery_retry:{receipt}"),
+            r#"{"retry_at":2030.0}"#
+        ],
+    )
+    .unwrap();
+    let groups = ["甲群", "乙群"].map(str::to_string);
+    for summary in [false, true] {
+        let earlier = queue::schedule(db, &groups, 2029., 300., summary).unwrap();
+        assert_eq!(earlier.due["甲群"], 2030.);
+        assert!(!earlier.ready.contains_key("甲群"));
+        assert_eq!(earlier.ready["乙群"]["row"]["id"], other);
+        let due = queue::schedule(db, &groups, 2030., 300., summary).unwrap();
+        assert_eq!(due.ready["甲群"]["row"]["id"], receipt);
+    }
+    db.execute(
+        "DELETE FROM kv WHERE key=?",
+        [format!("delivery_pending:{receipt}")],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE questions SET ack_state='SENT' WHERE id=?",
+        [receipt],
+    )
+    .unwrap();
+    let ready = queue::jobs(db, &groups, 2031., 300., true).unwrap();
+    assert_eq!(ready["甲群"]["row"]["id"], third);
+}
+
+#[test]
+fn fs_delivery_031_ack_between_paragraphs_keeps_same_student_and_readback_serial() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let a = seed_answered(&store, "甲群", "学生甲", "SENDING", "SENT", "合成甲。");
+    let second = seed_answered(&store, "甲群", "学生乙", "ANSWERED", "SENT", "合成乙。");
+    let same = seed_answered(&store, "甲群", "学生甲", "READY", "DUE", "");
+    let other = seed_answered(&store, "甲群", "学生丙", "CLASSIFYING", "DUE", "");
+    let db = store.connection();
+    db.execute("UPDATE questions SET sent_segments=1 WHERE id=?", [a])
+        .unwrap();
+    let groups = ["甲群".to_owned()];
+    let key = format!("delivery_pending:{a}");
+    db.execute(
+        "INSERT INTO kv(key,value) VALUES(?,?)",
+        params![key, r#"{"posted":true}"#],
+    )
+    .unwrap();
+    for summary in [true, false] {
+        let ready = queue::schedule(db, &groups, 2000., 300., summary)
+            .unwrap()
+            .ready;
+        assert_eq!(
+            ready["甲群"]["row"]["id"], a,
+            "finish previous readback before ack"
+        );
+    }
+    db.execute(
+        "INSERT INTO kv(key,value) VALUES(?,?)",
+        params![format!("delivery_retry:{a}"), r#"{"retry_at":2005.0}"#],
+    )
+    .unwrap();
+    assert!(
+        queue::jobs(db, &groups, 2001., 300., true)
+            .unwrap()
+            .is_empty()
+    );
+    db.execute("DELETE FROM kv WHERE key=?", [key]).unwrap();
+    assert_eq!(
+        queue::jobs(db, &groups, 2001., 300., true).unwrap()["甲群"]["row"]["id"],
+        other
+    );
+    queue::yielded(store.connection_mut(), "甲群", 10., 2000.).unwrap();
+    let db = store.connection();
+    let jobs = |time| {
+        queue::schedule(db, &groups, time, 300., true)
+            .unwrap()
+            .ready
+    };
+    assert!(jobs(2009.99).is_empty());
+    let due = jobs(2010.);
+    assert_eq!(due["甲群"]["kind"], "ack");
+    assert_eq!(due["甲群"]["row"]["id"], other);
+    db.execute("UPDATE questions SET ack_state='SENT' WHERE id=?", [other])
+        .unwrap();
+    let next = jobs(2010.);
+    assert_eq!(next["甲群"]["row"]["id"], a);
+    assert_ne!(next["甲群"]["row"]["id"], second);
+    db.execute("UPDATE questions SET status='SENT' WHERE id=?", [a])
+        .unwrap();
+    assert_eq!(jobs(2010.)["甲群"]["row"]["id"], second);
+    db.execute(
+        "UPDATE questions SET status='SENDING',sent_segments=1 WHERE id=?",
+        [second],
+    )
+    .unwrap();
+    assert_eq!(jobs(2010.)["甲群"]["row"]["id"], same);
+    db.execute("UPDATE questions SET ack_state='SENT' WHERE id=?", [same])
+        .unwrap();
+    assert_eq!(jobs(2010.)["甲群"]["row"]["id"], second);
+}
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_delivery_032_other_groups_get_turns_even_with_an_older_long_answer() {
+    use answer_autopilot::cursor::kernel::{select_job, send_turn};
+    use std::collections::BTreeMap;
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let groups = ["甲群", "乙群", "丙群"].map(str::to_string);
+    for (i, g) in groups.iter().enumerate() {
+        let id = seed_answered(&store, g, "学生", "SENDING", "SENT", "合成讲解。");
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET sent_segments=1, created_at=? WHERE id=?",
+                params![format!("2026-12-01T10:0{i}:00+09:00"), id],
+            )
+            .unwrap();
+    }
+    let mut ran = BTreeMap::new();
+    let mut served = vec![];
+    for turn in 0usize..12 {
+        let now = 2000. + turn as f64 * 30.;
+        let ready = queue::schedule(store.connection(), &groups, now, 300., true)
+            .unwrap()
+            .ready;
+        let (selected, send, _) = send_turn(
+            select_job(&[], &ready, &ran),
+            &ready,
+            &served[turn.saturating_sub(3)..],
+        )
+        .unwrap();
+        assert!(send);
+        let g = selected.strip_prefix("send:").unwrap();
+        served.push(g.to_owned());
+        let entry = ran.entry(g.to_owned()).or_default();
+        entry.0 = now;
+        entry.1 += 1;
+        queue::yielded(store.connection_mut(), g, 5., now).unwrap();
+    }
+    for round in served.chunks_exact(3) {
+        assert!(groups.iter().all(|g| round.contains(g)));
+    }
+    let ack = seed_answered(&store, "甲群", "另一位", "READY", "DUE", "");
+    let ready = queue::schedule(store.connection(), &groups, 3000., 300., true)
+        .unwrap()
+        .ready;
+    assert_eq!(
+        send_turn(Some(("send:乙群".into(), true)), &ready, &served[9..])
+            .unwrap()
+            .0,
+        "send:甲群"
+    );
+    assert_eq!(
+        queue::next_job(store.connection_mut(), &groups, 3000., 300.)
+            .unwrap()
+            .unwrap()["row"]["id"],
+        ack
+    );
+}
+
+#[test]
 fn fs_delivery_014_tickets_keep_their_order_in_a_group_and_a_retry_wait_lets_only_acks_through() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
@@ -1642,20 +1895,32 @@ fn fs_delivery_014_tickets_keep_their_order_in_a_group_and_a_retry_wait_lets_onl
             .unwrap()
             .ready
     };
-    // Within a group tickets keep their order: the earlier answer goes before a later “收到”.
+    // A later receipt does not precede the earlier answer's first paragraph.
     let answer = seed_answered(&store, "群A", "合成学生甲", "ANSWERED", "SENT", "第一段。");
     let other = seed_answered(&store, "群A", "合成学生丙", "ANSWERED", "SENT", "第一段。");
     let ack = seed_answered(&store, "群A", "合成学生乙", "READY", "DUE", "");
     let ready = ready_in("群A");
     assert_eq!(ready["群A"]["kind"], "answer");
     assert_eq!(ready["群A"]["row"]["id"], answer);
-    // An answer part-way sent goes on first.
+    // An answer part-way sent goes on first for that same student.
+    db.execute(
+        "UPDATE questions SET student='合成学生甲' WHERE id=?",
+        [ack],
+    )
+    .unwrap();
     db.execute(
         "UPDATE questions SET status='SENDING',sent_segments=1 WHERE id=?",
         [answer],
     )
     .unwrap();
     assert_eq!(ready_in("群A")["群A"]["row"]["id"], answer);
+    // A different student's receipt is due between paragraphs.
+    db.execute(
+        "UPDATE questions SET student='合成学生乙' WHERE id=?",
+        [ack],
+    )
+    .unwrap();
+    assert_eq!(ready_in("群A")["群A"]["row"]["id"], ack);
     // While it waits to retry, only the “收到” may go out; the other answer does not start.
     db.execute(
         "INSERT INTO kv(key,value) VALUES(?,?)",

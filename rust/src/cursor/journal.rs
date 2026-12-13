@@ -226,6 +226,26 @@ pub fn confirm_at(
     Ok(Confirmation::Current)
 }
 
+/// Only the failed acknowledgment owns this retry. A later answer must
+/// start with its own backoff even when earlier readback took ten minutes.
+pub(super) fn fail_ack(tx: &Transaction<'_>, q: i64, expected: &Value) -> Result<bool> {
+    let key = pending_key(q);
+    if expected["kind"] != "ack" || kv(tx, &key)?.as_ref() != Some(expected) {
+        return Ok(false);
+    }
+    if tx.execute(
+        "UPDATE questions SET ack_state='FAILED' WHERE id=? AND ack_state='DUE'",
+        [q],
+    )? == 0 {
+        return Ok(false);
+    }
+    tx.execute(
+        "DELETE FROM kv WHERE key IN (?,?)",
+        params![key, format!("delivery_retry:{q}")],
+    )?;
+    Ok(true)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Recovery {
     Confirmed,
@@ -281,8 +301,9 @@ pub fn settle(
         return Ok(Recovery::Wait);
     }
     if pending["kind"] == "ack" {
-        tx.execute("UPDATE questions SET ack_state='FAILED' WHERE id=?", [q])?;
-        tx.execute("DELETE FROM kv WHERE key=?", [key])?;
+        if !fail_ack(&tx, q, pending)? {
+            return Ok(Recovery::Superseded);
+        }
         tx.commit()?;
         return Ok(Recovery::SkipAck);
     }

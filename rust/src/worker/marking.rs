@@ -114,7 +114,7 @@ fn numbered_text(text: &str, first: u32, length: usize) -> bool {
     }
     false
 }
-fn objective_override(text: &str) -> bool {
+pub(super) fn objective_override(text: &str) -> bool {
     // Exam reading starts at 21. Short low-numbered lists are common in writing prompts.
     numbered_text(text, 21, 3) || numbered_text(text, 1, 5) || option_rows(text)
 }

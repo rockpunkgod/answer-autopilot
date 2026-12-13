@@ -14,9 +14,8 @@ use image::{GrayImage, Rgb, RgbImage, imageops};
 use regex::Regex;
 use std::{
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{LazyLock, Mutex},
-    time::SystemTime,
 };
 
 /// One printed answer rule, with the row it runs along at each end.
@@ -451,8 +450,8 @@ fn words(text: &str, first: bool) -> String {
     keep.join(" ")
 }
 
-fn read(ocr: &mut PageOcr, path: &Path) -> PhotoResult<Vec<Blank>> {
-    let image = photos::thumbnail(&photos::load(path)?, 2500);
+fn read(ocr: &mut PageOcr, bytes: &[u8]) -> PhotoResult<Vec<Blank>> {
+    let image = photos::thumbnail(&photos::decode(bytes)?, 2500);
     let (_, image) = ocr.upright(&image)?;
     let rows = ocr.rows(&image, true, false)?;
     let Some((top, bottom)) = section(&rows, image.height() as i32) else {
@@ -535,21 +534,20 @@ fn read(ocr: &mut PageOcr, path: &Path) -> PhotoResult<Vec<Blank>> {
     Ok(blanks)
 }
 
-type Entry = ((PathBuf, SystemTime, u64), Vec<Blank>);
+type Entry = (photos::PhotoDigest, Vec<Blank>);
 static CACHE: LazyLock<Mutex<VecDeque<Entry>>> = LazyLock::new(Mutex::default);
 
 /// Blanks of the grammar-fill passage on this photo in reading order, when the passage prints
 /// no blank numbers. Empty when the passage is numbered, cannot be bounded on the page, or
 /// shows fewer than three rules.
 pub fn unnumbered_blanks(ocr: &mut PageOcr, path: &Path) -> PhotoResult<Vec<Blank>> {
-    let meta = path.metadata()?;
-    let key = (path.to_owned(), meta.modified()?, meta.len());
+    let (key, bytes) = photos::snapshot(path)?;
     if let Ok(cache) = CACHE.lock()
         && let Some(hit) = cache.iter().find(|v| v.0 == key)
     {
         return Ok(hit.1.clone());
     }
-    let blanks = read(ocr, path)?;
+    let blanks = read(ocr, &bytes)?;
     if let Ok(mut cache) = CACHE.lock() {
         cache.push_back((key, blanks.clone()));
         if cache.len() > 32 {

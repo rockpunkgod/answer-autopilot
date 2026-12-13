@@ -19,6 +19,9 @@ struct Task {
     last_run: f64,
     ready_since: f64,
     runs: u64,
+    // Give an overdue delivery one turn, then finish this read even under
+    // continuous delivery load and even if another notice was received.
+    resume: bool,
     note: String,
     notice: Notice,
     notified_at: f64,
@@ -87,7 +90,31 @@ impl Schedule {
     }
 }
 
+pub(super) fn delivery_due(db: &Connection, st: &Settings, group: &str, when: f64) -> Result<bool> {
+    let (_, groups) = crate::cursor::kernel::enabled(db, st)?;
+    let delay = st.values["answer_delay_seconds"].as_f64().unwrap_or(300.);
+    let work = crate::cursor::queue::schedule(db, &groups, when, delay, true)?;
+    // A local answer could become due between yielding and the next turn.
+    Ok(!work.ready.is_empty() && !work.due.contains_key(group))
+}
+
 impl Task {
+    fn may_yield(&mut self, job: &ReadJob) -> bool {
+        // A routed request has no local dispatcher that can take the turn.
+        !std::mem::take(&mut self.resume) && job.priority > 0
+    }
+
+    fn resume_read(&mut self, when: f64) {
+        // Keep a pending read even if the badge disappeared on selection.
+        // A newly observed unread can still upgrade this ordinary notice.
+        self.last_run = when;
+        self.notified_at = when;
+        self.resume = true;
+        self.note = "上次滚动时有到期消息，继续核对读位".into();
+        self.notice = Notice::Ordinary;
+        self.ready_since = 0.;
+    }
+
     fn start(&mut self, when: f64) -> String {
         self.candidate_view = None;
         self.last_run = when;
@@ -734,8 +761,9 @@ impl Reader {
             )?
         }
         activity(db, g, None, &format!("读取 {g} 的新消息"))?;
-        let failure = self.read_group(db, d, nav, st, g, stop).err();
-        if failure.is_some() {
+        let can_yield = task.may_yield(job);
+        let outcome = self.read_pass(db, d, nav, st, g, stop, can_yield);
+        if !matches!(outcome, Ok(true)) {
             cancelled(stop)?;
         }
         // If the clock changed during OCR, translate the previous deadlines
@@ -743,6 +771,15 @@ impl Reader {
         let finished = epoch();
         self.scheduling
             .sync_clock(db, st, finished, Instant::now())?;
+        if matches!(outcome, Ok(false)) {
+            self.scheduling
+                .tasks
+                .entry(job.name.clone())
+                .or_default()
+                .resume_read(finished);
+            return Ok(false);
+        }
+        let failure = outcome.err();
         record_read(db, g, failure.as_ref(), finished, &now())?;
         if failure.is_some() {
             return Ok(false);
@@ -802,6 +839,67 @@ mod tests {
         )
         .unwrap();
         (dir, store, st, Reader::default())
+    }
+
+    #[test]
+    fn fs_read_133_a_yield_preserves_unread_and_resumes_without_waiting_a_full_poll() {
+        let (_home, store, mut st, mut reader) = fixture();
+        let db = store.connection();
+        record_read(db, GROUP, None, START, "fixture").unwrap();
+        st.values["poll_seconds"] = json!(120.);
+        st.values["answer_delay_seconds"] = json!(300.);
+        let unread = format!("unread:{GROUP}");
+        let cursor = format!("read_boundary:{GROUP}");
+        put(db, &unread, &json!({"count":3,"opened":true})).unwrap();
+        put(db, &cursor, &json!({"version":6,"position":"stable"})).unwrap();
+        db.execute("INSERT INTO questions(id,group_name,student,status,ack_state,ack_at) VALUES(1,?,'fixture','ANSWERED','SENT',?)",params![GROUP,START]).unwrap();
+        assert!(!delivery_due(db, &st, "other", START + 299.).unwrap());
+        assert!(delivery_due(db, &st, "other", START + 300.).unwrap());
+        assert!(!delivery_due(db, &st, GROUP, START + 300.).unwrap());
+        put(db, "review:1", &json!(true)).unwrap();
+        assert!(!delivery_due(db, &st, "other", START + 300.).unwrap());
+        db.execute("INSERT INTO questions(id,group_name,student,status,ack_state) VALUES(2,?,'fixture2','CLASSIFYING','DUE')",[GROUP]).unwrap();
+        assert!(delivery_due(db, &st, "other", START + 5.).unwrap());
+        assert!(!delivery_due(db, &st, GROUP, START + 5.).unwrap());
+        st.values["groups"] = json!([GROUP, "other"]);
+        db.execute("INSERT INTO groups(name,enabled) VALUES('other',1)", []).unwrap();
+        db.execute("INSERT INTO questions(id,group_name,status,student,ack_state,ack_at) VALUES(3,'other','ANSWERED','fixture3','SENT',?)",[START]).unwrap();
+        assert!(!delivery_due(db, &st, "other", START + 299.).unwrap());
+        db.execute("UPDATE groups SET enabled=0 WHERE name='other'", []).unwrap();
+        let last = START + 12.;
+        let task = reader
+            .scheduling
+            .tasks
+            .entry(format!("read:{GROUP}"))
+            .or_default();
+        task.release = last + 120.;
+        task.start(START);
+        task.resume_read(last);
+        assert!(reader.ready(db, &st, last + 9.).unwrap().is_empty());
+        let ready = reader.ready(db, &st, last + 10.).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].group, GROUP);
+        reader.notify(GROUP, "新角标", true, last + 10.);
+        let task = reader.scheduling.tasks.get_mut(&ready[0].name).unwrap();
+        task.start(last + 10.);
+        assert!(!task.may_yield(&ready[0]));
+        assert!(task.may_yield(&ready[0]));
+        assert!(!task.may_yield(&ReadJob::dispatched(GROUP, Value::Null)));
+        assert_eq!(
+            ledger::kv(db, &unread).unwrap().unwrap(),
+            json!({"count":3,"opened":true})
+        );
+        assert_eq!(
+            ledger::kv(db, &cursor).unwrap().unwrap(),
+            json!({"version":6,"position":"stable"})
+        );
+        assert!(
+            ledger::kv(db, &format!("viewport_retries:{GROUP}"))
+                .unwrap()
+                .is_none()
+        );
+        db.execute("UPDATE groups SET enabled=0", []).unwrap();
+        assert!(!delivery_due(db, &st, "other", START + 301.).unwrap());
     }
 
     fn start_read(reader: &mut Reader, when: f64) {

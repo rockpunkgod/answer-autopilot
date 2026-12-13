@@ -74,7 +74,7 @@ impl ReactionView {
             return true;
         }
         // Match all changed rows at the original spacing without OCR tolerances.
-        motion(&self.image, image, layout.chat).is_some_and(|changes| {
+        candidate(&self.image, image, layout.chat).is_some_and(|changes| {
             changes[1].top - changes[0].top == self.pair[1].top - self.pair[0].top
                 && changes.into_iter().zip(self.pair).all(|(new, old)| {
                     new.left >= old.left
@@ -145,6 +145,139 @@ pub(super) fn motion(a: &RgbImage, b: &RgbImage, chat: Rect) -> Option<[Rect; 2]
     }))
 }
 
+// At non-integer display scales the two copies of one animated sticker
+// can be rasterized on different subpixel rows. Require two independent
+// near-square change regions and the same moving silhouette. This is only
+// a candidate until both OCR frames and the stationary text are verified.
+fn scaled_pair(a: &RgbImage, b: &RgbImage, chat: Rect) -> Option<[Rect; 2]> {
+    if a.dimensions() != b.dimensions()
+        || a.width() < 320
+        || a.height() < 320
+        || chat.right - chat.left != a.width() as i32
+        || chat.bottom - chat.top != a.height() as i32
+    {
+        return None;
+    }
+    let stride = a.width() as usize * 3;
+    let mut rows = Vec::new();
+    for (y, (x, z)) in a
+        .as_raw()
+        .chunks_exact(stride)
+        .zip(b.as_raw().chunks_exact(stride))
+        .enumerate()
+    {
+        if x == z {
+            continue;
+        }
+        if rows.len() >= 720 || x[stride / 2..] != z[stride / 2..] {
+            return None;
+        }
+        let left = x.iter().zip(z).position(|(a, b)| a != b)? / 3;
+        let right = x.iter().zip(z).rposition(|(a, b)| a != b)? / 3;
+        if right - left >= 360 {
+            return None;
+        }
+        rows.push((y, left, right));
+    }
+    if rows.len() < 160 {
+        return None;
+    }
+    let (at, gap) = rows
+        .windows(2)
+        .enumerate()
+        .map(|(i, r)| (i + 1, r[1].0 - r[0].0))
+        .max_by_key(|x| x.1)?;
+    if gap < 20 {
+        return None;
+    }
+    let bbox = |slice: &[(usize, usize, usize)]| -> Option<Rect> {
+        if slice.len() < 80 {
+            return None;
+        }
+        let left = slice.iter().map(|r| r.1).min()?;
+        let top = slice.first()?.0;
+        let width = slice.iter().map(|r| r.2).max()? + 1 - left;
+        let height = slice.last()?.0 + 1 - top;
+        if !(120..=360).contains(&height)
+            || !(120..=360).contains(&width)
+            || width.abs_diff(height) > height / 5
+        {
+            return None;
+        }
+        Some(Rect {
+            left: chat.left + left as i32,
+            top: chat.top + top as i32,
+            right: chat.left + (left + width) as i32,
+            bottom: chat.top + (top + height) as i32,
+        })
+    };
+    let first = bbox(&rows[..at])?;
+    let second = bbox(&rows[at..])?;
+    if first.left != second.left || first.right != second.right {
+        return None;
+    }
+    let changed = |x: usize, y: usize| {
+        let i = y * stride + x * 3;
+        a.as_raw()[i..i + 3] != b.as_raw()[i..i + 3]
+    };
+    let count = |rows: &[(usize, usize, usize)]| {
+        rows.iter()
+            .map(|&(y, l, r)| (l..=r).filter(|&x| changed(x, y)).count())
+            .sum::<usize>()
+    };
+    let (n, m) = (count(&rows[..at]), count(&rows[at..]));
+    if n.min(m) < 1024 || n.abs_diff(m) * 10 > n.max(m) {
+        return None;
+    }
+    // A vertical resample can add one antialiased line. An independent
+    // change just above or below a sticker is not part of the animation.
+    let offset = rows[at].0 - rows[0].0;
+    let top = rows[0];
+    if (top.1, top.2) != (rows[at].1, rows[at].2)
+        || (first.bottom - first.top).abs_diff(second.bottom - second.top) > 1
+    {
+        return None;
+    }
+    for (row, other) in [(rows[at - 1], *rows.last()?), (*rows.last()?, rows[at - 1])] {
+        if (row.1..=row.2).any(|x| {
+            changed(x, row.0) && !(0..=2).any(|i| changed(x, other.0 - i))
+        }) {
+            return None;
+        }
+    }
+
+    // A similar silhouette alone is insufficient. Compare the colours
+    // at the same offset in both captures, including before the change.
+    let mut overlap = 0;
+    let mut similar = 0;
+    for &(y, l, r) in &rows[..at] {
+        if y + offset >= b.height() as usize {
+            break;
+        }
+        for x in l..=r {
+            if changed(x, y) && changed(x, y + offset) {
+                overlap += 1;
+                let i = y * stride + x * 3;
+                let j = i + offset * stride;
+                if [a.as_raw(), b.as_raw()].iter().all(|im| {
+                    (0..3).all(|k| im[i + k].abs_diff(im[j + k]) <= 48)
+                }) {
+                    similar += 1;
+                }
+            }
+        }
+    }
+    // A damaged pixel on otherwise identical artwork is not resampling.
+    (overlap * 10 >= n.max(m) * 9
+        && similar * 100 >= overlap * 99
+        && n.min(m).saturating_sub(overlap) >= 64)
+        .then_some([first, second])
+}
+
+pub(super) fn candidate(a: &RgbImage, b: &RgbImage, chat: Rect) -> Option<[Rect; 2]> {
+    motion(a, b, chat).or_else(|| scaled_pair(a, b, chat))
+}
+
 // Animated artwork sometimes contributes a short OCR token on another line.
 // Only consider it inside a pixel-proven pair, never on ordinary student text.
 fn words(s: &str) -> Option<String> {
@@ -178,7 +311,8 @@ fn covers(rect: Rect, bounds: [i32; 4]) -> bool {
 pub(super) fn stationary(pair: [Rect; 2], a: &ParsedChat, b: &ParsedChat) -> bool {
     if a.jump
         || b.jump
-        || a.unread_above != b.unread_above
+        || a.unread_above.is_some()
+        || b.unread_above.is_some()
         || a.chat != b.chat
         || a.messages.len() != b.messages.len()
     {
@@ -610,6 +744,95 @@ mod tests {
             };
             (screen, window(&a))
         }
+    }
+
+    #[test]
+    fn fs_read_132_resampled_twin_motion_does_not_hide_other_changes() {
+        let (mut old, mut a) = frame(true);
+        let (mut new, mut b) = frame(true);
+        for m in [&mut a, &mut b] {
+            for (id, y) in [(2, 100), (6, 400)] {
+                m.messages[id].bounds = [55, 70 + y, 195, 70 + y + 140];
+                m.messages[id].text = "谢谢".into();
+            }
+        }
+        for y in 0..140 {
+            for x in 0..140 {
+                let spot = (x * 71 + y * 31) % 107;
+                for oy in [100, 400] {
+                    old.put_pixel(x + 20, y + oy, Rgb([201; 3]));
+                    let change =
+                        spot > 29 && !(oy == 400 && spot == 60) || (oy == 400 && spot == 11);
+                    new.put_pixel(
+                        x + 20,
+                        y + oy,
+                        if change {
+                            Rgb([53, 51, 31])
+                        } else {
+                            Rgb([201; 3])
+                        },
+                    );
+                }
+            }
+        }
+        assert!(motion(&old, &new, CHAT).is_none());
+        let prove = |frame: &RgbImage, chat: &ParsedChat| {
+            let changes = candidate(&old, frame, CHAT)?;
+            verified_motion(changes, &old, frame, &a, chat)
+        };
+        assert!(prove(&new, &b).is_some());
+        for (x, y) in [
+            (320, 250),
+            (19, 101),
+            (160, 139),
+            (30, 0),
+            (399, 599),
+            (30, 280),
+            (30, 99),
+            (32, 399),
+            (150, 241),
+            (33, 541),
+        ] {
+            let mut changed = new.clone();
+            changed.get_pixel_mut(x, y)[0] ^= 1;
+            assert!(prove(&changed, &b).is_none(), "{x}/{y}");
+        }
+        let mut unrelated = new.clone();
+        for y in 400..540 {
+            for x in 20..160 {
+                let px = unrelated.get_pixel_mut(x, y);
+                if px[0] != 201 {
+                    *px = Rgb([170, 100, 100]);
+                }
+            }
+        }
+        assert!(prove(&unrelated, &b).is_none());
+        b.unread_above = Some(3);
+        assert!(!stationary(candidate(&old, &new, CHAT).unwrap(), &b, &b));
+        b.unread_above = None;
+        b.messages[2].sender = "合成乙".into();
+        assert!(prove(&new, &b).is_none());
+        b.messages[2].sender = a.messages[2].sender.clone();
+        b.messages[2].text = "谢谢，第 6 题呢".into();
+        assert!(prove(&new, &b).is_none());
+        b.messages[2].text = "谢谢".into();
+        b.messages[4].text.push('新');
+        assert!(prove(&new, &b).is_none());
+        b.messages[4].text.pop();
+        b.unread_above = Some(1);
+        assert!(prove(&new, &b).is_none());
+        b.unread_above = None;
+        b.jump = true;
+        assert!(prove(&new, &b).is_none());
+        b.jump = false;
+        // One changed edge pixel must not pass by trying a different offset.
+        for y in 0..140 {
+            for x in 0..140 {
+                new.put_pixel(20 + x, 400 + y, *new.get_pixel(20 + x, 100 + y));
+            }
+        }
+        new.get_pixel_mut(48, 440)[0] ^= 1;
+        assert!(scaled_pair(&old, &new, CHAT).is_none());
     }
 
     #[test]

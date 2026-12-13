@@ -9,28 +9,18 @@ use image::{ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
     io::{Cursor, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-/// Publish an erase artifact under the caller's exclusive per-image lock.
-/// A previous process may have stopped between writing the stage and renaming it.
+/// The lock serializes writers, but a deterministic sibling may already
+/// exist. Stage beside the physical target without removing that sibling.
 pub fn save_locked(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut stage = output.as_os_str().to_owned();
-    stage.push(".stage");
-    let stage = PathBuf::from(stage);
-    match fs::remove_file(&stage) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let mut file = fs::File::create_new(&stage)?;
-    let guard = tempfile::TempPath::try_from_path(stage)?;
+    let (mut file, physical) = photos::stage_beside(output)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    guard.persist(output).map_err(|e| e.error)
+    file.as_file().sync_all()?;
+    file.persist(physical).map_err(|e| e.error)?;
+    Ok(())
 }
 unsafe extern "C" {
     fn aa_deflate_rows(
@@ -211,8 +201,6 @@ pub fn finish(
                 .ok_or("missing eraseEnhanceImg")?,
         )?;
         let (png, rgb) = cleaned_raster(&raw)?;
-        let dir = output.parent().ok_or("invalid cleaned image output")?;
-        fs::create_dir_all(dir)?;
         save_locked(output, &png)?;
         let text = paper::photo_text(ocr, &rgb, 2200)?;
         let fields = json!({"status":"CLEANED","processed_path":output,"processed_sha256":format!("{:x}",Sha256::digest(&png)),"text":text,"request_id":response["requestId"],"print_preservation_verified":false});

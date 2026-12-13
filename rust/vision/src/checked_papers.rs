@@ -7,27 +7,12 @@ pub(crate) mod annotations;
 pub mod wrong_batches;
 
 pub fn fingerprint(path: &Path) -> io::Result<String> {
-    use std::{collections::VecDeque, path::PathBuf, sync::Mutex, time::SystemTime};
-    type Key = (PathBuf, u64, SystemTime);
-    static CACHE: LazyLock<Mutex<VecDeque<(Key, String)>>> = LazyLock::new(Mutex::default);
+    // A replacement can preserve both size and mtime. Digest-only callers
+    // stream the file without allocating or retaining the whole photo.
     let mut input = File::open(path)?;
-    let meta = input.metadata()?;
-    let key = (path.to_owned(), meta.len(), meta.modified()?);
-    if let Ok(cache) = CACHE.lock()
-        && let Some((_, v)) = cache.iter().rev().find(|(k, _)| *k == key)
-    {
-        return Ok(v.clone());
-    }
     let mut hash = Sha256::new();
     io::copy(&mut input, &mut hash)?;
-    let digest = format!("{:x}", hash.finalize());
-    if let Ok(mut list) = CACHE.lock() {
-        list.push_back((key, digest.clone()));
-        if list.len() > 512 {
-            list.pop_front();
-        }
-    }
-    Ok(digest)
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub(crate) fn rows(v: &Value) -> &[Value] {
@@ -284,28 +269,36 @@ pub fn restore_grading(
         else {
             continue;
         };
-        let digest = page_digest(page);
+        let check_desk = truthy(&page["image_path"])
+            && truthy(&record["source_key"])
+            && record["desk_ink_checked"] != 2
+            && (record["red_marks"] == 2 || truthy(&record["desk_ink"]));
+        let snapshot = (check_desk && !truthy(&record["desk_ink"]))
+            .then(|| crate::photos::snapshot(Path::new(text(&page["image_path"]))));
+        let digest = match &snapshot {
+            Some(Ok((hash, _))) => format!("{hash:x}"),
+            Some(Err(_)) => String::new(),
+            None => page_digest(page),
+        };
         if let Some(original) = page_grade(bank, &digest) {
             extend(record, &original);
             changed = true;
             continue;
         }
-        if truthy(&page["image_path"])
-            && truthy(&record["source_key"])
-            && record["desk_ink_checked"] != 2
-            && (record["red_marks"] == 2 || truthy(&record["desk_ink"]))
-        {
+        if check_desk {
             let legacy = record.get("desk_ink").is_none();
-            let read = if truthy(&record["desk_ink"]) {
-                crate::desk::Evidence::from_record(&record["desk_ink"]).map(Some)
-            } else {
+            let read = if let Some(snapshot) = snapshot {
                 (|| {
-                    let original = crate::photos::load(Path::new(text(&page["image_path"])))?;
+                    let (_, bytes) = snapshot?;
+                    let original = crate::photos::decode(&bytes)?;
+                    drop(bytes);
                     let (_, upright) = ocr.upright(&original)?;
                     let image = crate::photos::thumbnail(&upright, 2048);
                     let mut mask = crate::ink::detect(&image)?;
                     crate::desk::recover(ocr, &image, &mut mask)
                 })()
+            } else {
+                crate::desk::Evidence::from_record(&record["desk_ink"]).map(Some)
             };
             match read {
                 Ok(info) => {
@@ -629,4 +622,46 @@ pub fn reviewed_ink(bank: &Value, digest: &str, record: &Value) -> Value {
         result["unlocated_grade_rows"] = unlocated.into();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fingerprint, page_digest};
+    use crate::photos::{self, PhotoResult};
+    use image::{Rgb, RgbImage};
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn fs_vision_055_same_metadata_replacement_changes_fingerprint_and_snapshot() -> PhotoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("paper.bmp");
+        let page = json!({"image_path":path});
+        let first = RgbImage::from_pixel(32, 16, Rgb([255, 0, 0]));
+        let second = RgbImage::from_pixel(32, 16, Rgb([0, 0, 255]));
+        first.save(&path)?;
+        let before = fs::metadata(&path)?;
+        let original = fingerprint(&path)?;
+        let (key_a, bytes_a) = photos::snapshot(&path)?;
+        assert_eq!(original, format!("{key_a:x}"));
+
+        second.save(&path)?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(before.modified()?)?;
+        let after = fs::metadata(&path)?;
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified()?, before.modified()?);
+
+        let replacement = page_digest(&page);
+        let (key_b, bytes_b) = photos::snapshot(&path)?;
+        assert_ne!(original, replacement);
+        assert_ne!(key_a, key_b);
+        assert_eq!(replacement, format!("{key_b:x}"));
+        // Decode both snapshots after replacement to catch a second path lookup.
+        assert_eq!(photos::decode(&bytes_a)?, first);
+        assert_eq!(photos::decode(&bytes_b)?, second);
+        Ok(())
+    }
 }

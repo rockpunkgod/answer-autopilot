@@ -93,6 +93,49 @@ fn ack(store: &Store, row: &Value) -> WorkResult<()> {
     store.connection().execute("UPDATE questions SET ack_state='DUE' WHERE id=? AND status='CLASSIFYING' AND updated_at IS ? AND ack_state NOT IN ('SENT','FAILED','DUE')",params![qid(row)?,row["updated_at"].as_f64()])?;
     Ok(())
 }
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn fs_ticket_088_marking_check_keeps_only_independent_objective_pages() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let row = json!({"id":1});
+        let mut q = json!({"id":1, "reading":{"writing":false}, "marking_check":true,
+            "image_catalog":[
+                {"id":1,"question_id":1,"text":"56. Start\n57. Next\n58. Last\n读后续写"},
+                {"id":2,"question_id":1,"text":"My draft"},
+                {"id":3,"question_id":1,"text":"21. Why?\n22. When?\n23. How?"}
+            ]});
+        let scope = writing::images::Scope::with_history(store.connection(), &q, &[]);
+        let mut unused = |_: &Path| panic!("unnecessary image access");
+        let selected = grading_selection(&store, &row, &q, false, &scope, &mut unused).unwrap();
+        assert_eq!(selected, [q["image_catalog"][2].clone()]);
+        assert_eq!(items(&q["image_catalog"]).len(), 3);
+        q["reading"]["writing"] = true.into();
+        let scope = writing::images::Scope::with_history(store.connection(), &q, &[]);
+        assert!(grading_selection(&store, &row, &q, false, &scope, &mut unused).unwrap().is_empty());
+    }
+}
+
+fn grading_selection(
+    store: &Store,
+    row: &Value,
+    q: &Value,
+    pending: bool,
+    scope: &writing::images::Scope,
+    ink: &mut impl FnMut(&Path) -> Option<bool>,
+) -> WorkResult<Vec<Value>> {
+    if !items(&q["image_catalog"]).iter().any(|p| !scope.protects(p)) {
+        return Ok(Vec::new());
+    }
+    // marking_check can reselect a page. Apply the disclosure check last,
+    // keeping the complete catalogue for local OCR and official writing.
+    let mut photos = marking::grading_photos(store, row, q, pending, ink)?;
+    photos.retain(|page| !scope.protects(page));
+    Ok(photos)
+}
+
 fn grade(
     store: &Store,
     st: &Settings,
@@ -114,7 +157,11 @@ fn grade(
             ack(store, row)?;
         }
     }
-    let photos = marking::grading_photos(store, row, q, pending, &mut ink)?;
+    if pending {
+        q["_writing_pending"] = true.into();
+    }
+    let scope = writing::images::Scope::with_history(db, q, &[]);
+    let photos = grading_selection(store, row, q, pending, &scope, &mut ink)?;
     if truthy(&st.values["u2_enabled"]) && !photos.is_empty() {
         let mut input = q.clone();
         input["image_catalog"] = photos.into();
@@ -470,6 +517,7 @@ pub fn model_job(
         let tx = store.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(live) = rows(&tx, "SELECT * FROM questions WHERE id=? AND status='ANSWERING' AND updated_at IS ?",
             params![id,row["updated_at"].as_f64()])?.pop() else { return Ok(()) };
+        tx.execute("DELETE FROM kv WHERE key=?", [format!("writing_progress:{id}")])?;
         if overlap::skip_publication(&tx, &live)? {
             tx.commit()?;
             return Ok(());

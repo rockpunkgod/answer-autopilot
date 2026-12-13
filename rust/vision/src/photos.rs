@@ -5,6 +5,17 @@ use std::path::{Path, PathBuf};
 
 pub type PhotoResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+#[cfg(any(feature = "ocr", test))]
+pub(crate) type PhotoDigest = sha2::digest::Output<sha2::Sha256>;
+
+/// Pair the cache key with the exact bytes to decode on a miss.
+#[cfg(any(feature = "ocr", test))]
+pub(crate) fn snapshot(path: &Path) -> io::Result<(PhotoDigest, Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path)?;
+    Ok((Sha256::digest(&bytes), bytes))
+}
+
 /// Cache directories may be junctions to another volume. Stage and publish in
 /// the same resolved directory. Keep the logical path in the caller's records.
 pub fn stage_beside(target: &Path) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {

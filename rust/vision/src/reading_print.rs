@@ -10,9 +10,8 @@ use regex::Regex;
 use serde_json::Value;
 use std::{
     collections::{HashSet, VecDeque},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{LazyLock, Mutex},
-    time::SystemTime,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -311,22 +310,18 @@ fn read(ocr: &mut PageOcr, page: &RgbImage) -> PhotoResult<Vec<String>> {
 }
 
 fn lines(ocr: &mut PageOcr, path: &Path, original: &str) -> PhotoResult<Vec<String>> {
-    type Key = (PathBuf, u64, SystemTime, String);
+    type Key = (photos::PhotoDigest, String);
     static CACHE: LazyLock<Mutex<VecDeque<(Key, Vec<String>)>>> = LazyLock::new(Mutex::default);
-    let meta = std::fs::metadata(path)?;
-    let id = (
-        path.to_owned(),
-        meta.len(),
-        meta.modified()?,
-        original.chars().take(4000).collect(),
-    );
+    let (digest, bytes) = photos::snapshot(path)?;
+    let id: Key = (digest, original.chars().take(4000).collect());
     if let Ok(cache) = CACHE.lock()
         && let Some((_, lines)) = cache.iter().rev().find(|(k, _)| *k == id)
     {
         return Ok(lines.clone());
     }
-    let page = photos::load(path)?;
-    let baseline = key(&id.3);
+    let page = photos::decode(&bytes)?;
+    drop(bytes);
+    let baseline = key(&id.1);
     let mut lines = read(ocr, &page)?;
     let upright = lines
         .iter()

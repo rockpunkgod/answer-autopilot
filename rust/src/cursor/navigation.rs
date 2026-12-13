@@ -484,14 +484,26 @@ impl NativeNavigation {
         g: &str,
         delivery: bool,
     ) -> Result<(Screen, BottomEvidence)> {
-        self.find_latest(d, g, delivery, false)
+        self.find_latest(d, g, delivery, false, None)?
+            .ok_or_else(|| viewport("未完成窗口定位"))
     }
     pub(crate) fn latest_for_read(
         &mut self,
         d: &mut DesktopWindow,
         g: &str,
     ) -> Result<(Screen, BottomEvidence)> {
-        self.find_latest(d, g, false, true)
+        self.find_latest(d, g, false, true, None)?
+            .ok_or_else(|| viewport("未完成窗口定位"))
+    }
+    /// Only the first intake page can give up its turn. Restore, context
+    /// lookup and delivery readback retain exclusive use of the window.
+    pub(super) fn begin_read(
+        &mut self,
+        d: &mut DesktopWindow,
+        g: &str,
+        due: &mut dyn FnMut() -> Result<bool>,
+    ) -> Result<Option<(Screen, BottomEvidence)>> {
+        self.find_latest(d, g, false, true, Some(due))
     }
     fn find_latest(
         &mut self,
@@ -499,7 +511,8 @@ impl NativeNavigation {
         g: &str,
         delivery: bool,
         intake: bool,
-    ) -> Result<(Screen, BottomEvidence)> {
+        mut due: Option<&mut dyn FnMut() -> Result<bool>>,
+    ) -> Result<Option<(Screen, BottomEvidence)>> {
         let mut f = self.capture(d, g)?;
         let inspect_reactions = intake && self.read_cursor_mode == "shadow";
         let mut repainted = intake.then_some(false);
@@ -524,7 +537,7 @@ impl NativeNavigation {
                         && self.continuous(d, &mut f, &mut next, false)?;
                 if !stable && inspect_reactions && sent && same_window
                     && f.layout.chat == next.layout.chat && f.layout.composer == next.layout.composer
-                    && let Some(changes) = reactions::motion(&f.bitmap, &next.bitmap, f.layout.chat)
+                    && let Some(changes) = reactions::candidate(&f.bitmap, &next.bitmap, f.layout.chat)
                     && f.parse_plain(d).is_ok() && next.parse_plain(d).is_ok()
                     && let (Some(a), Some(b)) = (&f.plain, &next.plain)
                     && let Some(pair) = reactions::verified_motion(changes, &f.bitmap, &next.bitmap, a, b)
@@ -538,6 +551,9 @@ impl NativeNavigation {
                 }
                 if stable && sent || timeouts >= 2 {
                     break;
+                }
+                if yield_initial_read(stable, sent, rounds, &mut due)? {
+                    return Ok(None);
                 }
             }
             let (mut jump, mut gap) = (false, None);
@@ -562,7 +578,7 @@ impl NativeNavigation {
                 return Err(viewport("发送回读未确认最新位置，稍后重查"));
             }
             if ev.confirmed || !active {
-                return Ok((f, ev));
+                return Ok(Some((f, ev)));
             }
             last_evidence = Some(ev);
         }
@@ -730,6 +746,20 @@ fn measured_motion(old: &Screen, new: &Screen) -> bool {
             .is_some_and(|shift| shift > 0)
 }
 
+fn yield_initial_read(
+    stable: bool,
+    sent: bool,
+    rounds: usize,
+    due: &mut Option<&mut dyn FnMut() -> Result<bool>>,
+) -> Result<bool> {
+    if !stable && sent && (2..25).contains(&rounds)
+        && let Some(ready) = due
+    {
+        return ready();
+    }
+    Ok(false)
+}
+
 fn require_wheel(required: bool, sent: bool) -> Result<()> {
     if required && !sent {
         return Err(viewport("CHAT_SCROLL_UNAVAILABLE"));
@@ -745,6 +775,43 @@ pub struct BottomEvidence {
     pub gap: Option<i32>,
     pub rounds: usize,
 }
+impl BottomEvidence {
+    /// The plain screen omits cache-only images. For intake, measure the
+    /// same stable frame again if the parser recovered its last full photo.
+    pub(super) fn with_intake_photo(
+        mut self,
+        mode: &str,
+        parsed: &ParsedChat,
+        layout: &Layout,
+    ) -> Self {
+        if mode != "shadow"
+            || self.confirmed
+            || !self.stable
+            || self.jump
+            || parsed.jump
+            || self.gap.is_some_and(|n| n <= 60)
+        {
+            return self;
+        }
+        let Some(last) = parsed.messages.last() else {
+            return self;
+        };
+        if last.side == "left"
+            && last.kind == "image"
+            && !last.cut
+            && !last.sender_cut
+            && !last.sender.is_empty()
+            && last.extra["_cached_photo"] == true
+            && last.bounds[3] - last.bounds[1] >= 59
+            && let Some(gap @ 10..=60) = parsed.bottom_gap(layout.composer.top, scale(layout))
+        {
+            self.gap = Some(gap);
+            self.confirmed = true;
+        }
+        self
+    }
+}
+
 impl ParsedChat {
     fn bottom_gap(&self, composer: i32, unit: f64) -> Option<i32> {
         self.messages

@@ -525,7 +525,7 @@ const FIELDS = [
     ['youdao_erase_enabled', '搜题未确认时去手写', 'boolean', '作业帮未找到同题时，将原图交有道去手写并识别干净题面。需启用图片搜题并配置有道应用。原图和学生笔迹仍保留。'],
     ['keyword_search_enabled', '关键词补找原卷（试用）', 'boolean', '作业帮未确认时，用卷名或同图两份识别都读到的英文短语查公开试卷。原卷库选“补充原卷”时先查本地。只采用和本图逐字相符的原文。'],
     ['youdao_timeout_seconds', '去手写等待（秒）', 'number', '外部服务失败时继续使用原图；相同图片复用已保存结果。'],
-    ['print_reader', '印刷文字来源', 'printreader', '有道按张计费。阅读原卷协查复用 U2 已读题号，由本机核对原文、题干和选项，核实后可省一次有道。其余题面按有道路线处理。'],
+    ['print_reader', '印刷文字来源', 'printreader', '联合模式先用本机分离彩笔并核对印刷文字，证据不足时按开关使用有道。有道按张计费。仅本地模式不用有道。批改识别另由 U2 开关控制。'],
   ]],
   ['识别', [
     ['self_display_name', '当前答疑账号的企业微信显示名', 'text', '填写引用消息中显示的完整名字，用于确认回执来自当前账号。留空后，回执不能作为本账号发过消息的依据。'],
@@ -551,7 +551,7 @@ pages.settings = {
       if (key === 'min_chat_width' || key === 'min_chat_height') hint += s.chat_size_hint || '';
       let control;
       if (type === 'cursor') control = `<select class="select" data-key="${key}">${[['legacy','原算法'],['shadow','原算法＋并跑报告'],['active','多证据定位']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
-      else if (type === 'printreader') control = `<select class="select" data-key="${key}">${[['youdao','有道去手写'],['joint','U2 + 本机核对阅读原卷（试用）'],['assisted','有道 + 本机补查'],['local','本机视觉模型']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
+      else if (type === 'printreader') control = `<select class="select" data-key="${key}">${[['youdao','有道去手写'],['joint','本机分色优先，必要时有道补读'],['assisted','有道 + 本机补查'],['local','仅本机分色和 OCR']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'bank') control = `<select class="select" data-key="${key}">${[['off','关闭'],['shadow','并跑记录'],['supplement','补充原卷']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'level') control = `<select class="select" data-key="${key}">${[['WARN','警告和报错'],['ERROR','只发报错']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'boolean') control = `<label class="switch"><input type="checkbox" data-key="${key}" ${s[key] ? 'checked' : ''}><span></span></label>`;

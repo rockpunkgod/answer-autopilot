@@ -59,6 +59,7 @@ fn system_user(system: &str, user: Value) -> Vec<Value> {
         json!({"role":"user","content":user}),
     ]
 }
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub model: &'a str,
     pub json: bool,
@@ -69,6 +70,8 @@ pub struct Request<'a> {
 }
 pub trait Transport {
     fn complete(&mut self, request: Request<'_>, messages: &[Value]) -> Result<String, String>;
+    /// Called after a whole writing unit has been checked, including genre retries.
+    fn writing_checked(&mut self, _accepted: bool) {}
 }
 pub struct Hosted<'a> {
     pub settings: &'a Settings,

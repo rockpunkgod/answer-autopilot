@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 pub(super) const GAP: &str = "补读未读数时两屏之间未能连上，保留读位并缩小步幅重试";
 pub(super) const UNCONFIRMED: &str = "最新位置未确认，保留已读位置";
 pub(super) const RELOCATING: &str = "正在重新定位已读消息";
+const SHORT_PHOTOS: &str = "图片批次未覆盖未读数，保留原读位重读";
 
 pub(super) fn search_key(group: &str) -> String {
     format!("anchor_retries:{group}")
@@ -85,6 +86,9 @@ fn retry_unconfirmed<T>(
             reason = MIXED;
         }
         next["mixed"] = batch;
+    } else if let Some(photos) = waiting.get("short_photos") {
+        // An intervening unconfirmed frame neither spends nor resets a photo retry.
+        next["short_photos"] = photos.clone();
     }
     put(db, &unconfirmed_key(g), &next)?;
     Err(Error::Viewport(reason.into()))
@@ -119,7 +123,7 @@ pub struct Request<'a> {
 // After an initial gap, start small. Repeated retries at the same notch
 // can cut the same bubble indefinitely. Change only the sampling positions.
 pub(super) fn unread_step(db: &Connection, group: &str, previous: &Value) -> Result<i32> {
-    if previous != GAP {
+    if previous != GAP && previous != SHORT_PHOTOS {
         return Ok(5);
     }
     let count = ledger::kv(db, &format!("viewport_retries:{group}"))?
@@ -377,6 +381,28 @@ fn checked_reread(db: &Connection, r: &Request<'_>, saved: &Value) -> Result<Opt
     Ok(None)
 }
 
+fn incoming_photo(m: &Bubble) -> bool {
+    m.side == "left" && m.kind == "image"
+}
+
+// A badge can outlive a withdrawal or be counted twice. Retry the same durable
+// boundary twice, then accept only its connected suffix, never a badge-sized
+// slice of older history. Successful reads clear this key in record_read.
+fn retry_short_photos(db: &Connection, r: &Request<'_>, last: i64, retries: u64) -> Result<()> {
+    if retries >= 2 {
+        return Ok(());
+    }
+    put(
+        db,
+        &unconfirmed_key(r.group),
+        &json!({
+            "last": r.epoch,
+            "short_photos": {"last_id": last, "expected": r.expected, "reads": retries + 1},
+        }),
+    )?;
+    Err(Error::Viewport(SHORT_PHOTOS.into()))
+}
+
 fn select_view(
     db: &mut Connection,
     r: &Request<'_>,
@@ -474,6 +500,23 @@ fn select_view(
         .as_f64()
         .unwrap_or_default();
     let initialized = truthy(&r.group_state["initialized"]);
+    let expired = |seen: &str| {
+        hours > 0.
+            && ledger::event_timestamp(seen).is_some_and(|t| r.epoch - t > hours * 3600.)
+    };
+    let stale = tail.first().is_some_and(|m| expired(s(m, "seen_at")));
+    let boundary_expired = if active {
+        expired(s(&state, "saved_at"))
+    } else {
+        stale
+    };
+    let check_batch = initialized && last > 0 && r.expected >= 2 && !boundary_expired;
+    let photos = &waiting["short_photos"];
+    let photo_retries = if photos["last_id"] == last && photos["expected"] == r.expected {
+        photos["reads"].as_u64().unwrap_or(0)
+    } else {
+        0
+    };
     // A failed window capture has not searched any pages. Only real misses
     // at this saved read position advance the 15/30/configured page ladder.
     let fail = if r.group_state["error_count"].as_u64().unwrap_or(0) > 0 {
@@ -548,19 +591,33 @@ fn select_view(
             )?;
             times.push(page.at.clone());
             let older = page.rows;
-            if r.expected > 0 && !gap && sequence::counted(&unread_pool) < r.expected {
+            // A permissive history join can concatenate disconnected pages or
+            // collapse two copies of one photo. Check the path to the anchor
+            // even if the latest page already satisfied the badge.
+            let verify = check_batch
+                && (photo_retries > 0 || older.iter().chain(&all).any(incoming_photo));
+            let filling = r.expected > 0 && sequence::counted(&unread_pool) < r.expected;
+            let mut connected_count = None;
+            if !gap && (filling || verify) {
+                let pool = if filling { &unread_pool } else { &all };
                 if let Some(joined) =
-                    sequence::fresh_join(older.clone(), &last_page, &unread_pool, page.shift)
+                    sequence::fresh_join(older.clone(), &last_page, pool, page.shift)
                 {
-                    unread_pool = joined
+                    if verify {
+                        connected_count = Some(sequence::counted(&joined));
+                    }
+                    if filling {
+                        unread_pool = joined;
+                    }
                 } else {
-                    gap = true
+                    gap = true;
                 }
             }
             let prev_len = all.len();
             all = sequence::join(older.clone(), &all, page.shift);
-            if all.len() == prev_len + older.len()
-                && sequence::shared_slot(&older, &last_page, page.shift)
+            if verify && connected_count != Some(sequence::counted(&all))
+                || all.len() == prev_len + older.len()
+                    && sequence::shared_slot(&older, &last_page, page.shift)
             {
                 h.restore()?;
                 return Err(Error::Viewport(GAP.into()));
@@ -627,15 +684,7 @@ fn select_view(
             h.restore()?;
             return Ok((fresh(db, r, h, false, &[], None)?, true));
         }
-        let old_first = !active
-            && (date
-                || anchor.is_none()
-                    && pages == 0
-                    && hours > 0.
-                    && tail
-                        .first()
-                        .and_then(|v| ledger::event_timestamp(s(v, "seen_at")))
-                        .is_some_and(|seen| r.epoch - seen > hours * 3600.));
+        let old_first = !active && (date || anchor.is_none() && pages == 0 && stale);
         if mode != "legacy" && !reported && pages <= 15 {
             decision = locator::locate(
                 &observations(&all, &times, r.at),
@@ -789,6 +838,20 @@ fn select_view(
             return Ok((rows, true));
         }
         if let Some(i) = anchor {
+            h.restore()?;
+            // Include the anchor itself when the only visible photo is
+            // already read. Never move that boundary backwards to fill a badge.
+            if check_batch
+                && (photo_retries > 0 || all[i..].iter().any(incoming_photo))
+                && sequence::counted(&all[i + 1..]) < r.expected
+                && !overdue
+            {
+                let legacy_stable = mode == "legacy" && r.bottom.stable && !r.bottom.jump;
+                if !evidence && !legacy_stable {
+                    return unconfirmed(db, g, waiting, r.epoch, searched);
+                }
+                retry_short_photos(db, r, last, photo_retries)?;
+            }
             if pages > 0 || active {
                 notice(
                     db,
@@ -807,7 +870,6 @@ fn select_view(
                     ),
                 )?
             }
-            h.restore()?;
             changes.recalled.append(&mut candidate_changes.recalled);
             changes.reloaded.append(&mut candidate_changes.reloaded);
             return Ok((all.split_off(i + 1), false));
@@ -886,4 +948,289 @@ fn select_view(
     Err(Error::Navigation(format!(
         "{RELOCATING}（已查找 {pages} 页），保留原读取位置并自动重试"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    const GROUP: &str = "合成读位群";
+    const AT: &str = "2026-01-15T12:00:00+09:00";
+    const SEEN: &str = "2026-01-15T11:59:00+09:00";
+    const MODES: [&str; 3] = ["shadow", "active", "legacy"];
+
+    #[derive(Default)]
+    struct Pages {
+        older: Option<Older>,
+        calls: usize,
+        restores: usize,
+    }
+
+    impl History for Pages {
+        fn next(&mut self) -> Result<Option<Older>> {
+            self.calls += 1;
+            Ok(self.older.take())
+        }
+        fn restore(&mut self) -> Result<()> {
+            self.restores += 1;
+            Ok(())
+        }
+        fn clip(&mut self) -> Result<Option<RgbImage>> {
+            Ok(None)
+        }
+        fn cases(&mut self) -> Option<&mut CaseRecorder> {
+            None
+        }
+    }
+
+    fn message(side: &'static str, text: &str) -> ChatMessage {
+        ChatMessage {
+            side,
+            sender: if side == "left" { "合成甲" } else { "" }.into(),
+            kind: "text",
+            text: text.into(),
+            bounds: [20, 0, 156, 32],
+            thumb: None,
+            fingerprint: fingerprint::text_key(text),
+            cut: false,
+            sender_cut: false,
+            extra: json!({}),
+        }
+    }
+
+    fn photo(id: u8) -> ChatMessage {
+        ChatMessage {
+            kind: "image",
+            fingerprint: format!("{id:04b}").repeat(64),
+            bounds: [20, 0, 156, if id == 8 { 301 } else { 32 }],
+            ..message("left", "")
+        }
+    }
+
+    fn page(mut messages: Vec<ChatMessage>, index: usize) -> Vec<Bubble> {
+        for (i, m) in messages.iter_mut().enumerate() {
+            m.bounds[1] = 10 + 40 * i as i32;
+            m.bounds[3] += m.bounds[1];
+        }
+        wrap(messages, index)
+    }
+
+    // Six already-read photos would make a naive count of the entire view
+    // reach eight as soon as just the first two new photos appear.
+    fn through(n: u8) -> Vec<ChatMessage> {
+        let mut rows: Vec<_> = (9..=14).map(photo).collect();
+        rows.push(message("right", "This unique synthetic reply marks the previous read position."));
+        rows.extend((1..=n).map(photo));
+        rows
+    }
+
+    struct ReaderCase {
+        store: Store,
+        st: Settings,
+        saved: Value,
+        history: Pages,
+        signature: &'static str,
+        bottom: BottomEvidence,
+        time: f64,
+    }
+
+    impl ReaderCase {
+        fn new(mode: &str, seen: &str) -> Self {
+            let mut st = Settings {
+                home: Default::default(),
+                values: serde_json::from_str(include_str!("../../settings_defaults.json")).unwrap(),
+            };
+            st.values.insert("read_cursor_mode".into(), json!(mode));
+            st.values.insert("resync_after_hours".into(), json!(3));
+            let mut store = Store::open(Path::new(":memory:")).unwrap();
+            let db = store.connection_mut();
+            db.execute("INSERT INTO groups(name,enabled,initialized) VALUES(?,1,1)", [GROUP])
+                .unwrap();
+            let old = page(through(0), 0);
+            for m in &old {
+                db.execute(
+                    "INSERT INTO messages(group_name,side,sender,kind,fingerprint,text,role,seen_at)
+                     VALUES(?,?,?,?,?,?,?,?)",
+                    params![GROUP, m.side, m.sender, m.kind, m.fingerprint, m.text,
+                        if m.side == "left" { "student" } else { "teacher" }, seen],
+                )
+                .unwrap();
+            }
+            reader_data::save_boundary(db, GROUP, &sequence::records(&old), seen, "old", false)
+                .unwrap();
+            let saved = ledger::kv(db, &format!("read_boundary:{GROUP}")).unwrap().unwrap();
+            Self {
+                store,
+                st,
+                saved,
+                history: Pages::default(),
+                signature: "changed",
+                bottom: BottomEvidence {
+                    confirmed: true,
+                    stable: true,
+                    jump: false,
+                    gap: Some(33),
+                    rounds: 1,
+                },
+                time: ledger::event_timestamp(AT).unwrap(),
+            }
+        }
+
+        fn read(&mut self, latest: &[Bubble], expected: usize) -> Result<Vec<Bubble>> {
+            let db = self.store.connection_mut();
+            let group = rows(db, "SELECT * FROM groups WHERE name=?", [GROUP])?.pop().unwrap();
+            let request = Request {
+                st: &self.st,
+                group: GROUP,
+                latest,
+                at: AT,
+                epoch: self.time,
+                expected,
+                signature: self.signature,
+                bottom: self.bottom,
+                saved: &self.saved,
+                previous: 0,
+                group_state: &group,
+            };
+            let mut changes = read_anchor::Changes::default();
+            let result = view(db, &request, &mut self.history, &mut changes);
+            record_read(db, GROUP, result.as_ref().err(), self.time, AT)?;
+            self.time += 10.;
+            assert!(changes.recalled.is_empty() && changes.reloaded.is_empty());
+            assert!(changes.confirmed_unread.is_none());
+            let saved = ledger::kv(db, &format!("read_boundary:{GROUP}"))?.unwrap_or(Value::Null);
+            assert_eq!(saved, self.saved);
+            let (new, first) = result?;
+            assert!(!first);
+            Ok(new)
+        }
+
+        fn retry(&mut self, latest: &[Bubble], expected: usize, reason: &str) {
+            let error = self.read(latest, expected).err().expect("expected a retained boundary");
+            assert!(matches!(&error, Error::Viewport(s) if s == reason), "{error}");
+        }
+    }
+
+    fn assert_photos(rows: &[Bubble], n: u8) {
+        assert_eq!(rows.len(), usize::from(n));
+        for (id, m) in (1..=n).zip(rows) {
+            assert!(incoming_photo(m) && m.text.is_empty());
+            assert_eq!(m.fingerprint, photo(id).fingerprint);
+        }
+    }
+
+    #[test]
+    fn fs_read_138_photo_suffix() {
+        for mode in MODES {
+            let mut case = ReaderCase::new(mode, SEEN);
+            case.retry(&page(through(2), 0), 8, SHORT_PHOTOS);
+            let step = unread_step(case.store.connection(), GROUP, &json!(SHORT_PHOTOS)).unwrap();
+            assert_eq!(step, 1);
+            // A transient repaint can omit every new photo.
+            case.retry(&page(through(0), 0), 8, SHORT_PHOTOS);
+            let recovered = case.read(&page(through(8), 0), 8).unwrap();
+            assert_photos(&recovered, 8);
+            assert_eq!(case.history.calls, 0);
+            let pending = ledger::kv(case.store.connection(), &unconfirmed_key(GROUP)).unwrap();
+            assert!(pending.is_none());
+
+            // An open chat may gain photos without another badge. Exercise
+            // the durable matcher without a cached on-screen boundary.
+            let mut appended = ReaderCase::new(mode, SEEN);
+            appended.saved = Value::Null;
+            appended.store.connection().execute(
+                "DELETE FROM kv WHERE key=?", [format!("read_boundary:{GROUP}")],
+            ).unwrap();
+            assert_photos(&appended.read(&page(through(8), 0), 2).unwrap(), 8);
+        }
+    }
+
+    #[test]
+    fn fs_read_139_photo_gap() {
+        for mode in MODES {
+            let mut case = ReaderCase::new(mode, SEEN);
+            let latest = page(vec![photo(7), photo(8)], 0);
+            for expected in [8, 2] {
+                case.history.older = Some(Older {
+                    rows: page(through(6), 1),
+                    shift: None,
+                    at: AT.into(),
+                });
+                case.retry(&latest, expected, GAP);
+            }
+            // The same photo at two disjoint measured slots is not an overlap.
+            let older = page(through(7), 1);
+            let delta = older.last().unwrap().bounds[1] - latest[0].bounds[1];
+            for shift in [delta + 40, delta] {
+                case.history.older = Some(Older {
+                    rows: older.clone(),
+                    shift: Some(shift),
+                    at: AT.into(),
+                });
+                if shift == delta {
+                    assert_photos(&case.read(&latest, 8).unwrap(), 8);
+                } else {
+                    case.retry(&latest, 8, GAP);
+                }
+            }
+            assert_eq!((case.history.calls, case.history.restores), (4, 4));
+        }
+    }
+
+    #[test]
+    fn fs_read_140_badge_surplus() {
+        let mut case = ReaderCase::new("shadow", SEEN);
+        let mut shown = through(2);
+        shown.extend([
+            message("center", "11:59"),
+            message("center", "你撤回了一条消息"),
+            message("center", "合成甲撤回了一条消息"),
+        ]);
+        let latest = page(shown, 0);
+        case.retry(&latest, 4, SHORT_PHOTOS);
+        case.retry(&latest, 5, SHORT_PHOTOS);
+        case.bottom.confirmed = false;
+        case.bottom.gap = Some(392);
+        case.retry(&latest, 5, UNCONFIRMED);
+        case.bottom.confirmed = true;
+        case.bottom.gap = Some(33);
+        case.signature = "repaint";
+        case.retry(&latest, 5, SHORT_PHOTOS);
+        let new = case.read(&latest, 5).unwrap();
+        assert_eq!(new.len(), 5);
+        assert_eq!(sequence::counted(&new), 3);
+        assert_photos(&new[..2], 2);
+        assert_eq!(case.history.calls, 0);
+        let mut exact = ReaderCase::new("shadow", SEEN);
+        assert_eq!(exact.read(&latest, 3).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn fs_read_141_expiry_and_same_screen() {
+        let latest = page(through(2), 0);
+        for mode in MODES {
+            let mut at_limit = ReaderCase::new(mode, "2026-01-15T09:00:00+09:00");
+            at_limit.retry(&latest, 8, SHORT_PHOTOS);
+            let mut expired = ReaderCase::new(mode, "2026-01-15T08:59:59+09:00");
+            assert_photos(&expired.read(&latest, 8).unwrap(), 2);
+            assert_eq!(expired.history.calls, 0);
+            let mut same = ReaderCase::new(mode, SEEN);
+            same.signature = "old";
+            let old = page(through(0), 0);
+            same.retry(&old, 8, SAME_BADGE);
+            assert!(same.read(&old, 8).unwrap().is_empty());
+            assert_eq!(same.history.calls, 0);
+        }
+        let mut unconfirmed = ReaderCase::new("shadow", SEEN);
+        unconfirmed.bottom.confirmed = false;
+        unconfirmed.bottom.gap = Some(392);
+        for _ in 0..3 {
+            unconfirmed.retry(&latest, 8, UNCONFIRMED);
+        }
+        assert_eq!(unconfirmed.history.calls, 0);
+        unconfirmed.bottom.confirmed = true;
+        unconfirmed.bottom.gap = Some(33);
+        unconfirmed.retry(&latest, 8, SHORT_PHOTOS);
+    }
 }

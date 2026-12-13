@@ -2,7 +2,7 @@
 //! per-ticket serialization, so starting a job must never reset other workers' tickets.
 use super::*;
 use crate::{
-    answer_flow::{self, Models, Review, prepare},
+    answer_flow::{self, Review, prepare},
     brain::{self, Hosted, Transport, model},
     group_routing,
     model_prompts::{AnswerPrompts, PlanningOrder},
@@ -17,6 +17,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+pub(super) mod writing_retry;
 
 struct NativeStages<'a, T> {
     settings: &'a Settings,
@@ -140,18 +142,6 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
                 &format!("原图搜题：{note}"),
             )?;
         }
-        let ask = model::u2_reader(st, self.usage.clone(), "_ask_figure");
-        let mut teacher = model::Teacher {
-            st,
-            ocr,
-            prompts: &mut self.prompts,
-            order: &self.order,
-            verified: self.sources.verified,
-            cloze: self.sources.cloze,
-            transport: &mut self.transport,
-            figure_reader: truthy(&st.values["u2_enabled"]).then_some(&ask),
-            log: self.log,
-        };
         if matches!(
             s(&q["context_plan"]["scope"]),
             "all_batch" | "remaining_batch"
@@ -160,7 +150,7 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
                 .iter()
                 .any(|p| !truthy(&p["matched_blank_hints"]))
         {
-            let mut plan = teacher.classify(q)?;
+            let mut plan = self.classify(ocr, q)?;
             if makeup::skip_if_complete(db, row, "ANSWERING", &plan)? {
                 return Ok(None);
             }
@@ -183,6 +173,31 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
                 q["context_plan"] = updated;
             }
         }
+        // Replanning may have introduced an essay. Build both the figure
+        // permissions and the writing checkpoint from the final plan.
+        let ask = model::u2_reader(st, self.usage.clone(), "_ask_figure");
+        // The figure reader also handles unnumbered full-page fallbacks.
+        // Never give that reader access to a protected catalogue.
+        let allow_figures = truthy(&st.values["u2_enabled"])
+            && !writing::images::Scope::with_history(db, q, &tasks).any();
+        let mut requests = writing_retry::WritingRetry::new(
+            &mut self.transport,
+            db,
+            id,
+            revision,
+            tasks.iter().filter(|t| truthy(&t["unit"])).take(2).count() == 2,
+        );
+        let mut teacher = model::Teacher {
+            st,
+            ocr,
+            prompts: &mut self.prompts,
+            order: &self.order,
+            verified: self.sources.verified,
+            cloze: self.sources.cloze,
+            transport: &mut requests,
+            figure_reader: allow_figures.then_some(&ask),
+            log: self.log,
+        };
         Ok(answer_flow::execute::run(
             &context,
             &mut teacher,

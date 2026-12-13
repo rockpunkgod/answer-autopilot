@@ -1,5 +1,6 @@
 //! Off-duty question archive, git and the local-workbench archive job.
 mod material;
+mod publish;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -120,9 +121,20 @@ fn page(repo: &Path, name: &str) -> Result<PathBuf, String> {
 }
 fn git(repo: &Path, args: &[&str], check: bool) -> Result<String, String> {
     let mut c = Command::new("git");
-    c.arg("-C")
-        .arg(repo)
-        .args(args)
+    c.arg("-C").arg(repo);
+    if args.first() == Some(&"commit") {
+        // Portable installations may have no global Git identity. Preserve any
+        // configured value and supply only the missing part to this child.
+        for (key, fallback) in [
+            ("user.name", "Answer Autopilot"),
+            ("user.email", "archive-bot@example.invalid"),
+        ] {
+            if git(repo, &["config", "--get", key], false)?.is_empty() {
+                c.arg("-c").arg(format!("{key}={fallback}"));
+            }
+        }
+    }
+    c.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -159,10 +171,18 @@ fn ensure(repo: &Path, remote: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn csv_table(repo: &Path, added: &[Vec<String>]) -> Result<Vec<Vec<String>>, String> {
+fn csv_table(
+    repo: &Path,
+    added: &[Vec<String>],
+    output: &Path,
+) -> Result<Vec<Vec<String>>, String> {
     let path = repo.join("pain-points.csv");
-    let mut bytes = fs::read(&path).unwrap_or_default();
-    let new = !path.exists();
+    let new = !path.try_exists().map_err(err)?;
+    let mut bytes = if new {
+        vec![]
+    } else {
+        fs::read(&path).map_err(err)?
+    };
     if new {
         bytes.extend_from_slice(&[0xef, 0xbb, 0xbf])
     }
@@ -200,15 +220,21 @@ fn csv_table(repo: &Path, added: &[Vec<String>]) -> Result<Vec<Vec<String>>, Str
         })
         .collect::<Result<_, _>>()
         .map_err(err)?;
-    atomic(&path, &bytes)?;
+    atomic(output, &bytes)?;
     Ok(records)
 }
-fn summarize(repo: &Path, items: &[Value], model: &mut Model<'_>) -> Result<(), String> {
+fn summarize(
+    repo: &Path,
+    items: &[Value],
+    model: &mut Model<'_>,
+    outputs: &mut publish::Outputs<'_>,
+    names: Option<&Regex>,
+) -> Result<(), String> {
     let mut occ = vec![];
     let mut links = BTreeMap::new();
     for it in items {
         let relative = s(it, "file");
-        let sc = read(&page(repo, relative)?.with_extension("json"));
+        let sc = read(&outputs.source(&page(repo, relative)?.with_extension("json"))?);
         for o in list(&sc, "occurrences") {
             let n = id(o);
             occ.push((
@@ -229,7 +255,7 @@ fn summarize(repo: &Path, items: &[Value], model: &mut Model<'_>) -> Result<(), 
         .map(|(i, k, p)| format!("#{i}（{k}）：{p}"))
         .collect::<Vec<_>>();
     let ids = occ.iter().map(|i| i.0).collect::<Vec<_>>();
-    if let Some(groups) = material::groups(
+    if let Some(mut groups) = material::groups(
         model,
         "archive_pain_summary",
         0,
@@ -237,13 +263,171 @@ fn summarize(repo: &Path, items: &[Value], model: &mut Model<'_>) -> Result<(), 
         &lines,
         &ids,
     ) {
+        for group in &mut groups {
+            redact(&mut group["pain"], names);
+        }
         write(
-            &repo.join("痛点汇总.md"),
+            &outputs.target(&repo.join("痛点汇总.md"))?,
             &render::summary(&groups, &links, occ.len()),
         )?;
     }
     Ok(())
 }
+
+// A pseudonym in the metadata is insufficient when the same display name
+// is still embedded in an @ mention inside the student's question or plan.
+static MENTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[@＠][^\s@＠,，。！!？?：:；;、<>（）()"\[\]\\]{1,48}"#).unwrap()
+});
+// Preserve ordinary course words such as 老师. Remove complete display
+// names, including ones copied into an OCR transcript without an @ sign.
+fn known_names(db: &Connection, cfg: &Settings) -> Result<Option<Regex>, String> {
+    if !truthy(&cfg.values["archive_anonymize"]) {
+        return Ok(None);
+    }
+    let students = rows(db, "SELECT DISTINCT student FROM questions", []).map_err(err)?;
+    let mut names: Vec<_> = cfg.values["staff_names"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    names.extend(students.iter().map(|r| s(r, "student")));
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    let mut parts = vec![
+        r"(?i:[\w.+-]+@[\w-]+\.[\w.-]+)".to_owned(),
+        r"1[3-9][0-9]{9}".to_owned(),
+    ];
+    for name in names.into_iter().map(str::trim) {
+        if matches!(
+            name,
+            "老师"
+                | "助教"
+                | "教师"
+                | "学生"
+                | "同学"
+                | "答疑"
+                | "英语"
+                | "英文"
+                | "班主任"
+                | "班长"
+                | "讲解"
+        ) || name.chars().count() < 2
+            || !name.chars().any(char::is_alphabetic)
+        {
+            continue;
+        }
+        let literal = regex::escape(name);
+        if name.is_ascii() {
+            if name.len() >= 3 {
+                parts.push(format!(r"(?-u:\b){literal}(?-u:\b)"));
+            }
+        } else {
+            parts.push(literal);
+        }
+    }
+    Regex::new(&parts.join("|"))
+        .map(Some)
+        .map_err(|_| "无法编译归档脱敏规则".into())
+}
+
+fn redact(value: &mut Value, names: Option<&Regex>) {
+    let Some(re) = names else { return };
+    match value {
+        Value::String(v) => {
+            if re.is_match(v) {
+                *v = re.replace_all(v, "某人").into_owned();
+            }
+            if v.contains(['@', '＠']) {
+                *v = MENTION
+                    .replace_all(v, |m: &regex::Captures<'_>| {
+                        if m[0].contains("老师") || m[0].contains("助教") {
+                            "＠老师"
+                        } else {
+                            "＠同学"
+                        }
+                    })
+                    .into_owned();
+            }
+        }
+        Value::Object(v) => v.values_mut().for_each(|v| redact(v, names)),
+        Value::Array(v) => v.iter_mut().for_each(|v| redact(v, names)),
+        _ => {}
+    }
+}
+fn anonymize_content(e: &mut Value, names: Option<&Regex>) {
+    for key in [
+        "asked",
+        "plan",
+        "summary",
+        "answer",
+        "wrong",
+        "original",
+        "problem_text",
+        "original_source",
+    ] {
+        if let Some(v) = e.get_mut(key) {
+            redact(v, names);
+        }
+    }
+}
+
+fn alias(cfg: &Settings, e: &Value) -> String {
+    if truthy(&cfg.values["archive_anonymize"]) {
+        format!(
+            "S{}",
+            &format!(
+                "{:x}",
+                Sha1::digest(format!("{}|{}", s(e, "group"), s(e, "student")).as_bytes())
+            )[..6]
+        )
+    } else {
+        s(e, "student").to_owned()
+    }
+}
+fn csv_row(
+    e: &Value,
+    date: String,
+    who: String,
+    pain: &Value,
+    relative: String,
+    count: usize,
+) -> Vec<String> {
+    let n = id(e);
+    vec![
+        date,
+        n.to_string(),
+        s(e, "group").into(),
+        who,
+        s(e, "kind").into(),
+        s(e, "targets").into(),
+        s(pain, "pain_point").into(),
+        strings(pain, "knowledge_points").join("、"),
+        strings(pain, "error_types").join("、"),
+        s(pain, "advice").into(),
+        relative,
+        count.to_string(),
+    ]
+}
+
+fn landing(repo: &Path) -> Result<String, String> {
+    let mut days = fs::read_dir(repo)
+        .map_err(err)?
+        .flatten()
+        .filter(|p| p.path().is_dir())
+        .map(|p| p.file_name().to_string_lossy().into_owned())
+        .filter(|v| DAY.is_match(v))
+        .collect::<Vec<_>>();
+    days.sort_by(|a, b| b.cmp(a));
+    Ok(format!(
+        "# 答疑题目档案\n\n- [痛点汇总（按次数）](痛点汇总.md)\n\n{}\n",
+        days.iter()
+            .map(|d| format!("- [{d}]({d}/README.md)"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
+}
+
 fn process(
     cfg: &Settings,
     db: &Connection,
@@ -253,11 +437,20 @@ fn process(
     retry_wait: impl FnOnce(),
 ) -> Result<Value, String> {
     let remote = cfg.values["archive_remote"].as_str().unwrap_or("").trim();
+    publish::validate_destination(cfg, db, repo)?;
     ensure(repo, remote)?;
-    let after = kv(db, "archive:last_id")
+    let mut after = kv(db, "archive:last_id")
         .map_err(err)?
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
         .unwrap_or(0);
+    publish::legacy(repo, db, cfg)?;
+    let (recovered, retried) = publish::finish(repo, db, &mut after)?;
+    // The operator may be retrying a previously audited batch. Keep that
+    // retry separate from new orders, including any paid summarization.
+    if manual && (recovered > 0 || publish::awaiting_sync(db)?) {
+        let result = json!({"count":recovered,"committed":retried,"pushed":false,"at":now()});
+        return sync_result(cfg, db, repo, manual, result, retry_wait);
+    }
     let index_file = repo.join("index.json");
     let mut index = read(&index_file);
     let mut items = list(&index, "items").to_vec();
@@ -276,173 +469,139 @@ fn process(
             );
         }
     }
-    let entries = collect(db, after, index_file.exists().then_some(&archived), 500)?;
+    let mut entries = collect(db, after, index_file.exists().then_some(&archived), 500)?;
+    let names = if entries.is_empty() { None } else { known_names(db, cfg)? };
+    for entry in &mut entries {
+        anonymize_content(entry, names.as_ref());
+    }
     put(
         db,
         "activity:archive",
         &json!({"what":format!("整理归档：{} 道新题",entries.len()),"group":null,"question_id":null,"since":Utc::now().timestamp_micros()as f64/1e6}),
     )?;
-    let mut additions = vec![];
-    for e in &entries {
-        let n = id(e);
-        let pain = material::pain(e, model);
-        let who = if truthy(&cfg.values["archive_anonymize"]) {
-            format!(
-                "S{}",
-                &format!(
-                    "{:x}",
-                    Sha1::digest(format!("{}|{}", s(e, "group"), s(e, "student")).as_bytes())
-                )[..6]
-            )
-        } else {
-            s(e, "student").to_owned()
-        };
-        let date = limit(or(s(e, "created_at"), &now()), 10);
-        if !DAY.is_match(&date) {
-            return Err("工单日期无法写入归档".into());
-        }
-        let key = material::problem_key(e);
-        let occurrence = json!({"id":n,"date":date,"group":e["group"],"who":who,"targets":e["targets"],"asked":e["asked"],"summary":e["summary"],"pain":pain});
-        let (position, relative, mut side, first) =
-            if let Some(index) = material::duplicate(&items, &key) {
-                let file = s(&items[index], "file").to_owned();
-                let path = page(repo, &file)?.with_extension("json");
-                if !path.is_file() {
-                    return Err(format!("归档索引缺少侧车文件：{file}"));
-                }
-                let mut side = read(&path);
-                let mut oc = list(&side, "occurrences").to_vec();
-                if !oc.iter().any(|o| id(o) == n) {
-                    oc.push(occurrence)
-                }
-                side["occurrences"] = json!(oc);
-                let first = if side["entry"].is_object() {
-                    side["entry"].clone()
+    let mut result =
+        json!({"count":entries.len()+recovered,"committed":retried,"pushed":false,"at":now()});
+    if !entries.is_empty() {
+        publish::can_extend(repo, db, cfg)?;
+        let mut outputs = publish::Outputs::new(repo)?;
+        let mut additions = vec![];
+        for e in &entries {
+            let n = id(e);
+            let mut pain = material::pain(e, model);
+            if truthy(&cfg.values["archive_anonymize"]) {
+                redact(&mut pain, names.as_ref());
+            }
+            let who = alias(cfg, e);
+            let date = limit(or(s(e, "created_at"), &now()), 10);
+            if !DAY.is_match(&date) {
+                return Err("工单日期无法写入归档".into());
+            }
+            let key = material::problem_key(e);
+            let occurrence = json!({"id":n,"date":date,"group":e["group"],"who":who,"targets":e["targets"],"asked":e["asked"],"summary":e["summary"],"pain":pain});
+            let (position, relative, mut side, first) =
+                if let Some(index) = material::duplicate(&items, &key) {
+                    let file = s(&items[index], "file").to_owned();
+                    let path = outputs.source(&page(repo, &file)?.with_extension("json"))?;
+                    if !path.is_file() {
+                        return Err(format!("归档索引缺少侧车文件：{file}"));
+                    }
+                    let mut side = read(&path);
+                    let mut oc = list(&side, "occurrences").to_vec();
+                    if !oc.iter().any(|o| id(o) == n) {
+                        oc.push(occurrence)
+                    }
+                    side["occurrences"] = json!(oc);
+                    let first = if side["entry"].is_object() {
+                        side["entry"].clone()
+                    } else {
+                        e.clone()
+                    };
+                    (index, file, side, first)
                 } else {
-                    e.clone()
-                };
-                (index, file, side, first)
-            } else {
-                let file = format!(
-                    "{date}/{}/q{n}-{}.md",
-                    safe(s(e, "group")),
-                    safe(s(e, "kind"))
-                );
-                let mut first = e.clone();
-            first.as_object_mut().unwrap().shift_remove("images");
-                let side = json!({"entry":first,"occurrences":[occurrence]});
-                items.push(json!({"key":key,"file":file,"first_id":n}));
-                (items.len() - 1, file, side, first)
-            };
-        if truthy(&cfg.values["archive_anonymize"]) {
-            // The local order ID preserves the link to the original student.
-            // Only this newly written/re-rendered page is changed.
-            let first_alias = side["occurrences"][0]["who"].clone();
-            side["entry"]["student"] = first_alias;
-        }
-        let file = page(repo, &relative)?;
-        let folder = file.parent().unwrap();
-        fs::create_dir_all(folder).map_err(err)?;
-        let mut links = vec![];
-        if truthy(&cfg.values["archive_include_images"]) {
-            for (i, p) in strings(e, "images").iter().map(Path::new).enumerate() {
-                if p.is_file() {
-                    let name = format!(
-                        "q{n}-{}.{}",
-                        i + 1,
-                        p.extension().and_then(|s| s.to_str()).unwrap_or("jpg")
+                    let file = format!(
+                        "{date}/{}/q{n}-{}.md",
+                        safe(s(e, "group")),
+                        safe(s(e, "kind"))
                     );
-                    fs::copy(p, folder.join(&name)).map_err(err)?;
-                    links.push(name);
+                    let mut first = e.clone();
+                    first.as_object_mut().unwrap().shift_remove("images");
+                    let side = json!({"entry":first,"occurrences":[occurrence]});
+                    items.push(json!({"key":key,"file":file,"first_id":n}));
+                    (items.len() - 1, file, side, first)
+                };
+            if truthy(&cfg.values["archive_anonymize"]) {
+                // The local order ID preserves the link to the original student.
+                // Only this newly written/re-rendered page is changed.
+                let first_alias = side["occurrences"][0]["who"].clone();
+                side["entry"]["student"] = first_alias;
+            }
+            let file = page(repo, &relative)?;
+            let folder = file.parent().unwrap();
+            let mut links = vec![];
+            if truthy(&cfg.values["archive_include_images"]) {
+                for (i, p) in strings(e, "images").iter().map(Path::new).enumerate() {
+                    if p.is_file() {
+                        let name = format!(
+                            "q{n}-{}.{}",
+                            i + 1,
+                            p.extension().and_then(|s| s.to_str()).unwrap_or("jpg")
+                        );
+                        fs::copy(p, outputs.target(&folder.join(&name))?).map_err(err)?;
+                        links.push(name);
+                    }
                 }
             }
+            side["merged"] = json!(material::merged(list(&side, "occurrences"), model, n));
+            redact(&mut side["merged"], names.as_ref());
+            let oc = list(&side, "occurrences");
+            let count = oc.len();
+            items[position]["count"] = json!(count);
+            let page_text = render::question(&first, &oc[0]["pain"], &who, &links, &side);
+            write_json(&outputs.target(&file.with_extension("json"))?, &side)?;
+            write(&outputs.target(&file)?, &page_text)?;
+            additions.push(csv_row(e, date, who, &pain, relative, count));
         }
-        side["merged"] = json!(material::merged(list(&side, "occurrences"), model, n));
-        let oc = list(&side, "occurrences");
-        let count = oc.len();
-        items[position]["count"] = json!(count);
-        let page_text = render::question(&first, &oc[0]["pain"], &who, &links, &side);
-        write_json(&file.with_extension("json"), &side)?;
-        write(&file, &page_text)?;
-        additions.push(vec![
-            date,
-            n.to_string(),
-            s(e, "group").into(),
-            who,
-            s(e, "kind").into(),
-            s(e, "targets").into(),
-            s(&pain, "pain_point").into(),
-            strings(&pain, "knowledge_points").join("、"),
-            strings(&pain, "error_types").join("、"),
-            s(&pain, "advice").into(),
-            relative,
-            count.to_string(),
-        ]);
-    }
-    index["items"] = json!(items);
-    write_json(&index_file, &index)?;
-    if !entries.is_empty() {
-        summarize(repo, &items, model)?;
-        let records = csv_table(repo, &additions)?;
+        index["items"] = json!(items);
+        write_json(&outputs.target(&index_file)?, &index)?;
+        if outputs.protected("痛点汇总.md") {
+            result["summary_preserved"] = json!(true);
+        } else {
+            summarize(repo, &items, model, &mut outputs, names.as_ref())?;
+        }
+        let records = csv_table(
+            repo,
+            &additions,
+            &outputs.target(&repo.join("pain-points.csv"))?,
+        )?;
         for date in additions.iter().map(|v| &v[0]).collect::<BTreeSet<_>>() {
             write(
-                &repo.join(date).join("README.md"),
+                &outputs.target(&repo.join(date).join("README.md"))?,
                 &render::day(date, &records),
             )?;
         }
-        let mut days = fs::read_dir(repo)
-            .map_err(err)?
-            .flatten()
-            .filter(|p| p.path().is_dir())
-            .map(|p| p.file_name().to_string_lossy().into_owned())
-            .filter(|v| DAY.is_match(v))
-            .collect::<Vec<_>>();
-        days.sort_by(|a, b| b.cmp(a));
-        write(
-            &repo.join("README.md"),
-            &format!(
-                "# 答疑题目档案\n\n- [痛点汇总（按次数）](痛点汇总.md)\n\n{}\n",
-                days.iter()
-                    .map(|d| format!("- [{d}]({d}/README.md)"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-        )?;
+        write(&outputs.target(&repo.join("README.md"))?, &landing(repo)?)?;
+        outputs.save(db, cfg, &entries.iter().map(id).collect::<Vec<_>>())?;
+        let (_, committed) = publish::finish(repo, db, &mut after)?;
+        result["committed"] = json!(retried || committed);
     }
-    let mut result = json!({"count":entries.len(),"committed":false,"pushed":false,"at":now()});
-    if !entries.is_empty() {
-        git(repo, &["add", "-A"], true)?;
-        if !git(repo, &["status", "--porcelain"], true)?.is_empty() {
-            git(
-                repo,
-                &[
-                    "commit",
-                    "-m",
-                    &format!(
-                        "答疑归档：{} 道题（#{}–#{}）",
-                        entries.len(),
-                        id(&entries[0]),
-                        id(entries.last().unwrap())
-                    ),
-                ],
-                true,
-            )?;
-            result["committed"] = json!(true);
-        }
-        put(
-            db,
-            "archive:last_id",
-            &json!(after.max(entries.iter().map(id).max().unwrap_or(after))),
-        )?;
-    }
-    // rev-list returns no count when there is no upstream, so a push is needed.
+    sync_result(cfg, db, repo, manual, result, retry_wait)
+}
+
+fn sync_result(
+    cfg: &Settings,
+    db: &Connection,
+    repo: &Path,
+    manual: bool,
+    mut result: Value,
+    retry_wait: impl FnOnce(),
+) -> Result<Value, String> {
+    let remote = cfg.values["archive_remote"].as_str().unwrap_or("").trim();
     if truthy(&cfg.values["archive_push"])
         && !remote.is_empty()
-        && (result["committed"] == true
-            || manual
-            || git(repo, &["rev-list", "--count", "@{u}..HEAD"], false)? != "0")
+        && let Some(target) =
+            publish::push_target(repo, db, cfg, result["committed"] == true || manual)?
     {
-        let push = || git(repo, &["push", "-u", "origin", "HEAD"], true);
+        let push = || publish::sync(repo, db, cfg, &target);
         match push().or_else(|_| {
             retry_wait();
             push()

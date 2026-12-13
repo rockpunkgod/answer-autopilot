@@ -3,11 +3,12 @@ use crate::intake_text::quoted_text;
 use crate::model_prompts::PlanningOrder;
 use regex::Regex;
 use serde_json::{Map, Value};
+#[cfg(not(feature = "native-ocr"))]
 use sha2::{Digest, Sha256};
+#[cfg(not(feature = "native-ocr"))]
+use std::{fs::File, io};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::File,
-    io,
     sync::LazyLock,
 };
 

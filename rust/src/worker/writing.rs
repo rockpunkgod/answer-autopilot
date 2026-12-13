@@ -1,3 +1,6 @@
+#[cfg(all(windows, feature = "native-ocr"))]
+pub(crate) mod images;
+
 use super::reading::WRITING;
 use super::{items, s, truthy};
 use regex::Regex;

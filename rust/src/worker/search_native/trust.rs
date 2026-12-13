@@ -39,7 +39,10 @@ fn photo_id(digest: &str) -> &str {
 
 fn eligible(v: &Value, config: &provider::ZybConfig) -> bool {
     let digest = text(v, "sha256");
-    !text(v, "text").is_empty()
+    // Older journals also contain writing prompts. A matching hash alone
+    // cannot authorize uploading one again for a health probe.
+    v["objective_original"] == true
+        && !text(v, "text").is_empty()
         && !digest.is_empty()
         && config
             .authorized_image_sha256
@@ -69,7 +72,8 @@ fn known_good_from_history(
         };
         for r in result["images"].as_array().into_iter().flatten() {
             let digest = text(r, "image_sha256");
-            if r["status"] != "MATCHED"
+            if r["objective_original"] != true
+                || r["status"] != "MATCHED"
                 || crate::config::truthy(&r["matched_on"])
                 || digest.is_empty()
                 || digest == exclude
@@ -93,7 +97,7 @@ fn known_good_from_history(
             for image in images {
                 let reference = json!({
                     "path":image["image_path"],"sha256":digest,"text":candidate["text"],
-                    "question":row["id"],"image":r["image"],"found_at":null
+                    "question":row["id"],"image":r["image"],"found_at":null,"objective_original":true
                 });
                 if eligible(&reference, config) {
                     return Ok(Some(reference));
@@ -321,7 +325,7 @@ mod tests {
             .save(&path)
             .unwrap();
         json!({"path":path,"sha256":journal::sha(fs::read(&path).unwrap()),
-               "text":printed(),"question":1,"image":1,"found_at":null})
+               "text":printed(),"question":1,"image":1,"found_at":null,"objective_original":true})
     }
 
     fn db() -> Connection {
@@ -341,6 +345,7 @@ mod tests {
                 id,
                 json!({"images":[{
                    "status":"MATCHED","image":1,"image_sha256":p["sha256"],
+                   "objective_original":p["objective_original"],
                    "matched_on":matched_on,
                    "matches":[{"candidate_id":"example"}],
                    "candidates":[{"hint_id":"example","text":p["text"]}]
@@ -369,6 +374,30 @@ mod tests {
         json!({"metadata":{"imageSha256":journal::sha(bytes),"protocolVersion":journal::PROTOCOL},
                "summary":{"matchCount":1},
                "decoded":{"mainPageInfo":[{"tidInfo":{"question":{"content":content}}}]}})
+    }
+
+    #[test]
+    fn fs_ticket_082_unscoped_historical_original_is_not_a_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db = db();
+        let cfg = config();
+        let mut old = image(home, "old.png", 71);
+        old.as_object_mut().unwrap().shift_remove("objective_original");
+        add_known(&db, &old, 1, None);
+        save(home, &json!({"reference":old})).unwrap();
+        let check = Recheck { home, db: &db, config: &cfg };
+        let result = check.check_with(
+            &|_, _| panic!("unscoped historical page was uploaded"),
+            || 1_600.,
+            || panic!(),
+            || false,
+        );
+        assert_eq!(result["verdict"], "unknown");
+        let safe = image(home, "objective.png", 53);
+        add_known(&db, &safe, 2, None);
+        let chosen = known_good_from_history(&db, &cfg, "").unwrap().unwrap();
+        assert_eq!(chosen["sha256"], safe["sha256"]);
     }
 
     #[test]

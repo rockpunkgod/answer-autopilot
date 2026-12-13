@@ -694,8 +694,9 @@ pub fn send_due(
             }
             Err(Error::Input(message)) if !answer && intent["phase"] != "submitting" => {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute("UPDATE questions SET ack_state='FAILED' WHERE id=?", [q])?;
-                tx.execute("DELETE FROM kv WHERE key=?", [key])?;
+                if !journal::fail_ack(&tx, q, &intent)? {
+                    return Ok(());
+                }
                 tx.commit()?;
                 event(
                     db,

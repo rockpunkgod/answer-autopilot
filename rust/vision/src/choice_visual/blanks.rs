@@ -1,12 +1,12 @@
 use super::*;
 use crate::paper;
-use std::{collections::VecDeque, sync::Mutex, time::SystemTime};
+use std::{collections::VecDeque, sync::Mutex};
 
 unsafe extern "C" {
     fn aa_choice_rules(rgb: *const u8, w: i32, h: i32, boxes: *mut i32, capacity: i32) -> i32;
 }
 static ALREADY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)_{2,}|\bGAP\b").unwrap());
-type Key = (PathBuf, u64, SystemTime, bool);
+type Key = (photos::PhotoDigest, bool);
 type Stems = BTreeMap<u32, String>;
 static CACHE: LazyLock<Mutex<VecDeque<(Key, Stems)>>> = LazyLock::new(Mutex::default);
 // Pillow's default 'GAP' ink rendered at each possible size for a 2200px page.
@@ -25,9 +25,12 @@ fn label(size: i32) -> (i32, &'static [u8]) {
     }
     unreachable!()
 }
-fn marked(ocr: &mut PageOcr, path: &Path, clear: bool) -> PhotoResult<Stems> {
-    let meta = path.metadata()?;
-    let k = (path.to_owned(), meta.len(), meta.modified()?, clear);
+fn marked(
+    ocr: &mut PageOcr,
+    k: Key,
+    bytes: &[u8],
+    source: &mut Option<RgbImage>,
+) -> PhotoResult<Stems> {
     if let Ok(mut cache) = CACHE.lock()
         && let Some(i) = cache.iter().position(|v| v.0 == k)
     {
@@ -36,8 +39,12 @@ fn marked(ocr: &mut PageOcr, path: &Path, clear: bool) -> PhotoResult<Stems> {
         cache.push_back(hit);
         return Ok(out);
     }
-    let source = upright(ocr, path)?;
-    let mut page = photos::thumbnail(&source, 2200);
+    let clear = k.1;
+    let source = match source {
+        Some(image) => image,
+        None => source.insert(ocr.upright(&photos::decode(bytes)?)?.1),
+    };
+    let mut page = photos::thumbnail(source, 2200);
     let w = page.width() as i32;
     let h = page.height() as i32;
     let n = unsafe { aa_choice_rules(page.as_ptr(), w, h, std::ptr::null_mut(), 0) };
@@ -133,8 +140,12 @@ pub fn read(
     if wanted.is_empty() {
         return Ok(vec![]);
     }
-    let path = Path::new(text(&photo["image_path"]));
-    let marked = marked(ocr, path, false)?;
+    let (digest, bytes) = photos::snapshot(Path::new(text(&photo["image_path"])))?;
+    // Both passes must see the same original. Only orient it on a cache miss.
+    let mut source = None;
+    let mut read_stems = |clear| marked(ocr, (digest, clear), &bytes, &mut source);
+    let marked = read_stems(false)?;
+    let mut cleared = None;
     let mut result = vec![];
     for &n in wanted {
         let Some(stem) = marked.get(&n) else { continue };
@@ -152,8 +163,11 @@ pub fn read(
             {
                 continue;
             }
-            let cleared = self::marked(ocr, path, true)?;
-            if key(cleared.get(&n).map(String::as_str).unwrap_or("")) != expected {
+            if cleared.is_none() {
+                cleared = Some(read_stems(true)?);
+            }
+            let stem = cleared.as_ref().and_then(|stems| stems.get(&n));
+            if key(stem.map(String::as_str).unwrap_or("")) != expected {
                 continue;
             }
         }

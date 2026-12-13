@@ -221,9 +221,9 @@ pub(super) fn view(
         ),
         node(
             "search",
-            "作业帮找原题 · 有道去手写",
+            "原题检索与印刷文字识别",
             "原题帮 DeepSeek 看清题面、作答后核对答案",
-            if !zyb_on && !youdao_on {
+            if !zyb_on && !matches!(cfg(s, "print_reader"), "local" | "joint") {
                 "off"
             } else if zyb_on && truthy(zyb) && !truthy(&zyb["ok"]) {
                 "warn"
@@ -246,7 +246,9 @@ pub(super) fn view(
                 },
                 format!(
                     "有道去手写：{}",
-                    if !youdao_on {
+                    if cfg(s, "print_reader") == "local" || !zyb_on {
+                        "当前模式不使用"
+                    } else if !youdao_on {
                         "已关闭"
                     } else if truthy(&youdao(&s.home)["youdao_configured"]) {
                         "已开启"
@@ -257,9 +259,9 @@ pub(super) fn view(
                 format!(
                     "印刷文字：{}",
                     match cfg(s, "print_reader") {
-                        "local" => "本机视觉模型（失败时用有道）",
+                        "local" => "本机分色和 OCR",
                         "assisted" => "有道保留题面，本机补查原卷",
-                        "joint" => "U2 + 本机核对阅读原卷，有道兜底",
+                        "joint" => "本机分色优先，必要时按设置使用有道",
                         _ => "有道去手写",
                     }
                 ),

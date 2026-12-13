@@ -220,6 +220,19 @@ impl Reader {
         g: &str,
         stop: &AtomicBool,
     ) -> Result<()> {
+        self.read_pass(db, d, nav, st, g, stop, false).map(drop)
+    }
+
+    fn read_pass(
+        &mut self,
+        db: &mut Connection,
+        d: &mut DesktopWindow,
+        nav: &mut NativeNavigation,
+        st: &Settings,
+        g: &str,
+        stop: &AtomicBool,
+        can_yield: bool,
+    ) -> Result<bool> {
         self.scheduling.animation = None;
         cancelled(stop)?;
         nav.chat_minimum = Some(st.min_chat_size());
@@ -227,7 +240,17 @@ impl Reader {
         let mut unread = select_unread(db, g, None, || nav.select_for_read(d, g))?;
         self.scheduling.current = g.into();
         let expected = unread["count"].as_u64().unwrap_or(0) as usize;
-        let (mut frame, bottom) = nav.latest_for_read(d, g)?;
+        let Some((mut frame, bottom)) = nav.begin_read(d, g, &mut || {
+            cancelled(stop)?;
+            Ok(can_yield
+                && expected == 0
+                && unread["above"].as_u64().unwrap_or(0) == 0
+                && schedule::delivery_due(db, st, g, epoch())?)
+        })? else {
+            // Selecting the group may already have consumed the visible
+            // badge. Keep its saved count, signature and read boundary.
+            return Ok(false);
+        };
         let sig = frame.signature();
         self.remember_observed_view(g, sig.clone());
         let mut scrolled = false;
@@ -255,6 +278,7 @@ impl Reader {
                 0
             };
             let observed = nav.messages(d, &frame, previous)?;
+            let bottom = bottom.with_intake_photo(&nav.read_cursor_mode, &observed, &frame.layout);
             let y = observed.chat;
             let edge = observed
                 .messages
@@ -439,7 +463,7 @@ impl Reader {
                     super::navigation::reactions::ReactionView::from_read(g, &frame);
             }
         }
-        Ok(())
+        Ok(true)
     }
     pub fn fill_context(
         &mut self,

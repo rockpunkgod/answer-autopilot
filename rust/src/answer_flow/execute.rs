@@ -47,6 +47,27 @@ fn writing_delivery(body: &str) -> (String, Vec<WritingBlock>) {
     (body, parts)
 }
 
+// Each writing unit must contribute its own deliverable. A separate
+// request for a clearer photo is handled at the end by reread::request.
+fn append_writing(
+    body: &str,
+    blocks: &mut Vec<WritingBlock>,
+    prefix: &str,
+    max: i64,
+) -> Result<(String, usize, usize)> {
+    let (clean, parts) = writing_delivery(body);
+    if clean.trim().is_empty() {
+        return Err("EMPTY_COMPLETION".into());
+    }
+    let start = segments::freeze_messages(blocks, prefix, max)?.len();
+    blocks.extend(parts);
+    let end = segments::freeze_messages(blocks, prefix, max)?.len();
+    if end <= start {
+        return Err("EMPTY_COMPLETION".into());
+    }
+    Ok((clean, start, end))
+}
+
 fn current(ctx: &Review) -> Result<bool> {
     ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM questions WHERE id=? AND updated_at IS ? AND status='ANSWERING')",
         params![ctx.row["id"].as_i64(),ctx.row["updated_at"].as_f64()], |r|r.get(0))
@@ -121,37 +142,36 @@ pub fn run<T: Transport>(
         if !current(ctx)? {
             return Ok(None);
         }
+        let has_unclear = draft.unclear.is_some();
+        let checked = !has_unclear && !truthy(&draft.check["review"]);
+        let mut deliverable = false;
         let body = draft.body;
         let summary = draft.summary;
         if let Some(reason) = draft.unclear {
             unclear.push(reason);
         }
         checks.push(draft.check);
-        if !body.is_empty() {
-            if is_writing(s(t, "type")) {
-                let start = segments::freeze_messages(&blocks, &prefix, max)?.len();
-                let (body, parts) = writing_delivery(&body);
-                if body.is_empty() {
-                    return Err("EMPTY_COMPLETION".into());
-                }
-                bodies.push(body);
-                blocks.extend(parts);
-                if truthy(&t["unit"]) {
-                    let end = segments::freeze_messages(&blocks, &prefix, max)?.len();
-                    if let Some(units) = q["context_plan"]["writing_units"].as_array_mut() {
-                        for u in units.iter_mut().filter(|u| {
-                            u["origin"] == t["unit"]["origin"] && u["unit"] == t["unit"]["unit"]
-                        }) {
-                            u["delivery_start"] = start.into();
-                            u["delivery_end"] = end.into();
-                        }
+        if is_writing(s(t, "type")) && (!has_unclear || !body.is_empty()) {
+            let (body, start, end) = append_writing(&body, &mut blocks, &prefix, max)?;
+            bodies.push(body);
+            if truthy(&t["unit"]) {
+                deliverable = true;
+                if let Some(units) = q["context_plan"]["writing_units"].as_array_mut() {
+                    for u in units.iter_mut().filter(|u| {
+                        u["origin"] == t["unit"]["origin"] && u["unit"] == t["unit"]["unit"]
+                    }) {
+                        u["delivery_start"] = start.into();
+                        u["delivery_end"] = end.into();
                     }
                 }
-            } else {
-                blocks.push((false, body.clone()));
-                bodies.push(body);
             }
+        } else if !body.is_empty() {
+            blocks.push((false, body.clone()));
+            bodies.push(body);
         }
+        // A model reply can become empty after the delivery cleanup, or
+        // fail to freeze. Do not reuse it until the whole unit is usable.
+        teacher.transport.writing_checked(checked && deliverable);
         if !summary.is_empty() {
             let label = s(t, "material");
             summaries.push(if total > 1 && !label.is_empty() && meaningful(&summary) {
@@ -231,6 +251,31 @@ fn meaningful(summary: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fs_ticket_086_each_essay_needs_a_visible_body_after_cleanup() {
+        let mut blocks = vec![];
+        let (_, first, end) = append_writing("开头很好。", &mut blocks, "＠同学 ", 500).unwrap();
+        assert_eq!((first, end), (0, 1));
+        for reply in ["【汇总】无", "  ", "印刷首句到 the gate 为止，手写从 Tom waved 开始。"] {
+            let body = segments::split_summary(reply).0;
+            assert_eq!(
+                append_writing(body, &mut blocks, "＠同学 ", 500).unwrap_err(),
+                "EMPTY_COMPLETION"
+            );
+            assert_eq!(blocks.len(), 1);
+        }
+        let (_, next, end) = append_writing(
+            "第二篇开头自然。\n【范文开始】Dear Pat,\nThank you.【范文结束】",
+            &mut blocks,
+            "＠同学 ",
+            500,
+        )
+        .unwrap();
+        assert_eq!((next, end), (1, 3));
+        let frozen = segments::freeze_messages(&blocks, "＠同学 ", 500).unwrap();
+        assert_eq!(frozen[2], "Dear Pat,\nThank you.");
+    }
 
     #[test]
     fn fs_delivery_010_plain_writing_feedback_uses_cleaned_body_and_preserves_sample() {

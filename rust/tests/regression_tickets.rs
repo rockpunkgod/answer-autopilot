@@ -1382,6 +1382,55 @@ fn fs_ticket_057_deadline_origin_by_creation_window() {
 }
 
 #[test]
+fn fs_ticket_087_same_student_waits_for_final_delivery_receipt() {
+    use answer_autopilot::worker::{self, Job::Model};
+
+    let (_dir, mut store, st, opens) = answer_window();
+    for (id, group, student, status) in [
+        (1, "测试", "甲", "ANSWERED"),
+        (2, "测试", "甲", "READY"),
+        (3, "测试", "乙", "READY"),
+        (4, "别群", "甲", "READY"),
+    ] {
+        store.connection().execute(
+            "INSERT INTO questions(id,group_name,student,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            params![id, group, student, status, opens.to_rfc3339(), opens.timestamp()],
+        ).unwrap();
+    }
+    for (active, waiting) in [(1, 2), (2, 1)] {
+        for status in ["ANSWERED", "SENDING"] {
+            store.connection().execute(
+                "UPDATE questions SET status=CASE WHEN id=? THEN ? ELSE 'READY' END WHERE id IN (1,2)",
+                params![active, status],
+            ).unwrap();
+            let jobs = worker::scheduled(&store, &st, opens, None).unwrap();
+            assert_eq!(jobs, [Model(3), Model(4)]);
+            assert!(!worker::start_model(&mut store, &st, waiting, opens).unwrap());
+        }
+    }
+    store
+        .connection()
+        .execute("UPDATE questions SET status='SENT' WHERE id=2", [])
+        .unwrap();
+    assert!(
+        worker::scheduled(&store, &st, opens, None)
+            .unwrap()
+            .contains(&Model(1))
+    );
+    // A job enqueued before the delivery began must recheck on dequeue.
+    store
+        .connection()
+        .execute("UPDATE questions SET status='SENDING' WHERE id=2", [])
+        .unwrap();
+    assert!(!worker::start_model(&mut store, &st, 1, opens).unwrap());
+    store
+        .connection()
+        .execute("UPDATE questions SET status='SENT' WHERE id=2", [])
+        .unwrap();
+    assert!(worker::start_model(&mut store, &st, 1, opens).unwrap());
+}
+
+#[test]
 fn fs_ticket_056_started_and_manually_reopened_tickets_finish_outside_window() {
     use answer_autopilot::worker::{self, Job::Model};
     use chrono::TimeDelta;
