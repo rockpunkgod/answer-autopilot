@@ -1461,6 +1461,121 @@ fn fs_infra_041_disconnected_phone_after_clock_rollback_holds_for_one_heartbeat_
 }
 
 #[test]
+fn fs_infra_075_performance_check_is_durable_and_restores_manual_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let mut app = Workbench::open(dir.path(), dir.path()).unwrap();
+    let rt = Runtime {
+        moment: DateTime::from_timestamp(10000, 0).unwrap(),
+        pid: 1,
+        started_at: "",
+        worker_alive: true,
+        worker_restarts: 0,
+        health: &Value::Null,
+    };
+    let act = |app: &mut Workbench, path: &str, body: Value| {
+        app.post(
+            path,
+            &body,
+            &json!({"id":"fixture","name":"device"}),
+            &rt,
+            &mut MockHost,
+        )
+        .map(|reply| serde_json::from_slice::<Value>(&reply.bytes).unwrap())
+    };
+    let route = "/api/performance-check";
+    assert!(act(&mut app, route, json!({})).is_err());
+    let mut last_id = Value::Null;
+    for was_paused in [false, true] {
+        store.put("paused", &json!(was_paused)).unwrap();
+        let groups = store.groups().unwrap();
+        let started = act(&mut app, route, json!({"enabled":true})).unwrap();
+        assert_eq!(started["paused"], true);
+        let state = &started["performance_check"];
+        assert_eq!(state["was_paused"], was_paused);
+        assert_eq!(state["ready"], false);
+        assert_ne!(state["id"], last_id);
+        let again = act(&mut app, route, json!({"enabled":true})).unwrap();
+        assert_eq!(again["performance_check"], *state);
+        drop(app);
+        app = Workbench::open(dir.path(), dir.path()).unwrap();
+        assert!(act(&mut app, route, json!({"enabled":false,"id":last_id})).is_err());
+        assert!(act(&mut app, "/api/pause", json!({"paused":false})).is_err());
+        assert!(act(&mut app, "/api/pause", json!({"paused":true})).is_err());
+        assert!(
+            answer_autopilot::workbench_router::performance::manual(
+                store.connection_mut(),
+                false,
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(store.get("paused").unwrap(), Some(json!(true)));
+        assert_eq!(store.groups().unwrap(), groups);
+        let finished = act(&mut app, route, json!({"enabled":false,"id":state["id"]})).unwrap();
+        assert_eq!(finished["paused"], was_paused);
+        assert!(finished["performance_check"].is_null());
+        let replay = act(&mut app, route, json!({"enabled":false,"id":state["id"]})).unwrap();
+        assert_eq!(replay["paused"], was_paused);
+        assert_eq!(store.groups().unwrap(), groups);
+        last_id = state["id"].clone();
+    }
+}
+
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_infra_076_performance_check_allows_phone_only_after_actual_yield() {
+    use answer_autopilot::cursor::kernel::paused;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let mut app = Workbench::open(dir.path(), dir.path()).unwrap();
+    let rt = Runtime {
+        moment: DateTime::from_timestamp(10000, 0).unwrap(),
+        pid: 1,
+        started_at: "",
+        worker_alive: true,
+        worker_restarts: 0,
+        health: &Value::Null,
+    };
+    let mut post = |path: &str, body: Value| {
+        app.post(
+            path,
+            &body,
+            &json!({"id":"fixture","name":"device"}),
+            &rt,
+            &mut MockHost,
+        )
+    };
+    let started = post("/api/performance-check", json!({"enabled":true})).unwrap();
+    let state = serde_json::from_slice::<Value>(&started.bytes).unwrap();
+    post("/api/remote/take", json!({})).unwrap();
+    assert!(post("/api/remote/input", json!({})).is_err());
+    let reason = paused(store.connection_mut(), 10001.).unwrap().unwrap();
+    assert!(reason.contains("绩效核对"));
+    store
+        .put(
+            "activity:window",
+            &json!({"what":reason,"check_id":state["performance_check"]["id"]}),
+        )
+        .unwrap();
+    post("/api/remote/input", json!({})).unwrap();
+    post("/api/remote/release", json!({})).unwrap();
+    assert_eq!(
+        paused(store.connection_mut(), 10500.).unwrap(),
+        Some(reason)
+    );
+    let finished = post(
+        "/api/performance-check",
+        json!({"enabled":false,"id":state["performance_check"]["id"]}),
+    )
+    .unwrap();
+    assert!(
+        serde_json::from_slice::<Value>(&finished.bytes).unwrap()["performance_check"].is_null()
+    );
+    assert!(paused(store.connection_mut(), 10500.).unwrap().is_none());
+}
+
+#[test]
 fn fs_infra_042_phone_heartbeat_across_clock_change_preserves_owner_and_idle_limit() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = Workbench::open(dir.path(), dir.path()).unwrap();

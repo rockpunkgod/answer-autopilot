@@ -22,6 +22,7 @@ use tempfile::NamedTempFile;
 pub mod http;
 pub mod lan;
 mod cache_photos;
+pub mod performance;
 mod question;
 mod remote;
 pub type Result<T> = std::result::Result<T, ApiError>;
@@ -379,20 +380,13 @@ impl Workbench {
                 true,
                 &mut |k| host.fetch_balance(k),
             )?,
-            "/api/pause" => {
-                let paused = truthy(&body["paused"]);
-                self.store.put("paused", &json!(paused))?;
-                event(
-                    self.store.connection(),
-                    rt,
-                    if paused {
-                        "已暂停全部"
-                    } else {
-                        "已恢复运行"
-                    },
-                    None,
-                    None,
-                )?;
+            "/api/pause" | "/api/performance-check" => {
+                let db = self.store.connection_mut();
+                if path == "/api/performance-check" {
+                    performance::check(db, body, rt)?;
+                } else {
+                    performance::manual(db, truthy(&body["paused"]), Some(rt))?;
+                }
                 overview(self.store.connection(), &self.settings, rt)?
             }
             "/api/group/toggle"

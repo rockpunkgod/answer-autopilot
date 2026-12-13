@@ -363,6 +363,7 @@ impl Reader {
                         ),
                     )?
                 }
+                d.window.finish_navigation().map_err(|e| Error::Navigation(e.into()))?;
                 let recovered = material::recover(db, g, &visible, st, &at, time)?;
                 new.retain(|m| !recovered.contains(&m.id()));
                 let mut material = material::NativeMaterial {
@@ -447,6 +448,7 @@ impl Reader {
                 db.execute("UPDATE groups SET initialized=1 WHERE name=?", [g])?;
             }
         }
+        d.window.finish_navigation().map_err(|e| Error::Navigation(e.into()))?;
         if truthy(&unread) {
             db.execute("DELETE FROM kv WHERE key=?", [key])?;
         }
@@ -524,6 +526,7 @@ impl Reader {
             nav.latest_for_read(d, g)?;
         }
         nav.capture(d, g)?;
+        d.window.finish_navigation().map_err(|e| Error::Navigation(e.into()))?;
         let mut mt = material::NativeMaterial {
             desktop: d,
             nav,

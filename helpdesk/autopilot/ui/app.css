@@ -30,7 +30,13 @@ main{flex:1;min-width:0}
 .topbar{display:flex;align-items:center;justify-content:space-between;padding:16px 28px;position:sticky;top:0;
   background:color-mix(in srgb,var(--bg) 92%,transparent);backdrop-filter:blur(6px);z-index:5}
 .topbar h1{font-size:20px;margin:0}
-.top-actions{display:flex;gap:10px;align-items:center}
+.top-actions{display:flex;gap:10px;align-items:center;justify-content:flex-end;flex-wrap:wrap}
+.topbar h1,.top-actions .btn{flex-shrink:0}
+@media (max-width:540px){
+  .topbar{gap:8px;flex-wrap:wrap}
+  .top-actions{gap:6px;flex:1}
+  .top-actions .pill{white-space:nowrap}
+}
 .view{padding:4px 28px 40px}
 .pill{padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--panel-2);color:var(--muted)}
 .pill.ok{background:var(--ok-soft);color:var(--ok)}.pill.warn{background:var(--warn-soft);color:var(--warn)}

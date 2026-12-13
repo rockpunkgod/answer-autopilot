@@ -50,16 +50,25 @@ async function act(path, body, ok) {
 }
 
 // ---------- shell: status pill, pause button, banners ----------
-let overview = null;
-async function refreshShell() {
-  try { overview = await api('/api/overview'); }
-  catch { $('#pill').className = 'pill bad'; $('#pill').textContent = '后台未响应'; return; }
+let overview = null, shellRequest = 0, changingMode = false;
+async function refreshShell(updated) {
+  if (changingMode && !updated) return;
+  const request = ++shellRequest;
+  try {
+    const data = updated || await api('/api/overview');
+    if (request !== shellRequest) return;
+    overview = data;
+  } catch {
+    if (request !== shellRequest) return;
+    $('#pill').className = 'pill bad'; $('#pill').textContent = '后台未响应'; return;
+  }
   const o = overview, pill = $('#pill');
   const active = o.groups.filter(g => g.active ?? g.enabled);
   const broken = active.filter(g => g.last_error);
   const offline = active.length > 0 && active.every(g => g.last_error === 'WECOM_NOT_RUNNING');
   let text = '运行中', cls = 'ok';
   if (!o.service.worker_alive) { text = '工作进程重启中'; cls = 'warn'; }
+  else if (o.performance_check) { text = o.performance_check.ready ? '核对中 · 已暂停' : '正在暂停'; cls = 'warn'; }
   else if (o.paused) { text = '已暂停'; cls = 'warn'; }
   else if (o.remote) { text = '手机接管中'; cls = 'warn'; }
   else if (o.test_mode) { text = '测试模式'; cls = 'warn'; }
@@ -68,9 +77,25 @@ async function refreshShell() {
   else if (broken.length) { text = '部分群读取异常'; cls = 'warn'; }
   else if (!o.duty.active) { text = '作答时段外，照常收题'; cls = 'info'; }
   pill.className = 'pill ' + cls; pill.textContent = text;
+  const check = o.performance_check;
+  $('#performanceBtn').textContent = check ? '结束核对' : '绩效核对';
+  $('#performanceBtn').title = check ? (check.was_paused ? '结束核对并保持暂停' : '结束核对并恢复自动调度') : '核对期间暂停收题、作答和发送';
+  $('#performanceBtn').className = check ? 'btn primary' : 'btn';
+  $('#performanceBtn').setAttribute?.('aria-pressed', String(!!check));
+  $('#performanceBtn').disabled = changingMode;
+  $('#pauseBtn').hidden = !!check;
+  $('#pauseBtn').disabled = changingMode;
   $('#pauseBtn').textContent = o.paused ? '恢复运行' : '暂停全部';
   $('#pauseBtn').className = 'btn' + (o.paused ? ' primary' : '');
   const banners = [];
+  if (check) {
+    const status = !o.service.worker_alive ? '工作进程正在重启，核对状态已保留。'
+      : check.ready ? '自动收题、作答和发送已暂停。'
+      : check.window_ready ? '已让出企微窗口，正在等待已开始的作答收尾。'
+      : '正在交还窗口，请等到显示已暂停再操作。';
+    const after = check.was_paused ? '结束核对后仍保持暂停。' : '点“结束核对”恢复自动调度。';
+    banners.push(['warn', `绩效核对 · ${status}手机交还窗口不会结束核对。${after}`]);
+  }
   if ((o.late || []).length) banners.push(['bad', `有 ${o.late.length} 道题超时：` + o.late.map(l => `#${l.id} ${displayText(l.student)} ${l.kind === 'answer' ? `${l.minutes} 分钟未答完（时限 ${o.deadlines.answer} 分钟）` : `${l.minutes} 分钟未回“收到”（时限 ${o.deadlines.ack} 分钟）`}`).join('；'), '#/questions', '查看']);
   if (o.test_mode) banners.push(['warn', `测试模式：全天收题、全天作答，只处理「${o.test_mode.group}」群；其他群暂停读取和发送。`, '#/settings', '关闭测试模式']);
   if (o.remote) banners.push(['warn', `“${o.remote}”正在操作企业微信窗口，程序暂停读取和发送；闲置 3 分钟或离开那一页会自动交还。`, '#/wecom', '查看']);
@@ -79,8 +104,8 @@ async function refreshShell() {
   if (o.writing_vision?.available === false) banners.push(['warn', '作文模型未读出自检图，当前使用文字识别。', '#/settings', '查看设置']);
   if (!o.key_configured) banners.push(['bad', '还没有配置 DeepSeek Key，题目会停在“待分析”。', '#/settings', '去设置']);
   if (o.archive_needs_directory) banners.push(['warn', '自动归档正在等待设置本机归档目录。', '#/settings', '去设置']);
-  if (offline) banners.push(['bad', '无法连接企业微信。请检查客户端是否已打开并登录。', '#/groups', '查看']);
-  else if (broken.length) banners.push(['warn', `${broken.map(g => g.name).join('、')} 读取出错，正在自动重试：${human(broken[0].last_error)}`, '#/groups', '查看']);
+  if (offline && !o.paused) banners.push(['bad', '无法连接企业微信。请检查客户端是否已打开并登录。', '#/groups', '查看']);
+  else if (!o.paused && broken.length) banners.push(['warn', `${broken.map(g => g.name).join('、')} 读取出错，正在自动重试：${human(broken[0].last_error)}`, '#/groups', '查看']);
   if (o.service.heartbeat_age != null && o.service.heartbeat_age > 180 && o.service.worker_alive)
     banners.push(['warn', `工作进程 ${o.service.heartbeat_age} 秒没有心跳，超过 10 分钟会自动重启。`]);
   $('#banners').innerHTML = banners.map(([c, t, href, label]) =>
@@ -92,7 +117,47 @@ async function refreshShell() {
     工作进程重启 ${o.service.worker_restarts} 次<br>作答时段：${schedule}`;
   return o;
 }
-$('#pauseBtn').onclick = async () => { await act('/api/pause', {paused: !(overview && overview.paused)}); refreshShell(); render(); };
+async function changeMode(performance) {
+  if (changingMode || !overview || (!performance && overview.performance_check)) return;
+  const check = overview.performance_check;
+  changingMode = true;
+  ++shellRequest;
+  $('#pauseBtn').disabled = $('#performanceBtn').disabled = true;
+  try {
+    const next = performance
+      ? await act('/api/performance-check', check ? {enabled: false, id: check.id} : {enabled: true})
+      : await act('/api/pause', {paused: !overview.paused});
+    await refreshShell(next);
+    if (current === 'overview') await render(next);
+  } catch {
+    // act already showed the error. Resync when an older tab lost the race.
+    changingMode = false;
+    await refreshShell();
+  } finally {
+    changingMode = false;
+    $('#pauseBtn').disabled = $('#performanceBtn').disabled = false;
+  }
+}
+function bindMode(button, performance) {
+  // Another operator can finish and restart a check between press and click.
+  const state = () => overview?.performance_check?.id ?? !!overview?.paused;
+  let pressed;
+  button.onpointerdown = () => { pressed = state(); };
+  button.onpointercancel = () => { pressed = undefined; };
+  button.onkeydown = e => {
+    if (e.key === ' ' || e.key === 'Enter') {
+      if (e.repeat) e.preventDefault();
+      else pressed = state();
+    }
+  };
+  button.onclick = () => {
+    const stale = pressed !== undefined && pressed !== state();
+    pressed = undefined;
+    if (!stale) return changeMode(performance);
+  };
+}
+bindMode($('#pauseBtn'), false);
+bindMode($('#performanceBtn'), true);
 
 // ---------- pages ----------
 const pages = {};

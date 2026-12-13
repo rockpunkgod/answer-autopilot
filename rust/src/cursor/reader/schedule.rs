@@ -735,8 +735,12 @@ impl Reader {
         let task = self.scheduling.tasks.entry(job.name.clone()).or_default();
         let note = task.start(time);
         if job.kind == "context" {
-            return match self.fill_context(db, d, nav, st, &job.question, stop) {
+            d.window.begin_read_watch(nav.db_path.as_deref())?;
+            let found = self.fill_context(db, d, nav, st, &job.question, stop);
+            let interrupted = d.window.end_read_watch()?;
+            return match found {
                 Ok(applied) => Ok(applied),
+                Err(_) if interrupted => Ok(false),
                 Err(e) => {
                     cancelled(stop)?;
                     let when = self
@@ -762,7 +766,9 @@ impl Reader {
         }
         activity(db, g, None, &format!("读取 {g} 的新消息"))?;
         let can_yield = task.may_yield(job);
+        d.window.begin_read_watch(nav.db_path.as_deref())?;
         let outcome = self.read_pass(db, d, nav, st, g, stop, can_yield);
+        let interrupted = d.window.end_read_watch()?;
         if !matches!(outcome, Ok(true)) {
             cancelled(stop)?;
         }
@@ -771,12 +777,12 @@ impl Reader {
         let finished = epoch();
         self.scheduling
             .sync_clock(db, st, finished, Instant::now())?;
-        if matches!(outcome, Ok(false)) {
-            self.scheduling
-                .tasks
-                .entry(job.name.clone())
-                .or_default()
-                .resume_read(finished);
+        if matches!(outcome, Ok(false)) || interrupted && outcome.is_err() {
+            let task = self.scheduling.tasks.entry(job.name.clone()).or_default();
+            task.resume_read(finished);
+            if interrupted {
+                task.note = "窗口已交还，继续核对读位".into();
+            }
             return Ok(false);
         }
         let failure = outcome.err();

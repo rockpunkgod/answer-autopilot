@@ -169,6 +169,10 @@ pub fn start_model(
     let tx = store
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // The job may have waited in the pool across a pause.
+    if kv(&tx, "paused")?.as_ref().is_some_and(truthy) {
+        return Ok(false);
+    }
     let time = moment.timestamp_micros() as f64 / 1e6;
     let sql = format!("{} AND q.id=?3", model_candidates());
     let Some(row) = rows(

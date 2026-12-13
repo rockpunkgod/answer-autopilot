@@ -212,7 +212,10 @@ pub struct Frame {
     pub pixels: Pixels,
 }
 
+mod read_watch;
+
 pub struct Window {
+    read_watch: Option<read_watch::ReadWatch>,
     cached: Option<WindowId>,
     owner: Option<(u32, u32)>,
     fixed: bool,
@@ -238,6 +241,7 @@ impl Window {
             cached: None,
             owner: None,
             fixed: false,
+            read_watch: None,
         }
     }
 
@@ -248,6 +252,7 @@ impl Window {
             cached: Some(window),
             owner: owner(window),
             fixed: true,
+            read_watch: None,
         }
     }
 
@@ -275,6 +280,7 @@ impl Window {
     }
 
     pub fn ensure_visible(&mut self) -> Result<WindowId> {
+        self.allow_read_step()?;
         let hwnd = self.handle()?;
         // SAFETY: read-only queries and nonactivating restore on the selected window.
         unsafe {
@@ -293,6 +299,7 @@ impl Window {
     }
 
     pub fn recapture(&self, previous: &Frame) -> Result<Frame> {
+        self.allow_read_step()?;
         self.capture_bound(previous.window)
     }
 
@@ -405,15 +412,19 @@ impl Window {
     }
 
     pub fn click(&mut self, frame: &Frame, point: (f64, f64), double: bool) -> Result<()> {
+        self.allow_read_step()?;
         self.bound(Some(frame.window))?;
         let lp = frame.pixels.click_lparam(point);
         self.post(WM_MOUSEMOVE, 0, lp)?;
         wait(20);
+        // Once down, always send the matching up before yielding.
+        self.allow_read_step()?;
         self.post(WM_LBUTTONDOWN, 1, lp)?;
         wait(30);
         self.post(WM_LBUTTONUP, 0, lp)?;
         if double {
             wait(50);
+            self.allow_read_step()?;
             self.post(WM_LBUTTONDBLCLK, 1, lp)?;
             wait(30);
             self.post(WM_LBUTTONUP, 0, lp)?;
@@ -423,6 +434,7 @@ impl Window {
     }
 
     pub fn type_text(&mut self, text: &str) -> Result<()> {
+        self.allow_read_step()?;
         for (i, unit) in text
             .replace("\r\n", "\n")
             .replace('\n', "\u{2028}")
@@ -439,6 +451,7 @@ impl Window {
     }
 
     pub fn key(&mut self, name: &str, times: usize) -> Result<()> {
+        self.allow_read_step()?;
         let code = match name {
             "enter" => 0x0d,
             "back" => 8,
@@ -485,6 +498,7 @@ impl Window {
         let lp = (((pt.y as u32 & 0xffff) << 16) | (pt.x as u32 & 0xffff)) as isize;
         let wp = ((if notches > 0 { 120i32 } else { -120 }) as u32 & 0xffff) << 16;
         let all = wheel_steps(notches.unsigned_abs(), stop_on_failure, || {
+            self.allow_read_step()?;
             self.bound(Some(frame.window))?;
             let mut result = 0;
             let sent = unsafe {

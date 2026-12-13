@@ -4601,6 +4601,142 @@
       "historical_ref": "AA-161 复核按原图字节和已选图片去重。"
     },
     {
+      "case_id": "FS-READ-147",
+      "domain": "reading",
+      "title": "角标只有一条或缺失时，跨屏图片断页不得越过缺图更新读位",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::history::tests::fs_read_147_disconnected_photos_with_a_small_or_missing_badge",
+      "historical_ref": "AA-162 断页无位移和有位移两种情况均重读，衔接后收齐八图"
+    },
+    {
+      "case_id": "FS-READ-148",
+      "domain": "reading",
+      "title": "小字号角标的一与七按弱笔画、顶横和斜线区分",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::sidebar::digits::tests::fs_read_148_dim_seven_and_vertical_one_before_ocr",
+      "historical_ref": "AA-162 保留低对比度像素，减少单字角标混淆"
+    },
+    {
+      "case_id": "FS-READ-149",
+      "domain": "reading",
+      "title": "宽角标和不可读角标不按单个一或七计数",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::sidebar::digits::tests::fs_read_149_wide_badges_and_unreadable_counts",
+      "historical_ref": "AA-162 多位数和模糊图保留识别回退"
+    },
+    {
+      "case_id": "FS-READ-150",
+      "domain": "reading",
+      "title": "已读边界之前的旧图不阻塞边界之后新到的单条文本",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::history::tests::fs_read_150_old_photos_do_not_block_a_new_single_text",
+      "historical_ref": "AA-162 小角标断页保护只约束未读侧图片"
+    },
+    {
+      "case_id": "FS-READ-151",
+      "domain": "reading",
+      "title": "角标周边微弱噪声不能凭空补出斜线或多余数字",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::sidebar::digits::tests::fs_read_151_faint_noise_does_not_add_a_diagonal_or_extra_digit",
+      "historical_ref": "AA-162 区分浅色抗锯齿和无关散点"
+    },
+    {
+      "case_id": "FS-READ-152",
+      "domain": "reading",
+      "title": "暂停或手机接管使已开始的自动读群动作失效，交还后新任务可继续",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::wecom::read_watch::tests::fs_read_152_pause_or_phone_invalidates_only_the_old_auto_read",
+      "historical_ref": "AA-163 短暂接管并交还也能中断旧的读群导航"
+    },
+    {
+      "case_id": "FS-READ-153",
+      "domain": "reading",
+      "title": "仅正常搜索栏和会话行同时出现才允许恢复侧栏",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::sidebar::row_tests::fs_read_153_sidebar_recovery_requires_a_normal_header_and_chat_list",
+      "historical_ref": "AA-163 排除搜索结果和无法确认的列表"
+    },
+    {
+      "case_id": "FS-INFRA-075",
+      "domain": "infrastructure",
+      "title": "绩效核对跨刷新和重启保留，退出还原人工暂停且旧页面不能结束新核对",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_075_performance_check_is_durable_and_restores_manual_pause",
+      "historical_ref": "AA-164 核对独立保存状态，禁止普通恢复绕过正在核对的操作"
+    },
+    {
+      "case_id": "FS-INFRA-076",
+      "domain": "infrastructure",
+      "title": "绩效核对期间手机须取得租约且窗口实际让出后才可操作",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_infra",
+      "test_name": "fs_infra_076_performance_check_allows_phone_only_after_actual_yield",
+      "historical_ref": "AA-164 手机接管与绩效核对互相独立"
+    },
+    {
+      "case_id": "FS-INFRA-078",
+      "domain": "infrastructure",
+      "title": "本次核对已让出窗口且在途作答收尾才显示暂停就绪",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::kernel::dispatch_tests::fs_infra_078_review_ready_waits_for_the_current_window_and_model_pool",
+      "historical_ref": "AA-164 快速重入、进程重启和原先人工暂停均应正确显示窗口状态"
+    },
+    {
+      "case_id": "FS-TICKET-105",
+      "domain": "ticket",
+      "title": "绩效核对开始时已进入队列但尚未启动的作答留待恢复后处理",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_105_prequeued_model_waits_until_performance_check_ends",
+      "historical_ref": "AA-164 事务内复查暂停状态，保留待作答工单"
+    },
+    {
+      "case_id": "FS-INFRA-077",
+      "domain": "infrastructure",
+      "title": "核对期间迟到的轮询响应不能覆盖新状态或切走当前工作台页面",
+      "reproducible_offline": true,
+      "suite": "workbench_status",
+      "test_name": "fs_infra_077_performance_check_ignores_late_poll_and_preserves_current_page",
+      "historical_ref": "AA-164 进入核对、收尾、退出时同步按钮和横幅"
+    },
+    {
+      "case_id": "FS-READ-154",
+      "domain": "reading",
+      "title": "读位过期后用角标补读多张图片，断开的两屏不能用旧照片补齐计数",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::history::tests::fs_read_154_stale_cursor_needs_a_real_overlap_for_an_incomplete_photo_batch",
+      "historical_ref": "AA-162 首次或过期重同步也要确认跨屏重叠，保留独立的屏边残图证据"
+    },
+    {
+      "case_id": "FS-INFRA-079",
+      "domain": "infrastructure",
+      "title": "按下结束核对后其他终端已重新进入，抬起鼠标或空格不得结束新一轮核对",
+      "reproducible_offline": true,
+      "suite": "workbench_status",
+      "test_name": "fs_infra_079_stale_gesture_cannot_end_a_different_performance_check",
+      "historical_ref": "AA-164 按下及提交两个时点绑定同一核对编号"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

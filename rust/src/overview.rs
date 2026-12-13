@@ -195,11 +195,49 @@ pub(crate) fn active_holder(mut h: Value, now: f64) -> Value {
         h
     }
 }
-fn yielded(window: &Value) -> bool {
-    strv(window, "what").starts_with("手机")
+pub(crate) fn pause_state(db: &Connection, alive: bool) -> Result<(bool, Value)> {
+    use crate::workbench_router::performance;
+    // The marker and the ordinary pause flag are changed together. A page
+    // refresh must see one state even when another operator just exited.
+    let mut stmt = db.prepare_cached(
+        "SELECT (SELECT value FROM kv WHERE key='paused'),
+                (SELECT value FROM kv WHERE key=?1),
+                (SELECT value FROM kv WHERE key='activity:window')",
+    )?;
+    let [pause, mut check, window] = stmt.query_row([performance::KEY], |row| {
+        let read = |i: usize| -> rusqlite::Result<Value> {
+            Ok(row
+                .get::<_, Option<String>>(i)?
+                .as_deref()
+                .map(crate::cursor::ledger::decode)
+                .transpose()?
+                .unwrap_or_default())
+        };
+        Ok([read(0)?, read(1)?, read(2)?])
+    })?;
+    if check.is_object() {
+        let free = alive
+            && truthy(&pause)
+            && window["what"] == performance::ACTIVITY
+            && window["check_id"] == check["id"];
+        check["window_ready"] = json!(free);
+        check["ready"] = json!(free && window["models_idle"] == true);
+    }
+    Ok((truthy(&pause), check))
+}
+
+fn yielded(db: &Connection, window: &Value) -> Result<bool> {
+    use crate::workbench_router::performance;
+    let what = strv(window, "what");
+    if what == performance::ACTIVITY {
+        let check = get(db, performance::KEY)?;
+        return Ok(check.is_object() && check["id"] == window["check_id"]);
+    }
+    // An active lease is checked separately, immediately before phone input.
+    Ok(what.starts_with("手机") || what == "已暂停" && truthy(&get(db, "paused")?))
 }
 pub(crate) fn window_yielded(db: &Connection) -> Result<bool> {
-    Ok(yielded(&get(db, "activity:window")?))
+    yielded(db, &get(db, "activity:window")?)
 }
 pub fn remote_state(db: &Connection, device: &str, now: f64) -> Result<Value> {
     let h = holder(db, now)?;
@@ -210,7 +248,7 @@ pub fn remote_state(db: &Connection, device: &str, now: f64) -> Result<Value> {
         json!({"name":h["name"],"mine":h["device"]==device,
         "idle_left":((180.-(now-tv(&h,"input"))).round_ties_even() as i64).max(0)})
     };
-    Ok(json!({"holder":v,"yielded":yielded(&window),"window":strv(&window,"what")}))
+    Ok(json!({"holder":v,"yielded":yielded(db,&window)?,"window":strv(&window,"what")}))
 }
 
 pub fn overview(db: &Connection, s: &Settings, rt: &Runtime) -> Result<Value> {
@@ -273,7 +311,7 @@ pub fn overview(db: &Connection, s: &Settings, rt: &Runtime) -> Result<Value> {
     .iter()
     .filter_map(|r| strv(r, "key").split(':').nth(1)?.parse::<i64>().ok())
     .collect::<Vec<_>>();
-    let paused = truthy(&get(db, "paused")?);
+    let (paused, check) = pause_state(db, rt.worker_alive)?;
     let writing = if on(s, "writing_vision") {
         get(db, "writing_vision_status")?
     } else {
@@ -306,7 +344,7 @@ pub fn overview(db: &Connection, s: &Settings, rt: &Runtime) -> Result<Value> {
     };
     Ok(json!({
         "service":{"pid":rt.pid,"started_at":rt.started_at,"worker_alive":rt.worker_alive,"worker_restarts":rt.worker_restarts,"heartbeat_age":heartbeat},
-        "paused":paused,"remote":holder(db,now)?["name"],"duty":{"hours":s.values["duty_hours"],"weekend_start":s.values["weekend_duty_start"],"timezone":s.values["duty_timezone"],"active":duty},
+        "paused":paused,"performance_check":check,"remote":holder(db,now)?["name"],"duty":{"hours":s.values["duty_hours"],"weekend_start":s.values["weekend_duty_start"],"timezone":s.values["duty_timezone"],"active":duty},
         "test_mode":if on(s,"test_mode"){json!({"on":s.values["test_mode"],"group":s.values["test_group"]})}else{Value::Null},
         "writing_vision":writing,"key_configured":has_key,"archive_needs_directory":on(s,"archive_enabled")&&cfg(s,"archive_repo_dir").trim().is_empty(),
         "stats":stats,"groups":groups,"delivery_queue":delivery,"activities":activities,"scheduler":scheduler,"held":held,"late":late_questions(db,s,now)?,

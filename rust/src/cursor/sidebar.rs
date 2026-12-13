@@ -14,6 +14,8 @@ use std::{
     sync::LazyLock,
 };
 
+mod digits;
+
 pub fn rect(l: i32, t: i32, r: i32, b: i32) -> Rect {
     Rect {
         left: l,
@@ -236,6 +238,44 @@ pub fn next_row(p: &Pixels, side: Rect, found: &[Point], clicked: &[Point]) -> O
         .find(|c| !clicked.iter().any(|d| (d.1 - c.1).abs() <= 10.))
         .or_else(|| found.first().copied().filter(|_| clicked.is_empty()))
 }
+/// A phone operator can leave the conversation list scrolled far below
+/// every configured group. A search popup is not necessarily part of the
+/// captured main window. Only move the list when its normal header and
+/// several rows are visible, never over the chat or over search results.
+pub fn recovery_point(
+    p: &Pixels,
+    side: Rect,
+    target: &str,
+    groups: &[String],
+    ocr: &mut PageOcr,
+) -> Result<Option<Point>> {
+    if groups.is_empty() || side.left != 0 || side.top != 0 || side.right < 180 || side.bottom < 300
+    {
+        return Ok(None);
+    }
+    let top = ocr_rows(p, rect(0, 0, side.right, 120), ocr)?;
+    let rows = entries(p, side, ocr)?;
+    let Some(pos) = list_position(side, &top, &rows) else {
+        return Ok(None);
+    };
+    Ok(list_matches(p, side, ocr, target, groups, false, false)?
+        .is_empty()
+        .then_some(pos))
+}
+
+fn list_position(side: Rect, header: &[Row], rows: &[Entry]) -> Option<Point> {
+    let search = header.iter().any(|(b, s, c)| {
+        s.trim() == "搜索" && *c >= 0.7 && b[1] < 70 && b[0] > side.right / 5 && b[2] < side.right
+    });
+    let visible = rows
+        .iter()
+        .filter(|e| e.x > side.right / 3 && e.y >= 70 && e.y < side.bottom)
+        .map(|e| e.y / 48)
+        .collect::<BTreeSet<_>>();
+    (search && visible.len() >= 4)
+        .then_some((f64::from(side.right) * 0.66, f64::from(side.bottom) / 2.))
+}
+
 pub fn search_point(p: &Pixels, side: Rect, ocr: &mut PageOcr) -> Result<Point> {
     Ok(ocr_rows(p, rect(0, 0, side.right, 120), ocr)?
         .iter()
@@ -394,8 +434,21 @@ fn badges(p: &Pixels, side: Rect) -> Result<Vec<(i32, i32, Rect)>> {
     Ok(found)
 }
 pub fn badge_number(p: &Pixels, b: Rect, ocr: &mut PageOcr) -> Result<Option<u32>> {
-    static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{1,3}").unwrap());
-    let im = frame_crop(p, b)?;
+    read_badge(&frame_crop(p, b)?, |rgb| {
+        Ok(ocr
+            .rows(rgb, true, false)
+            .map_err(|e| Error::Navigation(e.to_string()))?
+            .into_iter()
+            .filter(|r| r.2 > 0.5)
+            .map(|r| r.1)
+            .collect())
+    })
+}
+
+fn read_badge(
+    im: &RgbImage,
+    recognize: impl FnOnce(&RgbImage) -> Result<String>,
+) -> Result<Option<u32>> {
     let (w, h) = (im.width() as i32, im.height() as i32);
     let mut whites: Vec<_> = im
         .pixels()
@@ -416,8 +469,11 @@ pub fn badge_number(p: &Pixels, b: Rect, ocr: &mut PageOcr) -> Result<Option<u32
             *v = 0.;
         }
     }
-    if whites.iter().sum::<f32>() < 3. {
+    if !whites.iter().any(|&v| v > 0.15) || whites.iter().sum::<f32>() < 3. {
         return Ok(None);
+    }
+    if let Some(count) = digits::stroke(&whites, w as usize) {
+        return Ok(Some(count));
     }
     let side = w.max(h) + 16;
     let (cw, ch) = ((side + w) as usize, side as usize);
@@ -435,30 +491,7 @@ pub fn badge_number(p: &Pixels, b: Rect, ocr: &mut PageOcr) -> Result<Option<u32
         gray.into_iter().flat_map(|v| [v; 3]).collect(),
     )
     .unwrap();
-    let s = ocr
-        .rows(&rgb, true, false)
-        .map_err(|e| Error::Navigation(e.to_string()))?
-        .into_iter()
-        .filter(|r| r.2 > 0.5)
-        .map(|r| r.1)
-        .collect::<String>()
-        .replace(['O', 'o'], "0")
-        .replace(['l', 'I'], "1");
-    if s.contains('+') {
-        return Ok(Some(99));
-    }
-    if let Some(m) = DIGITS.find(&s) {
-        return Ok(m.as_str().parse().ok());
-    }
-    let mask = whites
-        .iter()
-        .map(|&v| u8::from(v > 0.5))
-        .collect::<Vec<_>>();
-    let strokes = components(&mask, w, h, 1, None)?
-        .into_iter()
-        .filter(|c| c.area >= 3.)
-        .collect::<Vec<_>>();
-    Ok((strokes.len() == 1 && strokes[0].h >= 6 && strokes[0].w * 2 <= strokes[0].h).then_some(1))
+    Ok(digits::recognized(&recognize(&rgb)?, w, h))
 }
 pub fn badge_counts(
     p: &Pixels,
@@ -534,6 +567,28 @@ mod row_tests {
         ]
         .map(str::to_owned)
         .to_vec()
+    }
+
+    #[test]
+    fn fs_read_153_sidebar_recovery_requires_a_normal_header_and_chat_list() {
+        let side = rect(0, 0, 377, 1271);
+        let rows = (0..5)
+            .map(|i| Entry {
+                text: format!("合成会话{i}"),
+                point: (170., 100. + 80. * f64::from(i)),
+                x: 170,
+                y: 100 + 80 * i,
+            })
+            .collect::<Vec<_>>();
+        let header = [([130, 24, 180, 61], "搜索".into(), 0.98)];
+        let (x, y) = super::list_position(side, &header, &rows).unwrap();
+        assert!((130.0..350.).contains(&x));
+        assert!((120.0..1220.).contains(&y));
+        assert!(super::list_position(side, &header, &rows[..3]).is_none());
+        let mut changed = header.clone();
+        changed[0].1 = "搜索结果".into();
+        assert!(super::list_position(side, &changed, &rows).is_none());
+        assert!(super::list_position(side, &[], &rows).is_none());
     }
 
     #[test]

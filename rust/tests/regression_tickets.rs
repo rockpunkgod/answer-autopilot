@@ -1493,6 +1493,25 @@ fn fs_ticket_087_same_student_waits_for_final_delivery_receipt() {
 }
 
 #[test]
+fn fs_ticket_105_prequeued_model_waits_until_performance_check_ends() {
+    use answer_autopilot::worker;
+    let (_dir, mut store, st, opens) = answer_window();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO questions(id,group_name,student,status,created_at) VALUES(1,'测试','合成甲','READY',?)",
+            [opens.to_rfc3339()],
+        )
+        .unwrap();
+    store.put("paused", &json!(true)).unwrap();
+    assert!(!worker::start_model(&mut store, &st, 1, opens).unwrap());
+    assert!(store.get("deadline_from:1").unwrap().is_none());
+    store.put("paused", &json!(false)).unwrap();
+    assert!(worker::start_model(&mut store, &st, 1, opens).unwrap());
+    assert!(store.get("deadline_from:1").unwrap().is_some());
+}
+
+#[test]
 fn fs_ticket_056_started_and_manually_reopened_tickets_finish_outside_window() {
     use answer_autopilot::worker::{self, Job::Model};
     use chrono::TimeDelta;

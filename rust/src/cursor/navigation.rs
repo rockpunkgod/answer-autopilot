@@ -325,6 +325,50 @@ impl NativeNavigation {
         if controls::title_matches(&v.title, g, &d.groups) {
             return Ok(());
         }
+        if d.window.retrying_group(g)? {
+            // Recovery belongs to intake only. Each batch can be interrupted
+            // by takeover. Discard all coordinates after moving the list.
+            for _ in 0..2 {
+                let side = v.layout.sidebar;
+                let Some(p) =
+                    sidebar::recovery_point(&frame.pixels, side, g, &d.groups, &mut *lock(d)?)?
+                else {
+                    break;
+                };
+                let list = sidebar::rect(side.right / 3, 70, side.right, side.bottom);
+                let before = chat::frame_crop(&frame.pixels, list)?;
+                let moved = d.window.scroll_batch(&frame, p, 8, true).map_err(err)?;
+                let fresh = grab(d)?;
+                let shown = view(d, &fresh)?;
+                if fresh.window != frame.window
+                    || shown.layout.sidebar != side
+                    || shown.title != v.title
+                    || fresh.pixels.width != frame.pixels.width
+                    || fresh.pixels.height != frame.pixels.height
+                {
+                    return Err(viewport("会话列表恢复时画面变化，重新核对目标群"));
+                }
+                frame = fresh;
+                v = shown;
+                // This row may have been offscreen when the scheduler
+                // scanned. Persist the newly visible badge before any click.
+                let counts = sidebar::badge_counts(&frame.pixels, side, &d.groups, &mut *lock(d)?)?;
+                if let (Some(path), Some(&Some(count))) = (&self.db_path, counts.get(g))
+                    && count > 0
+                {
+                    let mut db = Connection::open_with_flags(
+                        path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                    )?;
+                    super::reader::Reader::note_unread(
+                        &mut db, g, count, Local::now().timestamp_millis() as f64 / 1000.,
+                    )?;
+                    break;
+                }
+                if !moved || chat::frame_crop(&frame.pixels, list)? == before {
+                    break;
+                }
+            }
+        }
         let mut trail: Vec<Step> = vec![];
         step(&mut trail, "start", &frame, &v);
         // The open conversation is not `g`, so its row is passed over; and a click or a new
@@ -409,6 +453,7 @@ impl NativeNavigation {
             }
             d.window.key("escape", 1).map_err(err)?;
         }
+        d.window.allow_read_step().map_err(err)?;
         self.record_not_found(g, &trail, &v.title);
         Err(err(&format!(
             "GROUP_NOT_FOUND:{g}（标题读到“{}”）",

@@ -146,7 +146,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             let jobs = Pool::start(move |job, settings| {
                 routed::run_native(settings, job, &executable).map_err(|e| e.to_string())
             })?;
-            kernel::run(&home, std::sync::Arc::default(), |settings, store, busy| jobs.tick_except(settings, store, busy))?;
+            kernel::run_with_idle(
+                &home,
+                std::sync::Arc::default(),
+                |settings, store, busy| jobs.tick_except(settings, store, busy),
+                || jobs.is_idle(),
+            )?;
             Ok(())
         }
         #[cfg(all(windows,feature="native-ocr"))]
@@ -168,9 +173,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             show(&db.groups()?.into())
         }
         Some("pause" | "resume") if args.len() == 1 => {
-            let db = Store::open(&home.join("autopilot.db"))?;
+            let mut db = Store::open(&home.join("autopilot.db"))?;
             let paused = args[0] == "pause";
-            db.put("paused", &paused.into())?;
+            answer_autopilot::workbench_router::performance::manual(
+                db.connection_mut(), paused, None,
+            ).map_err(|e| e.message)?;
             println!("{}", if paused { "paused" } else { "resumed" });
             Ok(())
         }

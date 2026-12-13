@@ -233,7 +233,7 @@ impl LocalSession {
             }
             let (heartbeat_age, restarts) = control.worker();
             let health = if route == "/api/overview"
-                || (method == "POST" && (route == "/api/pause" || route.starts_with("/api/group/")))
+                || (method == "POST" && (matches!(route, "/api/pause" | "/api/performance-check") || route.starts_with("/api/group/")))
             {
                 let mut snapshot = health::Cache::snapshot(&shared.health, &self.app.settings);
                 snapshot["heartbeat_age"] = serde_json::json!(heartbeat_age.map(|age| age.as_secs()));

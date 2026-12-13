@@ -94,6 +94,41 @@ fn idle_activity(db: &Connection, in_answer_window: bool) -> Result<()> {
     };
     activity(db, &message, &Value::Null, &Value::Null)
 }
+fn pause_reason(db: &Connection) -> Result<&'static str> {
+    use crate::workbench_router::performance;
+    Ok(if ledger::kv(db, performance::KEY)?.is_some() {
+        performance::ACTIVITY
+    } else {
+        "已暂停"
+    })
+}
+
+fn paused_activity(db: &mut Connection, reason: &str, models_idle: bool) -> Result<()> {
+    use crate::workbench_router::performance;
+    if reason != performance::ACTIVITY {
+        if !ledger::kv(db, "activity:window")?.is_some_and(|v| v["what"] == reason) {
+            activity(db, reason, &Value::Null, &Value::Null)?;
+        }
+        return Ok(());
+    }
+    // Never acknowledge an earlier check after a quick stop and restart.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(check) = ledger::kv(&tx, performance::KEY)? else {
+        return Ok(());
+    };
+    let prior = ledger::kv(&tx, "activity:window")?.unwrap_or_default();
+    if prior["check_id"] != check["id"] || prior["models_idle"] != models_idle {
+        ledger::put(
+            &tx,
+            "activity:window",
+            &json!({"what":reason,"since":epoch(),
+            "check_id":check["id"],"models_idle":models_idle}),
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn paused(db: &mut Connection, time: f64) -> Result<Option<&'static str>> {
     paused_with_clock(db, || time)
 }
@@ -102,7 +137,7 @@ fn paused_with_clock(
     clock: impl FnOnce() -> f64,
 ) -> Result<Option<&'static str>> {
     if ledger::kv(db, "paused")?.as_ref().is_some_and(truthy) {
-        return Ok(Some("已暂停"));
+        return Ok(Some(pause_reason(db)?));
     }
     if ledger::kv(db, "remote:takeover")?
         .as_ref()
@@ -114,7 +149,7 @@ fn paused_with_clock(
     // A phone can renew its lease while the worker waits for the writer.
     // Sample time and read both flags again under that same transaction.
     if ledger::kv(&tx, "paused")?.as_ref().is_some_and(truthy) {
-        return Ok(Some("已暂停"));
+        return Ok(Some(pause_reason(&tx)?));
     }
     if let Some(old) = ledger::kv(&tx, "remote:takeover")?.filter(truthy) {
         let active = overview::active_holder(old.clone(), clock());
@@ -783,8 +818,18 @@ fn keep_dispatching(
 pub fn run(
     home: &Path,
     stop: Arc<AtomicBool>,
+    model_tick: impl FnMut(&Settings, &mut Store, Option<&str>) -> std::result::Result<(), String>
+    + Send,
+) -> std::result::Result<(), String> {
+    run_with_idle(home, stop, model_tick, || true)
+}
+
+pub fn run_with_idle(
+    home: &Path,
+    stop: Arc<AtomicBool>,
     mut model_tick: impl FnMut(&Settings, &mut Store, Option<&str>) -> std::result::Result<(), String>
     + Send,
+    models_idle: impl Fn() -> bool,
 ) -> std::result::Result<(), String> {
     let mut st = Settings::load(home);
     let mut store = Store::open(&home.join("autopilot.db")).map_err(|e| e.to_string())?;
@@ -851,13 +896,13 @@ pub fn run(
                         st.values["ack_text"].as_str().unwrap_or("收到").into();
                 }
             }
+            if let Some(reason) = paused_with_clock(db, epoch)? {
+                paused_activity(db, reason, models_idle())?;
+                return Ok(number(&st, "poll_seconds", 15.).clamp(1., 4.));
+            }
             let in_answer_window = in_duty(&st, Utc::now());
             if in_answer_window {
                 background.probe(db, &st, time)?;
-            }
-            if let Some(reason) = paused_with_clock(db, epoch)? {
-                activity(db, reason, &Value::Null, &Value::Null)?;
-                return Ok(number(&st, "poll_seconds", 15.).clamp(1., 4.));
             }
             let (groups, names) = enabled(db, &st)?;
             background.archive(db, &st, time, in_answer_window)?;
@@ -1073,6 +1118,34 @@ mod dispatch_tests {
         }
         assert!(!progress().confirmed("answer", &progress()));
     }
+    #[test]
+    fn fs_infra_078_review_ready_waits_for_the_current_window_and_model_pool() {
+        use crate::workbench_router::performance::{ACTIVITY, KEY};
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let db = store.connection_mut();
+        put(db, "paused", &json!(true)).unwrap();
+        put(db, KEY, &json!({"id":10})).unwrap();
+        paused_activity(db, ACTIVITY, false).unwrap();
+        let (paused, pending) = overview::pause_state(db, true).unwrap();
+        assert!(paused);
+        assert_eq!(pending["window_ready"], true);
+        assert_eq!(pending["ready"], false);
+        paused_activity(db, ACTIVITY, true).unwrap();
+        assert_eq!(overview::pause_state(db, true).unwrap().1["ready"], true);
+        assert_eq!(overview::pause_state(db, false).unwrap().1["ready"], false);
+        put(db, KEY, &json!({"id":11})).unwrap();
+        assert_eq!(overview::pause_state(db, true).unwrap().1["ready"], false);
+        assert!(!overview::window_yielded(db).unwrap());
+        paused_activity(db, ACTIVITY, true).unwrap();
+        assert_eq!(overview::pause_state(db, true).unwrap().1["ready"], true);
+        assert!(overview::window_yielded(db).unwrap());
+        db.execute("DELETE FROM kv WHERE key=?", [KEY]).unwrap();
+        paused_activity(db, "已暂停", true).unwrap();
+        assert!(overview::window_yielded(db).unwrap());
+        put(db, "paused", &json!(false)).unwrap();
+        assert!(!overview::window_yielded(db).unwrap());
+    }
+
     #[test]
     fn fs_infra_043_takeover_clock_is_sampled_under_lock_and_keeps_new_heartbeat() {
         let dir = tempfile::tempdir().unwrap();

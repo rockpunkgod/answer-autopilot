@@ -61,6 +61,11 @@ impl Pool {
         }
         Ok(pool)
     }
+    /// Includes jobs already queued and those finishing their durable result.
+    pub fn is_idle(&self) -> bool {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     pub fn tick(&self, cfg: &Settings, store: &mut Store) -> Result<(), String> {
         self.tick_except(cfg, store, None)
     }
@@ -79,6 +84,9 @@ impl Pool {
                 .connection_mut()
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
+            if kv(&tx, "paused").map_err(|e| e.to_string())?.as_ref().is_some_and(truthy) {
+                return Ok(());
+            }
             let marker = rows(
                 &tx,
                 "SELECT key FROM kv WHERE key GLOB 'photo_coverage:[0-9]*' ORDER BY rowid LIMIT 1",

@@ -212,7 +212,13 @@ fn fresh(
                     matched = Some(j)
                 }
             }
+            // During resynchronization an old photo cannot make up the
+            // unread count if the two pages may have skipped a message.
+            // A verified clipped edge below is independent evidence.
+            let need_overlap = (r.expected > sequence::counted(&all) || count.is_none())
+                && older.rows.iter().chain(&all).any(incoming_photo);
             let connected = sequence::fresh_join(older.rows.clone(), &prior, &all, older.shift)
+                .filter(|rows| !need_overlap || rows.len() < older.rows.len() + all.len())
                 .or_else(|| {
                     matched.filter(|_| all.len() == latest.len()).map(|j| {
                         let mut out = older.rows[..=j].to_vec();
@@ -510,7 +516,9 @@ fn select_view(
     } else {
         stale
     };
-    let check_batch = initialized && last > 0 && r.expected >= 2 && !boundary_expired;
+    // A selected chat can receive a whole series of photos after the first
+    // badge or without one. Check page continuity independently of the count.
+    let check_path = initialized && last > 0 && !boundary_expired;
     let photos = &waiting["short_photos"];
     let photo_retries = if photos["last_id"] == last && photos["expected"] == r.expected {
         photos["reads"].as_u64().unwrap_or(0)
@@ -578,6 +586,7 @@ fn select_view(
         return Ok((fresh(db, r, h, false, &[], None)?, true));
     }
     loop {
+        let mut photo_gap = false;
         if pages > 0 {
             let Some(page) = h.next()? else {
                 pages -= 1;
@@ -594,7 +603,7 @@ fn select_view(
             // A permissive history join can concatenate disconnected pages or
             // collapse two copies of one photo. Check the path to the anchor
             // even if the latest page already satisfied the badge.
-            let verify = check_batch
+            let verify = check_path
                 && (photo_retries > 0 || older.iter().chain(&all).any(incoming_photo));
             let filling = r.expected > 0 && sequence::counted(&unread_pool) < r.expected;
             let mut connected_count = None;
@@ -603,7 +612,9 @@ fn select_view(
                 if let Some(joined) =
                     sequence::fresh_join(older.clone(), &last_page, pool, page.shift)
                 {
-                    if verify {
+                    // A measured shift alone can concatenate two disjoint
+                    // screens. A batch of images needs an overlapping slot.
+                    if verify && joined.len() < older.len() + pool.len() {
                         connected_count = Some(sequence::counted(&joined));
                     }
                     if filling {
@@ -615,7 +626,8 @@ fn select_view(
             }
             let prev_len = all.len();
             all = sequence::join(older.clone(), &all, page.shift);
-            if verify && connected_count != Some(sequence::counted(&all))
+            photo_gap = verify && connected_count != Some(sequence::counted(&all));
+            if photo_gap && r.expected >= 2
                 || all.len() == prev_len + older.len()
                     && sequence::shared_slot(&older, &last_page, page.shift)
             {
@@ -772,6 +784,12 @@ fn select_view(
                 }
             }
         }
+        // With a small or missing badge, photos seen only *before* a
+        // confirmed boundary must not stall the existing text-only matcher.
+        if photo_gap && anchor.is_none_or(|i| all[i + 1..].iter().any(incoming_photo)) {
+            h.restore()?;
+            return Err(Error::Viewport(GAP.into()));
+        }
         if old_first && !evidence && !overdue {
             h.restore()?;
             return unconfirmed(db, g, waiting, r.epoch, searched);
@@ -841,7 +859,8 @@ fn select_view(
             h.restore()?;
             // Include the anchor itself when the only visible photo is
             // already read. Never move that boundary backwards to fill a badge.
-            if check_batch
+            if check_path
+                && r.expected >= 2
                 && (photo_retries > 0 || all[i..].iter().any(incoming_photo))
                 && sequence::counted(&all[i + 1..]) < r.expected
                 && !overdue
@@ -1175,6 +1194,73 @@ mod tests {
                 }
             }
             assert_eq!((case.history.calls, case.history.restores), (4, 4));
+        }
+    }
+
+    #[test]
+    fn fs_read_147_disconnected_photos_with_a_small_or_missing_badge() {
+        for mode in MODES {
+            for expected in [1, 0] {
+                let mut case = ReaderCase::new(mode, SEEN);
+                let latest = page(vec![photo(7), photo(8)], 0);
+                // The first read saw the anchor and only photos 1..=5.
+                // An open chat need not display a badge for the rest.
+                for shift in [None, Some(520)] {
+                    case.history.older = Some(Older {
+                        rows: page(through(5), 1),
+                        shift,
+                        at: AT.into(),
+                    });
+                    case.retry(&latest, expected, GAP);
+                }
+
+                let older = page(through(7), 1);
+                let delta = older.last().unwrap().bounds[1] - latest[0].bounds[1];
+                case.history.older = Some(Older {
+                    rows: older,
+                    shift: Some(delta),
+                    at: AT.into(),
+                });
+                assert_photos(&case.read(&latest, expected).unwrap(), 8);
+                assert_eq!((case.history.calls, case.history.restores), (3, 3));
+            }
+        }
+    }
+
+    #[test]
+    fn fs_read_154_stale_cursor_needs_a_real_overlap_for_an_incomplete_photo_batch() {
+        for mode in MODES {
+            let mut case = ReaderCase::new(mode, "2026-01-15T08:59:59+09:00");
+            let latest = page(vec![photo(7), photo(8)], 0);
+            case.history.older = Some(Older {
+                rows: page(through(5), 1),
+                shift: Some(520),
+                at: AT.into(),
+            });
+            case.retry(&latest, 8, GAP);
+            assert_eq!(case.history.calls, 1);
+        }
+    }
+
+    #[test]
+    fn fs_read_150_old_photos_do_not_block_a_new_single_text() {
+        for mode in MODES {
+            for expected in [0, 1] {
+                let mut case = ReaderCase::new(mode, SEEN);
+                let text = "A long unique synthetic question about an English sentence.";
+                let latest = page(vec![message("left", text)], 0);
+                let mut older = through(0);
+                older.push(message("left", text));
+                case.history.older = Some(Older {
+                    rows: page(older, 1),
+                    shift: Some(-1),
+                    at: AT.into(),
+                });
+                let rows = case.read(&latest, expected).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].text, text);
+                assert_eq!((case.history.calls, case.history.restores), (1, 1));
+            }
         }
     }
 

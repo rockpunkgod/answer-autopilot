@@ -55,6 +55,7 @@ pub(super) fn action(
                     "lease_id":lease_id(&current)?}),
             )?;
             if !truthy(&current) {
+                super::performance::interrupt(&tx)?;
                 event(
                     &tx,
                     rt,
