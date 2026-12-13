@@ -310,7 +310,7 @@ fn checked_reread(db: &Connection, r: &Request<'_>) -> Result<Option<usize>> {
         let prior = ledger::kv(db, &key)?.unwrap_or(Value::Null);
         if r.group_state["last_error"] != SAME_BADGE
             || prior["signature"] != r.signature || prior["expected"] != r.expected
-            || !prior["last"].as_f64().is_some_and(|t| (r.epoch - t).abs() <= LAPSED)
+            || !prior["last"].as_f64().is_some_and(|t| (0.0..=LAPSED).contains(&(r.epoch - t)))
         {
             put(db, &key, &json!({
                 "signature": r.signature, "expected": r.expected, "last": r.epoch,
@@ -386,7 +386,10 @@ fn select_view(
     let sent_screen = screen_tail.map(|t| read_anchor::with_sent_text(t, &ledger));
     // Reads since the last completed one that had no such evidence and no read position.
     let waiting = crate::cursor::ledger::kv(db, &unconfirmed_key(g))?
-        .filter(|w| w["last"].as_f64().is_some_and(|t| r.epoch - t <= LAPSED))
+        .filter(|w| w["last"].as_f64().is_some_and(|t| {
+            (0.0..=LAPSED).contains(&(r.epoch - t))
+                && w["since"].as_f64().is_none_or(|since| since <= t)
+        }))
         .unwrap_or(Value::Null);
     let unconfirmed_reads = waiting["reads"].as_u64().unwrap_or(0);
     let searched = waiting["searched"] == true;

@@ -95,6 +95,12 @@ fn idle_activity(db: &Connection, in_answer_window: bool) -> Result<()> {
     activity(db, &message, &Value::Null, &Value::Null)
 }
 pub fn paused(db: &mut Connection, time: f64) -> Result<Option<&'static str>> {
+    paused_with_clock(db, || time)
+}
+fn paused_with_clock(
+    db: &mut Connection,
+    clock: impl FnOnce() -> f64,
+) -> Result<Option<&'static str>> {
     if ledger::kv(db, "paused")?.as_ref().is_some_and(truthy) {
         return Ok(Some("已暂停"));
     }
@@ -105,13 +111,20 @@ pub fn paused(db: &mut Connection, time: f64) -> Result<Option<&'static str>> {
         return Ok(None);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !overview::holder(&tx, time)
-        .map_err(|e| error(e.message))?
-        .is_null()
-    {
-        return Ok(Some("手机正在操作企业微信窗口，程序暂停读取和发送"));
+    // A phone can renew its lease while the worker waits for the writer.
+    // Sample time and read both flags again under that same transaction.
+    if ledger::kv(&tx, "paused")?.as_ref().is_some_and(truthy) {
+        return Ok(Some("已暂停"));
     }
     if let Some(old) = ledger::kv(&tx, "remote:takeover")?.filter(truthy) {
+        let active = overview::active_holder(old.clone(), clock());
+        if !active.is_null() {
+            if active != old {
+                put(&tx, "remote:takeover", &active)?;
+            }
+            tx.commit()?;
+            return Ok(Some("手机正在操作企业微信窗口，程序暂停读取和发送"));
+        }
         tx.execute("DELETE FROM kv WHERE key='remote:takeover'", [])?;
         event(
             &tx,
@@ -454,11 +467,14 @@ impl State {
         stop: &AtomicBool,
     ) -> Result<f64> {
         self.reader.scan(db, &mut ui.desktop, st)?;
-        let time = epoch();
-        if time - self.last_deadline >= 30. {
-            self.last_deadline = time;
-            watch_deadlines(db, st, time)?;
+        let check_at = epoch();
+        if check_at < self.last_deadline || check_at - self.last_deadline >= 30. {
+            self.last_deadline = check_at;
+            watch_deadlines(db, st, check_at)?;
         }
+        // Deadline queries can wait on SQLite. Pair a fresh wall time with
+        // the reader's monotonic sample after that wait.
+        let time = epoch();
         let ready = self.reader.ready(db, st, time)?;
         let sends = queue::schedule(
             db,
@@ -747,7 +763,7 @@ pub fn run(
             if in_answer_window {
                 background.probe(db, &st, time)?;
             }
-            if let Some(reason) = paused(db, time)? {
+            if let Some(reason) = paused_with_clock(db, epoch)? {
                 activity(db, reason, &Value::Null, &Value::Null)?;
                 return Ok(number(&st, "poll_seconds", 15.).clamp(1., 4.));
             }
@@ -801,6 +817,42 @@ pub fn run(
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+    #[test]
+    fn fs_infra_043_takeover_clock_is_sampled_under_lock_and_keeps_new_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autopilot.db");
+        let mut store = Store::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.busy_timeout(Duration::ZERO).unwrap();
+        let key = "remote:takeover";
+        let mixed =
+            json!({"name":"fixture","device":"phone","since":9900.,"input":9990.,"seen":6401.});
+        store.put(key, &mixed).unwrap();
+        let reason = paused_with_clock(store.connection_mut(), || {
+            let err = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            6402.
+        })
+        .unwrap();
+        assert!(reason.is_some());
+        let corrected = store.get(key).unwrap().unwrap();
+        assert_eq!(corrected["seen"], 6401.);
+        assert_eq!(corrected["input"], 6401.);
+        assert_eq!(corrected["since"], 6311.);
+        drop(store);
+        let mut restarted = Store::open(&path).unwrap();
+        assert!(paused(restarted.connection_mut(), 6446.).unwrap().is_some());
+        assert_eq!(restarted.get(key).unwrap(), Some(corrected));
+        assert!(
+            paused(restarted.connection_mut(), 6446.1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn archive_idle_sweep_and_waiting_activity() {
         let dir = tempfile::tempdir().unwrap();

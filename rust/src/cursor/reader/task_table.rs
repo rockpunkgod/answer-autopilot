@@ -103,6 +103,6 @@ impl Reader {
             )
         }
         result.push(json!({"name":"context","kind":"context","group":job.map(|j|&j.group),"state":if job.is_some(){"READY"}else{"BLOCKED"},"priority":job.map_or(2,|j|j.priority),"wait":retry.map(|at| (at-when).round_ties_even() as i64),"last_run":t.map_or(0.,|t|t.last_run),"runs":t.map_or(0,|t|t.runs),"note":note}));
-        Ok((result, (deadline - when).max(0.3)))
+        Ok((result, (deadline - when).clamp(0.3, 4.)))
     }
 }

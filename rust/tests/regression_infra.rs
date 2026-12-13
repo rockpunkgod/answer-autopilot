@@ -1264,6 +1264,192 @@ fn fs_infra_004_workbench_local_api_and_lan_sensitive_route_blocking() {
     }
 }
 
+#[cfg(all(windows, feature = "native-ocr"))]
+#[test]
+fn fs_infra_041_disconnected_phone_after_clock_rollback_holds_for_one_heartbeat_timeout() {
+    use answer_autopilot::cursor::kernel::paused;
+    use answer_autopilot::overview::remote_state;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let original =
+        json!({"device":"a","name":"fixture","since":9910., "input":9950., "seen":10000.});
+    let key = "remote:takeover";
+    store.put(key, &original).unwrap();
+    store.put("paused", &json!(true)).unwrap();
+    assert_eq!(
+        paused(store.connection_mut(), 6400.).unwrap(),
+        Some("已暂停")
+    );
+    assert_eq!(store.get(key).unwrap(), Some(original.clone()));
+    store.put("paused", &json!(false)).unwrap();
+    let view = remote_state(store.connection(), "a", 6400.).unwrap();
+    assert_eq!(view["holder"]["mine"], true);
+    assert_eq!(
+        store.get(key).unwrap(),
+        Some(original.clone()),
+        "read-only view"
+    );
+    assert!(paused(store.connection_mut(), 6400.).unwrap().is_some());
+    assert!(paused(store.connection_mut(), 6445.).unwrap().is_some());
+    assert!(paused(store.connection_mut(), 6445.1).unwrap().is_none());
+    assert!(store.get(key).unwrap().is_none());
+    assert_eq!(view["holder"]["idle_left"], 130);
+    assert_eq!(store.get("paused").unwrap(), Some(json!(false)));
+}
+
+#[test]
+fn fs_infra_042_phone_heartbeat_across_clock_change_preserves_owner_and_idle_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Workbench::open(dir.path(), dir.path()).unwrap();
+    let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let key = "remote:takeover";
+    let health = json!({});
+    let post = |app: &mut Workbench, path: &str, who: &str, seconds: i64| {
+        let rt = Runtime {
+            moment: DateTime::from_timestamp(seconds, 0).unwrap(),
+            pid: 1,
+            started_at: "",
+            worker_alive: true,
+            worker_restarts: 0,
+            health: &health,
+        };
+        app.post(
+            path,
+            &json!({}),
+            &json!({"id":who,"name":"fixture"}),
+            &rt,
+            &mut MockHost,
+        )
+    };
+    let state =
+        |when| answer_autopilot::overview::remote_state(store.connection(), "a", when).unwrap();
+    for (since, input, limit) in [(9800., 9850., 30.), (8210., 10000., 10.)] {
+        store
+            .put(
+                key,
+                &json!({"device":"a","name":"fixture","since":since,"input":input,"seen":10000.}),
+            )
+            .unwrap();
+        assert!(post(&mut app, "/api/remote/take", "b", 6400).is_err());
+        post(&mut app, "/api/remote/heartbeat", "a", 6400).unwrap();
+        assert_eq!(state(6400. + limit)["holder"]["mine"], true);
+        assert!(state(6400. + limit + 0.01)["holder"].is_null());
+    }
+    post(&mut app, "/api/remote/release", "a", 6500).unwrap();
+    let take = post(&mut app, "/api/remote/take", "a", 6500).unwrap();
+    let first = store.get(key).unwrap().unwrap()["lease_id"].clone();
+    assert!(first.is_string());
+    assert!(!String::from_utf8(take.bytes).unwrap().contains("lease_id"));
+    post(&mut app, "/api/remote/heartbeat", "a", 6500).unwrap();
+    post(&mut app, "/api/remote/take", "a", 6500).unwrap();
+    assert_eq!(store.get(key).unwrap().unwrap()["lease_id"], first);
+    post(&mut app, "/api/remote/release", "a", 6500).unwrap();
+    post(&mut app, "/api/remote/take", "a", 6500).unwrap();
+    assert_ne!(store.get(key).unwrap().unwrap()["lease_id"], first);
+}
+
+#[test]
+fn fs_infra_044_stale_phone_input_cannot_operate_after_handoff() {
+    struct ClockHost {
+        store: Store,
+        handoff: std::cell::Cell<Option<u8>>,
+        actions: usize,
+    }
+    impl Host for ClockHost {
+        fn remote_now(&self, _: f64) -> f64 {
+            // Only the second clock query follows the commit. Simulate another
+            // device acquiring the lease between renewal and input.
+            if self.handoff.get() == Some(1) {
+                self.handoff.set(Some(0));
+            } else if self.handoff.get() == Some(0) {
+                self.store
+                    .put(
+                        "remote:takeover",
+                        &json!({
+                            "device":"b","name":"other","since":6402.,"input":6402.,"seen":6402.,
+                            "lease_id":"new-lease"
+                        }),
+                    )
+                    .unwrap();
+                self.handoff.set(None);
+            }
+            6402.
+        }
+        fn execute(
+            &mut self,
+            op: HostOperation,
+            _: &Settings,
+            _: &Connection,
+            _: &Value,
+        ) -> Result<Value, ApiError> {
+            assert!(matches!(op, HostOperation::RemoteInput));
+            self.actions += 1;
+            Ok(json!({}))
+        }
+        fn frame(&mut self, _: &Settings, _: Option<&str>) -> Result<Vec<u8>, ApiError> {
+            unreachable!()
+        }
+        fn fetch_balance(&mut self, _: &str) -> Result<HttpBalance, String> {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Workbench::open(dir.path(), dir.path()).unwrap();
+    let mut host = ClockHost {
+        store: Store::open(&dir.path().join("autopilot.db")).unwrap(),
+        handoff: Some(1).into(),
+        actions: 0,
+    };
+    let key = "remote:takeover";
+    host.store
+        .put(
+            key,
+            &json!({"device":"a","name":"fixture","since":6390.,"input":6401.,"seen":6401.}),
+        )
+        .unwrap();
+    host.store
+        .put("activity:window", &json!({"what":"手机正在操作"}))
+        .unwrap();
+    let rt = Runtime {
+        moment: DateTime::from_timestamp(10000, 0).unwrap(),
+        pid: 1,
+        started_at: "",
+        worker_alive: true,
+        worker_restarts: 0,
+        health: &Value::Null,
+    };
+    let mut input = |who: &str, host: &mut ClockHost| {
+        app.post(
+            "/api/remote/input",
+            &json!({}),
+            &json!({"id":who}),
+            &rt,
+            host,
+        )
+    };
+    assert!(input("a", &mut host).is_err());
+    assert_eq!(host.store.get(key).unwrap().unwrap()["device"], "b");
+    assert!(input("a", &mut host).is_err());
+    assert_eq!(host.actions, 0);
+    input("b", &mut host).unwrap();
+    assert_eq!(host.actions, 1);
+    // Hand the window back and reacquire it on the same device, even at
+    // exactly the same wall time. The earlier input belongs to the old lease.
+    host.store
+        .put(
+            key,
+            &json!({"device":"b","name":"other","since":6402.,
+        "input":6402.,"seen":6402.,"lease_id":"old-lease"}),
+        )
+        .unwrap();
+    host.handoff.set(Some(1));
+    assert!(input("b", &mut host).is_err());
+    assert_eq!(host.actions, 1);
+    input("b", &mut host).unwrap();
+    assert_eq!(host.actions, 2);
+}
+
 #[test]
 fn fs_infra_022_retry_during_submission_keeps_receipt_current() {
     use answer_autopilot::cursor::{journal, ledger};

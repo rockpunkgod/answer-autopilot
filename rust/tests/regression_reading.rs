@@ -2764,6 +2764,38 @@ mod paging {
     }
 
     #[test]
+    fn fs_read_105_clock_rollback_cannot_keep_future_viewport_evidence() {
+        let (dir, mut store) = fixture(&[("right", STORED)], &[], "2025-12-31T15:22:00+09:00");
+        let start = utc("2026-01-01T00:50:00+09:00").timestamp() as f64;
+        let key = format!("unconfirmed_reads:{GROUP}");
+        for (since, last) in [(start + 3500., start + 3600.), (start + 30., start - 1.)] {
+            store
+                .put(
+                    &key,
+                    &json!({
+                        "since": since, "last": last, "searched": true, "reads": 5,
+                    }),
+                )
+                .unwrap();
+            let read = attempt_at(
+                &dir,
+                &mut store,
+                vec![message("right", "", "合成的另一个画面")],
+                false,
+                0,
+                0,
+            );
+            let (err, pages) = read.unwrap_err();
+            assert!(err.to_string().contains("最新位置未确认"));
+            assert_eq!(pages, 0);
+            let wait = store.get(&key).unwrap().unwrap();
+            assert_eq!(wait["reads"], 1);
+            assert_eq!(wait["since"].as_f64(), Some(start));
+            assert_eq!(wait["searched"], false);
+        }
+    }
+
+    #[test]
     fn fs_read_053_stale_shadow_search_budget_and_capture() {
         use answer_autopilot::cursor::reader::{Reader, record_read};
 

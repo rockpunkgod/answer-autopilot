@@ -12,6 +12,39 @@ fn previous(db: &Connection, q: &Value) -> Result<Value> {
         .unwrap_or_default())
 }
 
+// Only touch the retry from this lookup revision. A running worker knows
+// the shift. At startup only deadlines beyond one whole delay are invalid.
+pub(super) fn bound_retries(
+    db: &Connection,
+    group: &str,
+    now: f64,
+    observed: f64,
+    shift: f64,
+    active: Option<&Value>,
+) -> Result<()> {
+    for q in rows(
+        db,
+        "SELECT id,group_name,student,updated_at,next_try_at FROM questions
+         WHERE status='NEEDS_CONTEXT' AND context_searched=0 AND group_name=? AND next_try_at>?",
+        params![group, now],
+    )? {
+        if active.is_some_and(|a| a["id"] == q["id"] && a["updated_at"] == q["updated_at"]) {
+            continue;
+        }
+        if let Some(waits) = previous(db, &q)?["waits"].as_u64() {
+            let delay = schedule::retry_delay(waits).min(60.);
+            if let Some(due) = q["next_try_at"]
+                .as_f64()
+                .filter(|&t| shift < 0. || t > observed + delay)
+            {
+                let corrected = (due + shift).min(observed + delay).max(0.);
+                advance(db, &q, Some(corrected), false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Step {
     pub turn: usize,
     pub notches: i32,
@@ -366,6 +399,170 @@ mod tests {
         assert_eq!(current["ack_state"], "SENT");
         assert_eq!(current["context_searched"], 1);
         assert!(current["plan"].is_null() && current["context_plan"].is_null());
+    }
+
+    #[test]
+    fn fs_read_104_clock_restart_bounds_context_retry_without_reopening_the_ticket() {
+        let (_dir, mut store, st) = fixture();
+        let db = store.connection_mut();
+        let mut reader = Reader::default();
+        let error = Error::Navigation("WECOM_NOT_RUNNING".into());
+        failed(db, &row(db), &error, 10_000.).unwrap();
+        let pending = |r: &mut Reader, when| {
+            r.ready(db, &st, when)
+                .unwrap()
+                .iter()
+                .any(|j| j.kind == "context")
+        };
+        assert!(!pending(&mut reader, 6404.));
+        assert!(!pending(&mut reader, 6413.99));
+        assert!(pending(&mut reader, 6414.));
+        let q = row(db);
+        assert_eq!(q["status"], "NEEDS_CONTEXT");
+        assert_eq!(q["ack_state"], "SENT");
+        assert_eq!(q["plan"], "plan");
+        assert_eq!(q["context_plan"], "context");
+        assert_eq!(previous(db, &q).unwrap()["waits"], 1);
+    }
+
+    #[test]
+    fn fs_read_108_clock_never_releases_unrelated_or_reviewed_context() {
+        for case in [
+            "revision",
+            "review",
+            "closed",
+            "mode",
+            "untracked",
+            "answered",
+            "restarted",
+        ] {
+            let (_dir, mut store, mut st) = fixture();
+            let db = store.connection_mut();
+            let error = Error::Navigation("WECOM_NOT_RUNNING".into());
+            for index in 0..5 {
+                failed(db, &row(db), &error, 10_000. + 100. * index as f64).unwrap();
+            }
+            match case {
+                "revision" => {
+                    db.execute("UPDATE questions SET updated_at=124", [])
+                        .unwrap();
+                }
+                "review" => put(db, "review:1", &json!(true)).unwrap(),
+                "closed" => {
+                    db.execute("UPDATE groups SET enabled=0", []).unwrap();
+                }
+                "mode" => {
+                    st.values["test_mode"] = json!(true);
+                    st.values["test_group"] = json!("another");
+                }
+                "untracked" => {
+                    db.execute("DELETE FROM kv WHERE key='context_attempts:1'", [])
+                        .unwrap();
+                }
+                "answered" => {
+                    db.execute("UPDATE questions SET status='ANSWERED'", [])
+                        .unwrap();
+                }
+                _ => (),
+            }
+            let mut before = row(db);
+            assert_eq!(before["next_try_at"], 10_460.);
+            let jobs = |when| {
+                Reader::default()
+                    .ready(db, &st, when)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|j| j.kind == "context")
+                    .count()
+            };
+            assert_eq!(jobs(6800.), 0, "{case}");
+            assert_eq!(jobs(6859.9), 0, "{case}");
+            if case == "restarted" {
+                assert_eq!(jobs(6860.), 1);
+                before["next_try_at"] = json!(6860.);
+            }
+            assert_eq!(row(db), before, "{case}");
+        }
+    }
+
+    #[test]
+    fn fs_read_110_clock_preserves_context_wait_across_isolation_and_rollback() {
+        for (isolated, after) in [
+            (true, 6459.),
+            (false, 6459.),
+            (true, 10_029.),
+            (false, 10_029.),
+        ] {
+            let (_dir, mut store, mut st) = fixture();
+            let db = store.connection_mut();
+            let mut reader = Reader::default();
+            let error = Error::Navigation("WECOM_NOT_RUNNING".into());
+            for i in 0..5 {
+                failed(db, &row(db), &error, 9600. + i as f64 * 100.).unwrap();
+            }
+            let base = std::time::Instant::now();
+            reader
+                .scheduling
+                .sync_clock(db, &st, 10_000., base)
+                .unwrap();
+            st.values["test_mode"] = json!(isolated);
+            reader
+                .scheduling
+                .sync_clock(db, &st, after, base + std::time::Duration::from_secs(59))
+                .unwrap();
+            if isolated {
+                assert_eq!(row(db)["next_try_at"], 10_060.);
+            }
+            st.values["test_mode"] = json!(false);
+            let mut pending = |when| {
+                reader
+                    .ready(db, &st, when)
+                    .unwrap()
+                    .iter()
+                    .any(|j| j.kind == "context")
+            };
+            assert!(!pending(after + 0.9));
+            assert!(pending(after + 1.));
+            assert_eq!(row(db)["next_try_at"], after + 1.);
+        }
+    }
+
+    #[test]
+    fn fs_read_111_active_lookup_keeps_its_revision_until_the_new_retry_is_written() {
+        let (_dir, mut store, st) = fixture();
+        let db = store.connection_mut();
+        let mut reader = Reader::default();
+        let error = Error::Navigation("WECOM_NOT_RUNNING".into());
+        failed(db, &row(db), &error, 9990.).unwrap();
+        let original = row(db);
+        let tick = std::time::Instant::now();
+        reader
+            .scheduling
+            .sync_clock(db, &st, 10_000., tick)
+            .unwrap();
+        let after = tick + std::time::Duration::from_secs(5);
+        reader
+            .scheduling
+            .sync_before_result(db, &st, 6405., after, Some(&original))
+            .unwrap();
+        assert_eq!(row(db), original);
+        failed(db, &original, &error, 6405.).unwrap();
+        assert_eq!(row(db)["next_try_at"], 6425.);
+        assert_eq!(previous(db, &row(db)).unwrap()["waits"], 2);
+        assert!(
+            !reader
+                .ready(db, &st, 6424.9)
+                .unwrap()
+                .iter()
+                .any(|j| j.kind == "context")
+        );
+        assert!(
+            reader
+                .ready(db, &st, 6425.)
+                .unwrap()
+                .iter()
+                .any(|j| j.kind == "context")
+        );
     }
 
     #[test]

@@ -166,16 +166,40 @@ pub fn late_questions(db: &Connection, s: &Settings, now: f64) -> Result<Vec<Val
 }
 
 pub(crate) fn holder(db: &Connection, now: f64) -> Result<Value> {
-    let h = get(db, "remote:takeover")?;
+    Ok(active_holder(get(db, "remote:takeover")?, now))
+}
+
+// A clock change can split the record: a new heartbeat may have replaced
+// only "seen". Keep the newer part and shift the older part as a unit.
+// Reads remain pure. Only the window owner or a renewal persists the result.
+pub(crate) fn active_holder(mut h: Value, now: f64) -> Value {
+    let mut ceiling = now;
+    let mut shift = 0.;
+    for key in ["seen", "input", "since"] {
+        let Some(stamp) = h[key].as_f64() else {
+            continue;
+        };
+        shift = f64::max(shift, stamp - ceiling);
+        ceiling = stamp - shift;
+        if shift > 0. {
+            h[key] = json!(ceiling);
+        }
+    }
     if !truthy(&h)
         || now - tv(&h, "seen") > 45.
         || now - tv(&h, "input") > 180.
         || now - tv(&h, "since") > 1800.
     {
-        Ok(Value::Null)
+        Value::Null
     } else {
-        Ok(h)
+        h
     }
+}
+fn yielded(window: &Value) -> bool {
+    strv(window, "what").starts_with("手机")
+}
+pub(crate) fn window_yielded(db: &Connection) -> Result<bool> {
+    Ok(yielded(&get(db, "activity:window")?))
 }
 pub fn remote_state(db: &Connection, device: &str, now: f64) -> Result<Value> {
     let h = holder(db, now)?;
@@ -186,9 +210,7 @@ pub fn remote_state(db: &Connection, device: &str, now: f64) -> Result<Value> {
         json!({"name":h["name"],"mine":h["device"]==device,
         "idle_left":((180.-(now-tv(&h,"input"))).round_ties_even() as i64).max(0)})
     };
-    Ok(
-        json!({"holder":v,"yielded":strv(&window,"what").starts_with("手机"),"window":strv(&window,"what")}),
-    )
+    Ok(json!({"holder":v,"yielded":yielded(&window),"window":strv(&window,"what")}))
 }
 
 pub fn overview(db: &Connection, s: &Settings, rt: &Runtime) -> Result<Value> {

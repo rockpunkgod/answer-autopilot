@@ -39,7 +39,7 @@ impl WindowJobs {
             group_routing::require_ticket(&db, st, group, id).map_err(error)?;
         }
         let (_, names) = enabled(&db, st)?;
-        if !names.iter().any(|n| n == group) || paused(&mut db, epoch())?.is_some() {
+        if !names.iter().any(|n| n == group) || paused_with_clock(&mut db, epoch)?.is_some() {
             return Ok(json!({"executed":false}));
         }
         let row = if action == "context" {

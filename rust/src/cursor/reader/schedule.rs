@@ -2,6 +2,7 @@ use super::*;
 use crate::cursor::{chat, layout, navigation::reactions::ReactionView, sidebar, wecom::Frame};
 use blake2::{Blake2b, Digest, digest::consts::U16};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Notice {
     #[default]
@@ -27,8 +28,10 @@ pub(super) struct Schedule {
     pub current: String,
     pub(super) animation: Option<ReactionView>,
     tasks: BTreeMap<String, Task>,
-    sent_at: HashMap<String, f64>,
+    sent_at: HashMap<String, Instant>,
     last_scan: f64,
+    clock: Option<(f64, Instant)>,
+    deferred: BTreeMap<String, schedule_clock::Adjustment>,
     client_ready_since: Option<f64>,
     badges: BTreeMap<String, Option<u32>>,
     missing_badges: BTreeSet<String>,
@@ -44,6 +47,8 @@ pub struct ReadJob {
     pub question: Value,
     offset: f64,
 }
+#[path = "schedule_clock.rs"]
+mod schedule_clock;
 #[path = "task_table.rs"]
 mod task_table;
 impl ReadJob {
@@ -136,7 +141,9 @@ impl Task {
         // before that recovery. Repeated good frames must not cancel a new retry.
         if group["last_error"] == "WECOM_NOT_RUNNING"
             && let (Some(since), Some(failed)) = (client_ready_since, failed_at)
-            && since > failed
+            // On restart the first sidebar and a repaired retry can share
+            // the first clock sample. Never reuse it after a new read.
+            && (since > failed || self.runs == 0 && (since - failed).abs() < 1e-6)
             && since > self.last_run
             && since <= when
         {
@@ -149,7 +156,7 @@ impl Task {
             }
             if group["last_error"] == history::UNCONFIRMED
                 && let Some(wait) = ledger::kv(db, &history::unconfirmed_key(name))?
-                && let Some(since) = wait["since"].as_f64()
+                && let Some(since) = wait["since"].as_f64().filter(|&t| t <= when)
             {
                 let deadline = since + history::unconfirmed_budget(st);
                 let reads = wait["reads"].as_u64().unwrap_or(0);
@@ -261,7 +268,7 @@ impl Reader {
     pub fn mark_sent(&mut self, g: &str) {
         self.scheduling.animation = None;
         self.scheduling.current = g.into();
-        self.scheduling.sent_at.insert(g.into(), epoch());
+        self.scheduling.sent_at.insert(g.into(), Instant::now());
     }
     pub fn notify(&mut self, g: &str, why: &str, urgent: bool, when: f64) {
         use std::collections::btree_map::Entry;
@@ -409,7 +416,7 @@ impl Reader {
         }
         task.observed_view = Some(sig);
         if changed {
-            let own = when - self.scheduling.sent_at.get(g).copied().unwrap_or(0.) < 10.;
+            let own = self.scheduling.recently_sent(g, Instant::now());
             self.notify(
                 g,
                 if own {
@@ -450,7 +457,7 @@ impl Reader {
         if animation_allowed
             && !backing_off
             && !self.scheduling.badges.contains_key(&g)
-            && when - self.scheduling.sent_at.get(&g).copied().unwrap_or(0.) >= 10.
+            && !self.scheduling.recently_sent(&g, Instant::now())
             && self
                 .scheduling
                 .animation
@@ -471,6 +478,7 @@ impl Reader {
         st: &Settings,
     ) -> Result<()> {
         let when = epoch();
+        self.scheduling.sync_clock(db, st, when, Instant::now())?;
         if when - self.scheduling.last_scan < 4. {
             return Ok(());
         }
@@ -536,13 +544,14 @@ impl Reader {
     }
     /// A group's first unread alert breaks ties between ordinary polls only.
     pub fn ready(&mut self, db: &Connection, st: &Settings, when: f64) -> Result<Vec<ReadJob>> {
+        self.scheduling.sync_clock(db, st, when, Instant::now())?;
         let configured = st.values["groups"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .collect::<BTreeSet<_>>();
-        let groups = rows(
+        let mut groups = rows(
             db,
             "SELECT name,enabled,retry_at,last_error,error_count FROM groups ORDER BY name",
             [],
@@ -550,6 +559,7 @@ impl Reader {
         .into_iter()
         .filter(|g| configured.contains(s(g, "name")))
         .collect::<Vec<_>>();
+        self.scheduling.resume_groups(db, st, &mut groups, when)?;
         let enabled = groups
             .iter()
             .filter(|g| crate::duty::group_on(st, g))
@@ -688,6 +698,13 @@ impl Reader {
     ) -> Result<bool> {
         let g = &job.group;
         let time = epoch();
+        self.scheduling.sync_before_result(
+            db,
+            st,
+            time,
+            Instant::now(),
+            (job.kind == "context").then_some(&job.question),
+        )?;
         let task = self.scheduling.tasks.entry(job.name.clone()).or_default();
         let note = task.start(time);
         if job.kind == "context" {
@@ -695,7 +712,10 @@ impl Reader {
                 Ok(applied) => Ok(applied),
                 Err(e) => {
                     cancelled(stop)?;
-                    context::failed(db, &job.question, &e, epoch())?;
+                    let when = self
+                        .scheduling
+                        .before_context_retry(db, st, &job.question)?;
+                    context::failed(db, &job.question, &e, when)?;
                     Ok(false)
                 }
             };
@@ -718,7 +738,12 @@ impl Reader {
         if failure.is_some() {
             cancelled(stop)?;
         }
-        record_read(db, g, failure.as_ref(), epoch(), &now())?;
+        // If the clock changed during OCR, translate the previous deadlines
+        // before recording the result in the new time frame.
+        let finished = epoch();
+        self.scheduling
+            .sync_clock(db, st, finished, Instant::now())?;
+        record_read(db, g, failure.as_ref(), finished, &now())?;
         if failure.is_some() {
             return Ok(false);
         }
@@ -959,6 +984,227 @@ mod tests {
     }
 
     #[test]
+    fn fs_read_103_clock_restart_bounds_only_the_affected_read_retry() {
+        for (error, delay, early) in [
+            (Error::Navigation("WECOM_NOT_RUNNING".into()), 300., true),
+            (Error::Viewport("WECOM_NOT_RUNNING".into()), 300., true),
+            (Error::Navigation("GROUP_NOT_FOUND".into()), 300., false),
+            (Error::Viewport("unsettled".into()), 300., false),
+            (Error::Navigation("first".into()), 10., false),
+        ] {
+            let (_dir, store, st, mut reader) = fixture();
+            let db = store.connection();
+            if delay == 300. {
+                db.execute("UPDATE groups SET error_count=5", []).unwrap();
+            }
+            record_read(db, GROUP, Some(&error), 10_000., "fixture").unwrap();
+            let now = if delay == 300. { 6404. } else { 9940. };
+            let due = if early { now + 10. } else { now + delay };
+            reader.scheduling.client_available(now);
+            let jobs = reader.ready(db, &st, now).unwrap();
+            assert!(jobs.is_empty());
+            let (table, _) = reader.table(db, &st, now, &jobs).unwrap();
+            assert_eq!(table[0]["wait"], (due - now) as i64, "{error}");
+            assert!(!dispatched(&mut reader, db, &st, due - 0.1));
+            assert!(dispatched(&mut reader, db, &st, due));
+            // A second restart cannot move the corrected deadline again.
+            let mut fresh = Reader::default();
+            fresh.scheduling.client_available(now + 1.);
+            assert!(!dispatched(&mut fresh, db, &st, due - 0.1));
+            assert!(dispatched(&mut fresh, db, &st, due));
+            if early {
+                start_read(&mut reader, due);
+                record_read(db, GROUP, Some(&error), due + 1., "fixture").unwrap();
+                reader.scheduling.client_available(due + 15.);
+                assert!(!dispatched(&mut reader, db, &st, due + 15.));
+            }
+        }
+    }
+
+    #[test]
+    fn fs_read_106_running_clock_preserves_scan_and_read_intervals_across_two_rollbacks() {
+        use std::time::Duration;
+        let (_dir, mut store, st, mut reader) = fixture();
+        let db = store.connection_mut();
+        let initial = Instant::now();
+        let sent = initial - Duration::from_secs(11);
+        let t = 10_000.;
+        record_read(db, GROUP, None, t, "fixture").unwrap();
+        reader.scheduling.sync_clock(db, &st, t, initial).unwrap();
+        reader.scheduling.last_scan = t;
+        reader.scheduling.client_available(t - 20.);
+        reader.scheduling.sent_at.insert(GROUP.into(), sent);
+        start_read(&mut reader, t);
+        let task = reader.scheduling.tasks.get_mut("read:fixture").unwrap();
+        task.release = t + 120.;
+        task.candidate_view = Some((t, "previous".into()));
+        reader.set_read_view(GROUP, Some("original".into()));
+        reader
+            .scheduling
+            .sync_clock(db, &st, 6402., initial + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(reader.scheduling.last_scan, 6400.);
+        assert_eq!(reader.table(db, &st, 6402., &[]).unwrap().1, 2.);
+        reader
+            .observe_badges(
+                db,
+                BTreeMap::from([(GROUP.into(), Some(1))]),
+                &BTreeSet::new(),
+                6402.,
+            )
+            .unwrap();
+        reader
+            .scheduling
+            .sync_clock(db, &st, 5809., initial + Duration::from_secs(9))
+            .unwrap();
+        let state = &reader.scheduling;
+        let task = &state.tasks["read:fixture"];
+        assert_eq!(state.client_ready_since, Some(5780.));
+        assert!(state.recently_sent(GROUP, sent + Duration::from_secs(9)));
+        assert!(!state.recently_sent(GROUP, sent + Duration::from_secs(10)));
+        assert_eq!(task.last_run, 5800.);
+        assert_eq!(task.release, 5920.);
+        assert_eq!(task.notified_at, 5802.);
+        assert!(task.candidate_view.is_none());
+        assert!(!dispatched(&mut reader, db, &st, 5809.));
+        assert!(dispatched(&mut reader, db, &st, 5810.));
+        start_read(&mut reader, 5810.);
+        reader.observe_view(GROUP, "actual new chat".into(), false, 5806., 5810.);
+        assert!(reader.scheduling.tasks["read:fixture"].notice == Notice::Urgent);
+        assert!(!dispatched(&mut reader, db, &st, 5819.99));
+        assert!(dispatched(&mut reader, db, &st, 5820.));
+    }
+
+    #[test]
+    fn fs_read_107_clock_keeps_elapsed_backoff_and_only_real_recovery_wakes_groups() {
+        use std::time::Duration;
+        for recovered in [false, true] {
+            let (_dir, store, st, mut reader) = fixture();
+            let db = store.connection();
+            let t = Instant::now();
+            reader.scheduling.sync_clock(db, &st, 10_000., t).unwrap();
+            reader.scheduling.client_available(9999.);
+            start_read(&mut reader, 10_000.);
+            let error = Error::Navigation("WECOM_NOT_RUNNING".into());
+            db.execute("UPDATE groups SET error_count=5", []).unwrap();
+            record_read(db, GROUP, Some(&error), 10_000., "fixture").unwrap();
+            let retry = || {
+                db.query_row("SELECT retry_at FROM groups", [], |r| r.get::<_, f64>(0))
+                    .unwrap()
+            };
+            assert_eq!(retry(), 10_300.);
+            reader
+                .scheduling
+                .sync_clock(db, &st, 6430., t + Duration::from_secs(30))
+                .unwrap();
+            assert_eq!(retry(), 6700.);
+            reader.scheduling.client_available(6431.);
+            assert!(!dispatched(&mut reader, db, &st, 6431.));
+            if recovered {
+                reader.scheduling.client_missing();
+                reader.scheduling.client_available(6432.);
+                assert!(dispatched(&mut reader, db, &st, 6432.));
+            } else {
+                assert!(!dispatched(&mut reader, db, &st, 6699.99));
+                assert!(dispatched(&mut reader, db, &st, 6700.));
+            }
+            let read_at = if recovered { 6432. } else { 6700. };
+            start_read(&mut reader, read_at);
+            // A rollback during that read must not shift the subsequent result twice.
+            let instant = reader.scheduling.clock.unwrap().1;
+            let after = read_at - 600. + 5.;
+            reader
+                .scheduling
+                .sync_clock(db, &st, after, instant + Duration::from_secs(5))
+                .unwrap();
+            record_read(db, GROUP, Some(&error), after, "fixture").unwrap();
+            assert_eq!(retry(), after + 300.);
+            assert!(!dispatched(&mut reader, db, &st, after + 299.99));
+            assert!(dispatched(&mut reader, db, &st, after + 300.));
+        }
+    }
+
+    #[test]
+    fn fs_read_109_clock_applies_deferred_group_repair_on_resume() {
+        for restarted in [false, true] {
+            let (_dir, store, mut st, mut reader) = fixture();
+            let db = store.connection();
+            let base = Instant::now();
+            let failure = Error::Navigation("WECOM_NOT_RUNNING".into());
+            if !restarted {
+                reader
+                    .scheduling
+                    .sync_clock(db, &st, 10_000., base)
+                    .unwrap();
+                start_read(&mut reader, 10_000.);
+            }
+            db.execute("UPDATE groups SET error_count=5", []).unwrap();
+            record_read(db, GROUP, Some(&failure), 10_000., "fixture").unwrap();
+            st.values["test_mode"] = json!(true);
+            st.values["test_group"] = json!("isolated");
+            reader
+                .scheduling
+                .sync_clock(db, &st, 6404., base + std::time::Duration::from_secs(4))
+                .unwrap();
+            assert!(!dispatched(&mut reader, db, &st, 6404.));
+            let retry = || {
+                db.query_row("SELECT retry_at FROM groups", [], |r| r.get::<_, f64>(0))
+                    .unwrap()
+            };
+            assert_eq!(retry(), 10_300.);
+            reader.scheduling.client_available(6404.);
+            st.values["test_mode"] = json!(false);
+            assert_eq!(dispatched(&mut reader, db, &st, 6410.), !restarted);
+            assert!(dispatched(&mut reader, db, &st, 6414.));
+            assert_eq!(retry(), if restarted { 6704. } else { 6700. });
+        }
+    }
+
+    #[test]
+    fn fs_read_112_slow_poll_and_clock_change_during_a_send_preserve_intervals() {
+        use std::time::Duration;
+        let (_dir, store, st, mut reader) = fixture();
+        let db = store.connection();
+        let tick = Instant::now();
+        let failure = Error::Navigation("GROUP_NOT_FOUND".into());
+        reader
+            .scheduling
+            .sync_clock(db, &st, 10_000., tick)
+            .unwrap();
+        start_read(&mut reader, 10_000.);
+        record_read(db, GROUP, Some(&failure), 10_000., "fixture").unwrap();
+        // Four seconds to the next screenshot, two more for the workbench query.
+        reader
+            .scheduling
+            .sync_clock(db, &st, 10_004., tick + Duration::from_secs(4))
+            .unwrap();
+        reader
+            .scheduling
+            .sync_clock(db, &st, 10_006., tick + Duration::from_secs(6))
+            .unwrap();
+        assert!(!dispatched(&mut reader, db, &st, 10_009.99));
+        assert!(dispatched(&mut reader, db, &st, 10_010.));
+        let before = reader.scheduling.clock.unwrap().1;
+        reader.mark_sent(GROUP);
+        let sent = reader.scheduling.sent_at[GROUP];
+        reader
+            .scheduling
+            .sync_clock(db, &st, 6412., before + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(reader.scheduling.sent_at[GROUP], sent);
+        assert!(
+            reader
+                .scheduling
+                .recently_sent(GROUP, sent + Duration::from_secs(9))
+        );
+        assert!(
+            !reader
+                .scheduling
+                .recently_sent(GROUP, sent + Duration::from_secs(10))
+        );
+    }
+
+    #[test]
     fn fs_read_088_reopened_client_releases_only_the_missing_window_backoff_once() {
         let (_dir, store, st, mut reader) = fixture();
         let db = store.connection();
@@ -1090,7 +1336,10 @@ mod tests {
             );
             assert!(!reader.last_view.contains_key(GROUP));
             assert!(reader.scheduling.tasks["read:fixture"].note.is_empty());
-            reader.scheduling.sent_at.insert(GROUP.into(), START + 12.);
+            reader
+                .scheduling
+                .sent_at
+                .insert(GROUP.into(), Instant::now());
             reader.observe_view(
                 GROUP,
                 "own reply".into(),

@@ -2,6 +2,17 @@ use super::*;
 use crate::{cursor::ledger::kv, overview::holder};
 use sha2::{Digest, Sha256};
 
+// Never expose this identifier to a client. A device can release the
+// window and take it again before an earlier input has been dispatched.
+fn lease_id(current: &Value) -> Result<Value> {
+    if let Some(id) = current["lease_id"].as_str().filter(|s| !s.is_empty()) {
+        return Ok(json!(id));
+    }
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(failure)?;
+    Ok(json!(format!("{:032x}", u128::from_le_bytes(bytes))))
+}
+
 fn code() -> Result<String> {
     loop {
         let mut random = [0u8; 4];
@@ -21,12 +32,12 @@ pub(super) fn action(
     host: &mut dyn Host,
 ) -> Result<Value> {
     let who = string(device, "id");
-    let now = time(rt);
-    let mut act = false;
+    let mut input_lease = None;
     let tx = app
         .store
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = host.remote_now(time(rt));
     let current = holder(&tx, now)?;
     match path {
         "/api/remote/take" => {
@@ -40,7 +51,8 @@ pub(super) fn action(
             put(
                 &tx,
                 "remote:takeover",
-                &json!({"device":who,"name":device["name"],"since":since,"seen":now,"input":now}),
+                &json!({"device":who,"name":device["name"],"since":since,"seen":now,"input":now,
+                    "lease_id":lease_id(&current)?}),
             )?;
             if !truthy(&current) {
                 event(
@@ -77,10 +89,11 @@ pub(super) fn action(
                 let mut v = current;
                 v["seen"] = json!(now);
                 if typed {
-                    v["input"] = json!(now)
+                    v["input"] = json!(now);
+                    v["lease_id"] = lease_id(&v)?;
+                    input_lease = Some(v["lease_id"].clone());
                 }
                 put(&tx, "remote:takeover", &v)?;
-                act = typed;
             } else if typed {
                 return Err(bad("还没有接管窗口，或接管已到期"));
             }
@@ -119,9 +132,14 @@ pub(super) fn action(
         }
     }
     tx.commit()?;
-    let state = remote_state(app.store.connection(), who, now)?;
-    if act {
-        if !truthy(&state["yielded"]) {
+    let now = host.remote_now(now);
+    if let Some(lease) = input_lease {
+        let yielded = crate::overview::window_yielded(app.store.connection())?;
+        let active = holder(app.store.connection(), now)?;
+        if active["device"] != who || active["lease_id"] != lease {
+            return Err(bad("窗口接管已结束，请重新确认接管状态"));
+        }
+        if !yielded {
             return Err(bad("程序正在用窗口，做完手上这一步就让出来，请稍等几秒"));
         }
         host.execute(
@@ -132,5 +150,5 @@ pub(super) fn action(
         )?;
         return Ok(json!({"ok":true}));
     }
-    Ok(state)
+    remote_state(app.store.connection(), who, now)
 }

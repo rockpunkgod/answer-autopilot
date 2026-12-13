@@ -71,6 +71,9 @@ pub enum HostOperation {
     StopService,
 }
 pub trait Host {
+    fn remote_now(&self, request_time: f64) -> f64 {
+        request_time
+    }
     fn wecom_window_present(&self) -> Option<bool> {
         None
     }

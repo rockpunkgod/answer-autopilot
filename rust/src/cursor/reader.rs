@@ -480,8 +480,9 @@ impl Reader {
                     Ok(None) => break,
                     Err(e) if matches!(&e, Error::Viewport(s) if s == super::navigation::PAGE_GAP) => {
                         cancelled(stop)?;
+                        let when = self.scheduling.before_context_retry(db, st, q)?;
                         context::record_failure(
-                            db, q, &e, epoch(),
+                            db, q, &e, when,
                             context::Failure::Disconnected(step.turn, step.notches),
                         )?;
                         return Ok(false);
@@ -518,7 +519,8 @@ impl Reader {
         ) {
             Err(e @ (Error::Navigation(_) | Error::Input(_))) => {
                 cancelled(stop)?;
-                context::record_failure(db, q, &e, epoch(), context::Failure::Material)?;
+                let when = self.scheduling.before_context_retry(db, st, q)?;
+                context::record_failure(db, q, &e, when, context::Failure::Material)?;
                 Ok(false)
             }
             other => other,

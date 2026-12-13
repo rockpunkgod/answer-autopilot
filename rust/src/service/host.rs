@@ -220,6 +220,10 @@ pub(crate) struct SystemHost<'a> {
     pub upstream: &'a mut dyn Host,
 }
 impl Host for SystemHost<'_> {
+    fn remote_now(&self, _: f64) -> f64 {
+        chrono::Utc::now().timestamp_micros() as f64 / 1e6
+    }
+
     #[cfg(windows)]
     fn wecom_window_present(&self) -> Option<bool> {
         // Read-only. Never activate, restore, capture or send to a window.
