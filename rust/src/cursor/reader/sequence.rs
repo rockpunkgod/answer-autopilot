@@ -336,12 +336,14 @@ pub(super) fn unread_start(view: &[Bubble], count: usize) -> Option<usize> {
 }
 // A chat left open while waiting for bottom confirmation can gain messages
 // without a new badge. Keep a short sequence of opaque keys, never message bodies.
-fn incoming_keys(rows: &[Bubble]) -> impl Iterator<Item = Value> + '_ {
+fn incoming_keys(rows: &[Bubble], start: usize) -> impl Iterator<Item = Value> + '_ {
     use blake2::{Blake2b, Digest, digest::consts::U16};
     let hash = |s: &str| format!("{:x}", Blake2b::<U16>::digest(s.as_bytes()));
     rows.iter()
-        .filter(|m| !m.retained_conflict && incoming(m))
-        .map(move |m| {
+        .enumerate()
+        .skip(start)
+        .filter(|(_, m)| !m.retained_conflict && incoming(m))
+        .map(move |(i, m)| {
             let recall = (m.side == "center")
                 .then(|| read_anchor::recall(&m.text))
                 .flatten();
@@ -356,53 +358,83 @@ fn incoming_keys(rows: &[Bubble]) -> impl Iterator<Item = Value> + '_ {
             if m.fingerprint.contains('|') {
                 crate::cursor::read_quote::remember(&m.record(), &mut key);
             }
+            if let Some(prior) = i.checked_sub(1).and_then(|j| rows.get(j)) {
+                key["before"] = hash(&format!(
+                    "{}\0{}\0{}",
+                    prior.side,
+                    norm_name(prior.name()),
+                    prior.fingerprint
+                ))
+                .into();
+            }
             key
         })
 }
 
-pub(super) fn mixed_prefix(rows: &[Bubble]) -> Value {
-    json!(incoming_keys(rows).take(4).collect::<Vec<_>>())
+// Keep up to the same number of observations as a saved cursor. A short
+// repeated run is not a reliable prefix by itself.
+pub(super) fn mixed_prefix(rows: &[Bubble], start: usize) -> Value {
+    json!(incoming_keys(rows, start).take(32).collect::<Vec<_>>())
 }
 
-// Only one OCR difference or named recall, corroborated by at least two
-// unchanged rows. Another author or quoted source cannot use this fallback.
+fn same_key(a: &Value, b: &Value) -> bool {
+    ["body", "sender", "kind", "quote_key", "recall"]
+        .iter()
+        .all(|&k| a[k] == b[k])
+}
+
+// A named recall identifies a message even in a two-row request and ack.
+// An OCR change requires two distinct, unchanged witnesses. A run of identical
+// short rows must not stop the search before the actual first message.
 fn compatible_prefix(part: &[Value], prefix: &[Value]) -> bool {
-    if prefix.len() < 3 {
+    let mut changed = part.iter().zip(prefix).filter(|(v, p)| !same_key(v, p));
+    let Some((now, old)) = changed.next() else {
+        return false;
+    };
+    if changed.next().is_some() || now["sender"] != old["sender"] || old["recall"] == true {
         return false;
     }
-    let mut changed = part.iter().zip(prefix).filter(|(v, p)| v != p);
-    let Some((now, old)) = changed.next() else {
-        return true;
-    };
-    changed.next().is_none()
-        && now["sender"] == old["sender"]
-        && (now["recall"] == true
-            || old["recall"] != true
-                && now["kind"] == old["kind"]
-                && now["quote_key"] == old["quote_key"])
+    if now["recall"] == true {
+        return prefix.len() >= 2;
+    }
+    if now["kind"] != old["kind"] || now["quote_key"] != old["quote_key"] {
+        return false;
+    }
+    let mut others = part
+        .iter()
+        .zip(prefix)
+        .filter(|(v, p)| same_key(v, p))
+        .map(|(v, _)| v);
+    others
+        .next()
+        .is_some_and(|first| others.any(|v| !same_key(first, v)))
 }
 
-// Prefer an exact match. A weaker match must be unique. A missing prefix
-// asks the caller to look one page further, even if the badge already fits.
+// If the entire sequence recurs, prefer the original preceding divider or
+// message. Otherwise preserve subsequent appends from the first exact match.
 pub(super) fn mixed_count(rows: &[Bubble], prefix: &[Value], expected: usize) -> Option<usize> {
     if prefix.is_empty() {
         return Some(expected);
     }
-    let keys = incoming_keys(rows).collect::<Vec<_>>();
+    let keys = incoming_keys(rows, 0).collect::<Vec<_>>();
     let last = keys.len().checked_sub(expected)?;
-    let mut candidates = keys.windows(prefix.len()).take(last + 1);
-    let start = candidates
-        .clone()
-        .rposition(|part| part == prefix)
-        .or_else(|| {
-            let mut hits = candidates
-                .by_ref()
-                .enumerate()
-                .filter(|(_, part)| compatible_prefix(part, prefix));
-            let (i, _) = hits.next()?;
-            hits.next().is_none().then_some(i)
-        })?;
-    Some(keys.len() - start)
+    let candidates = keys.windows(prefix.len()).take(last + 1).enumerate();
+    let mut exact = None;
+    let mut partial = None;
+    let mut multiple = false;
+    for (i, part) in candidates {
+        if part.iter().zip(prefix).all(|(a, b)| same_key(a, b)) {
+            if prefix[0]["before"].is_string() && part[0]["before"] == prefix[0]["before"] {
+                return Some(keys.len() - i);
+            }
+            exact.get_or_insert(i);
+        } else if exact.is_none() && compatible_prefix(part, prefix) && partial.replace(i).is_some()
+        {
+            multiple = true;
+        }
+    }
+    let i = exact.or(if multiple { None } else { partial })?;
+    Some(keys.len() - i)
 }
 fn translated(a: &Bubble, b: &Bubble, shift: Option<i32>) -> bool {
     shift.is_some_and(|s| {
@@ -982,7 +1014,7 @@ fn fs_read_128_mixed_prefix_needs_one_author_and_quote_compatible_alignment() {
             row("助教", "第二个问题的讲解", 4),
         ]
     };
-    let prefix = mixed_prefix(&wrap(group("乙", "第一个问题", 1), 0));
+    let prefix = mixed_prefix(&wrap(group("乙", "第一个问题", 1), 0), 0);
     assert!(!prefix.to_string().contains("合成引用"));
     let prefix = prefix.as_array().unwrap();
     let count = |v| mixed_count(&wrap(v, 0), prefix, 3);

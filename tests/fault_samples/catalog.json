@@ -3373,6 +3373,36 @@
       "historical_ref": "AA-149，姓名、引用、非唯一位置反例与无原文保存"
     },
     {
+      "case_id": "FS-READ-129",
+      "domain": "reading",
+      "title": "完全相同的未读批次前后重复，保留中间新题并排除更早历史",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_129_identical_batch_before_or_after_the_unread_boundary",
+      "historical_ref": "AA-149，核对前一条标志，已有提问不再受理"
+    },
+    {
+      "case_id": "FS-READ-130",
+      "domain": "reading",
+      "title": "连续相同短句位于屏幕顶部，继续查找上一屏的真实首问",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_130_repeated_short_rows_do_not_hide_the_real_head_on_the_previous_page",
+      "historical_ref": "AA-149，四条同文短问不能充当互相独立的位置证据"
+    },
+    {
+      "case_id": "FS-READ-131",
+      "domain": "reading",
+      "title": "学生撤回与助教确认组成两条时，不因找不到原文字而卡住下一位学生",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_reading",
+      "test_name": "paging::fs_read_131_recalled_question_followed_by_a_named_ack_allows_new_work",
+      "historical_ref": "AA-149，保留对应确认，已撤回问题不建单"
+    },
+    {
       "case_id": "FS-INFRA-038",
       "domain": "infrastructure",
       "title": "工作进程存活时核对本次启动后读群与企微缺窗证据",

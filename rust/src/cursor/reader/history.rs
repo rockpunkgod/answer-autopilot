@@ -770,7 +770,15 @@ fn select_view(
                         db, r.st, g, &sequence::records(&rows), &tail_all, start, r.at,
                     )?
                 {
-                    let prefix = sequence::mixed_prefix(&rows[start..]);
+                    // Batch::finish may have trimmed the preceding divider.
+                    // Recover it only at the same observed page and slot.
+                    let prefix = if start == 0 && let Some(i) = r.latest.iter()
+                        .position(|m| m.id() == rows[start].id())
+                    {
+                        sequence::mixed_prefix(r.latest, i)
+                    } else {
+                        sequence::mixed_prefix(&rows, start)
+                    };
                     return wait_mixed(db, r, last, waiting, false, &prefix);
                 }
             }

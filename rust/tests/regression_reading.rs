@@ -2274,6 +2274,21 @@ mod paging {
     }
 
     #[test]
+    fn fs_read_129_identical_batch_before_or_after_the_unread_boundary() {
+        check_stale_replies(&["stalled-append-repeat", "stalled-append-history"]);
+    }
+
+    #[test]
+    fn fs_read_130_repeated_short_rows_do_not_hide_the_real_head_on_the_previous_page() {
+        check_stale_replies(&["stalled-append-run"]);
+    }
+
+    #[test]
+    fn fs_read_131_recalled_question_followed_by_a_named_ack_allows_new_work() {
+        check_stale_replies(&["stalled-append-ack-recall"]);
+    }
+
+    #[test]
     fn fs_read_125_repeated_historical_pair_does_not_override_the_pending_batch() {
         check_stale_replies(&["stalled-anchor"]);
     }
@@ -2482,6 +2497,15 @@ mod paging {
             if case.starts_with("stalled-") {
                 fresh.truncate(3);
             }
+            if case == "stalled-append-ack-recall" {
+                fresh.truncate(1);
+                fresh.push(message("left", "合成助教", "＠学生乙 收到"));
+            }
+            if case == "stalled-append-run" {
+                for _ in 0..4 {
+                    fresh.insert(1, message("left", "学生乙", "这句呢"));
+                }
+            }
             let expected = if case == "no-count" {
                 0
             } else {
@@ -2490,6 +2514,10 @@ mod paging {
             let mut archive = CaseRecorder::open(dir.path()).unwrap();
             archive.remember_page(None).unwrap();
             let mut messages = vec![message("left", "旧学生", "这是未读角标之前的历史题")];
+            if case == "stalled-append-history" {
+                messages.extend(fresh.iter().cloned());
+                messages.push(message("left", "旧学生", "这是历史窗口内已经解决的问题"));
+            }
             if case.starts_with("stalled") {
                 messages.push(message("center", "", "0:46"));
             }
@@ -2497,12 +2525,15 @@ mod paging {
             let initial_len = messages.len();
             if case.starts_with("stalled-append") {
                 messages.push(message("left", "学生丙", "能不能讲一下新题"));
+                if case == "stalled-append-repeat" {
+                    messages.extend_from_within(2..initial_len);
+                }
             } else if case == "stalled-anchor" {
                 messages.extend(repeated.map(|words| message("left", "学生丙", words)));
             }
             let split = if case == "reply" || case == "photo" {
                 13
-            } else if case == "stalled-append-page" {
+            } else if matches!(case, "stalled-append-page" | "stalled-append-run") {
                 3
             } else {
                 0
@@ -2521,7 +2552,9 @@ mod paging {
             let initial = wrap(messages[..initial_len].to_vec(), 0);
             let replacement = match case {
                 "stalled-append-ocr" => Some(message("left", "学生乙", "请讲解这道题的第ニ处错误")),
-                "stalled-append-recall" => Some(message("center", "", "学生乙撤回了一条消息")),
+                "stalled-append-recall" | "stalled-append-ack-recall" => {
+                    Some(message("center", "", "学生乙撤回了一条消息"))
+                }
                 _ => None,
             };
             if let Some(mut m) = replacement {
@@ -2623,8 +2656,9 @@ mod paging {
             let (new, first) = view(db, &make_request(badge), &mut pages, &mut changes)
                 .unwrap_or_else(|e| panic!("{case}: {e:?}"));
             assert!(first, "{case}");
-            if case == "stalled-append-page" {
+            if matches!(case, "stalled-append-page" | "stalled-append-run") {
                 assert_eq!(pages.asked, 1);
+                assert_eq!(new[0].text, "请讲解这道题的第二处错误");
             }
             let rows = new.iter().map(|m| m.record()).collect::<Vec<_>>();
             let mut photos = Captures(vec![]);
@@ -2765,12 +2799,20 @@ mod paging {
                 | "stalled-anchor"
                 | "stalled-append"
                 | "stalled-append-page"
+                | "stalled-append-run"
+                | "stalled-append-repeat"
+                | "stalled-append-history"
                 | "stalled-append-ocr" => {
-                    assert_eq!(active.len(), 2);
+                    assert_eq!(
+                        active.len(),
+                        2,
+                        "{case} {active:?}, read rows {}",
+                        rows.len()
+                    );
                     assert_eq!(active[0]["student"], "学生乙");
                     assert_eq!(active[1]["student"], "学生丙");
                 }
-                "stalled-append-recall" => {
+                "stalled-append-recall" | "stalled-append-ack-recall" => {
                     assert_eq!(active.len(), 1);
                     assert_eq!(active[0]["student"], "学生丙");
                 }
