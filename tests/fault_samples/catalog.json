@@ -632,7 +632,7 @@
       "title": "余额同步扩展冷启动闹钟与登录恢复后发布",
       "reproducible_offline": true,
       "suite": "balance_worker",
-      "test_name": "cold startup creates the one-minute alarm and overlapping events publish once per provider",
+      "test_name": "cold startup creates the one-minute alarm and overlapping events publish U Plan once",
       "historical_ref": "Chrome/Edge 扩展休眠恢复后重复触发或漏同步"
     },
     {
@@ -4009,7 +4009,7 @@
     {
       "case_id": "FS-VISION-053",
       "domain": "vision_text",
-      "title": "印刷层本地优先，关闭去手写时不查有道",
+      "title": "印刷层只在本机复读，清洗图补搜须符合原有授权和匹配条件",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "lib",
@@ -4434,7 +4434,7 @@
     {
       "case_id": "FS-VISION-061",
       "domain": "vision_text",
-      "title": "联合模式仅凭独立复读和原卷完整映射替代去手写",
+      "title": "仅凭独立复读和原卷完整映射跳过本机去手写",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "lib",
@@ -4848,6 +4848,142 @@
       "suite": "lib",
       "test_name": "worker::marking::local_sentence::tests::fs_vision_068_ink_damaged_list_tail_requires_a_tighter_independent_read",
       "historical_ref": "AA-166，定点句法请求的原句复读和题号歧义"
+    },
+    {
+      "case_id": "FS-VISION-069",
+      "domain": "vision_text",
+      "title": "同页红蓝混合笔迹应分开去除并保留相邻深色印刷字",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_069_print_layer_removes_mixed_ink_without_erasing_nearby_glyphs",
+      "historical_ref": "AA-167，本机印刷层替代外部去手写"
+    },
+    {
+      "case_id": "FS-VISION-070",
+      "domain": "vision_text",
+      "title": "横拍或正拍的深色圈线、填空横线、印刷体和题号必须区分",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_070_preserve_filling_rules_and_circled_print_when_removing_dark_strokes",
+      "historical_ref": "AA-167，本机印刷层替代外部去手写"
+    },
+    {
+      "case_id": "FS-VISION-071",
+      "domain": "vision_text",
+      "title": "本机复读不能改写短词、否定、空位提示和残缺的跨行选项",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_071_short_cues_and_incomplete_options_survive_local_rereads",
+      "historical_ref": "AA-167，本机印刷层替代外部去手写"
+    },
+    {
+      "case_id": "FS-VISION-072",
+      "domain": "vision_text",
+      "title": "补搜图只取已授权快照，不读取旧路径，不越过仅缓存和上传设置",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_072_search_render_is_bound_to_the_authorized_snapshot_and_respects_cache_only",
+      "historical_ref": "AA-167，本机印刷层替代外部去手写"
+    },
+    {
+      "case_id": "FS-VISION-073",
+      "domain": "vision_text",
+      "title": "分栏补查保留选项表和题面原行，避免截断半组选项",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "paper::tests::fs_vision_073_only_use_intact_columns_as_separate_search_views",
+      "historical_ref": "AA-167，双栏长图复核"
+    },
+    {
+      "case_id": "FS-VISION-074",
+      "domain": "vision_text",
+      "title": "同文异卷、错标字母或正文有断层时只用同页片段，不用答案和解析",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::tests::fs_vision_074_same_passage_different_choices_cannot_supply_an_answer_or_analysis",
+      "historical_ref": "AA-167，候选原卷隔离"
+    },
+    {
+      "case_id": "FS-VISION-075",
+      "domain": "vision_text",
+      "title": "跳页或否定词不符只留可见正文，重复片段和重复字母不得用作印证",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::print_search::tests::fs_vision_075_only_return_observed_text_across_a_page_gap",
+      "historical_ref": "AA-167，跳页片段与正文矛盾"
+    },
+    {
+      "case_id": "FS-VISION-076",
+      "domain": "vision_text",
+      "title": "按原图字节复用方向，转正后分离，换图不沿用旧方向",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "paper::tests::fs_vision_076_print_direction_only_follows_exact_original_bytes",
+      "historical_ref": "AA-167，横拍方向缓存"
+    },
+    {
+      "case_id": "FS-INFRA-081",
+      "domain": "infrastructure",
+      "title": "旧去手写开关迁移只保留本机复读和原已允许的补搜",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_081_legacy_reader_only_migrates_local_processing_and_permitted_retries",
+      "historical_ref": "AA-167，移除外部去手写与余额同步"
+    },
+    {
+      "case_id": "FS-INFRA-082",
+      "domain": "infrastructure",
+      "title": "停用原去手写凭证和余额接口，保留旧文件及历史记录",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_082_retired_balance_and_credential_routes_leave_local_data_untouched",
+      "historical_ref": "AA-167，移除外部去手写与余额同步"
+    },
+    {
+      "case_id": "FS-INFRA-083",
+      "domain": "infrastructure",
+      "title": "套餐余额只允许本机同步且只接收当前套餐",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_083_uplan_balance_remains_desktop_only_and_bound_to_the_configured_plan",
+      "historical_ref": "AA-167，移除外部去手写与余额同步"
+    },
+    {
+      "case_id": "FS-INFRA-084",
+      "domain": "infrastructure",
+      "title": "本机印刷层、明暗调整、候选未确认和仅核对原文片段在工单中分别说明",
+      "reproducible_offline": true,
+      "suite": "workbench_status",
+      "test_name": "fs_infra_084_workbench_distinguishes_local_print_from_verified_editions",
+      "historical_ref": "AA-167，未命中整卷不能误报原题已核对"
+    },
+    {
+      "case_id": "FS-VISION-077",
+      "domain": "vision_text",
+      "title": "同页后一篇先命中原卷，前一篇只补独立可核对的片段且不带参考答案",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::print_search::tests::fs_vision_077_the_second_passage_does_not_hide_the_first_or_supply_a_key",
+      "historical_ref": "AA-167，连续两篇阅读的同页补充与去重"
+    },
+    {
+      "case_id": "FS-VISION-078",
+      "domain": "vision_text",
+      "title": "复读在其他行读错数字时，只允许核对有独立上下文的未编号正文，原题号与提示词必须保留",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_078_never_copy_a_changed_number_from_a_different_line",
+      "historical_ref": "AA-167，号码冲突不得把错号拼回题面"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

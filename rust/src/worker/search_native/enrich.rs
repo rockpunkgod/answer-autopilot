@@ -14,6 +14,7 @@ use std::{
 };
 mod erase;
 mod local_print;
+mod print_search;
 mod public;
 use super::{KeywordBudget, candidate_links, keyword_budget_revision, lookup, wall_now};
 use rusqlite::Connection;
@@ -54,19 +55,10 @@ fn wanted(q: &Value, tasks: &[Value]) -> Option<BTreeSet<i64>> {
 }
 
 fn read_first(
-    reader: &str,
     native: impl FnOnce() -> Option<Value>,
     cached: impl FnOnce() -> Option<Value>,
 ) -> Option<Value> {
-    if matches!(reader, "local" | "joint") {
-        native().or_else(cached)
-    } else {
-        cached()
-    }
-}
-
-fn allow_erase(reader: &str, enabled: &Value) -> bool {
-    reader != "local" && truthy(enabled)
+    native().or_else(cached)
 }
 
 // Only an exact original with the complete, checked print can stand in
@@ -74,45 +66,33 @@ fn allow_erase(reader: &str, enabled: &Value) -> bool {
 fn full_print(reader: &str, mode: &str, page: &Value) -> bool {
     matches!(reader, "joint" | "local")
         && matches!(mode, "on" | "supplement")
-        && items(&page["matches"]).iter().any(|m| {
-            m["verified_print"] == true && m["exact_photo"] == true
-        })
+        && items(&page["matches"])
+            .iter()
+            .any(|m| m["verified_print"] == true && m["exact_photo"] == true)
 }
 
-fn derivative(st: &Settings, hash: &str, allow_youdao: bool) -> Option<Value> {
-    let mut candidates = Vec::new();
-    if let Some((account, secret)) = allow_youdao.then(|| crate::settings_view::youdao_keys(&st.home))
-        && !account.is_empty()
-        && !secret.is_empty()
-    {
-        let account = journal::sha(format!("{account}:{secret}"));
-        candidates.push((
-            "youdao-erase",
-            journal::sha(format!("erase-v3:angle1:{hash}:{account}")),
-        ));
-    }
-    candidates.push((
-        "print-text",
-        journal::sha(format!(
-            "print-v2:{}:{hash}",
-            st.values["local_model"].as_str().unwrap_or("")
-        )),
+fn derivative(st: &Settings, hash: &str, raw: &str) -> Option<Value> {
+    // Only a historical local reading with both file hashes intact can
+    // supplement the raw page. Do not trust or return a stored image path.
+    let root = st.home.join("print-text");
+    let key = journal::sha(format!(
+        "print-v2:{}:{hash}",
+        st.values["local_model"].as_str().unwrap_or("")
     ));
-    for (dir, key) in candidates {
-        let root = st.home.join(dir);
-        if let Ok(bytes) = fs::read(root.join(format!("{key}.json")))
-            && let Ok(mut entry) = serde_json::from_slice::<Value>(&bytes)
-            && entry["status"] == "CLEANED"
-            && entry["original_sha256"] == hash
-            && !text(&entry, "text").is_empty()
-            && let Ok(image) = fs::read(root.join(format!("{key}.png")))
-            && entry["processed_sha256"] == journal::sha(image)
-        {
-            entry["reused"] = true.into();
-            return Some(entry);
-        }
+    let entry: Value =
+        serde_json::from_slice(&fs::read(root.join(format!("{key}.json"))).ok()?).ok()?;
+    let observed = text(&entry, "text");
+    if entry["status"] != "CLEANED"
+        || entry["original_sha256"] != hash
+        || !local_print::preserves(raw, observed)
+        || entry["processed_sha256"]
+            != journal::sha(fs::read(root.join(format!("{key}.png"))).ok()?)
+    {
+        return None;
     }
-    None
+    Some(
+        json!({"reader":"本机复读缓存","original_sha256":hash,"reused":true,"status":"CLEANED","text":observed}),
+    )
 }
 
 #[derive(Default)]
@@ -122,7 +102,7 @@ struct Evidence {
     cleaned: Vec<Value>,
 }
 
-// The erase service is optional. Keep its receipt even when a local reread succeeds.
+// Preserve the local print verdict even if an original reread succeeds.
 fn second_read(
     record: &mut Value,
     cached: Option<Value>,
@@ -147,14 +127,13 @@ fn second_read(
 /// verified. Discard an unverified alternate and keep the original fallback.
 fn read_joint<T>(
     record: &mut Value,
-    reader: &str,
     engine: &mut T,
     raw: &str,
     candidates: &[Value],
     mut local: impl FnMut(&mut T, bool) -> Option<Value>,
     erase: impl FnOnce(&mut T) -> Result<Value, String>,
 ) -> Option<Value> {
-    if reader == "joint" && local_print::eligible_edition(raw, candidates) {
+    if local_print::eligible_edition(raw, candidates) {
         let early = local(engine, true);
         if let Some(layer) = &early
             && local_print::confirms_edition(raw, text(layer, "text"), candidates)
@@ -181,7 +160,8 @@ fn bind(
     edition: Edition,
 ) {
     let number = record["image"].clone();
-    for found in edition.matches {
+    let additional = print_search::other_passages(raw, edition.candidates, edition.matches);
+    for found in edition.matches.iter().chain(&additional) {
         let id = text(found, "candidate_id");
         let Some(c) = edition.candidates.iter().find(|v| v["hint_id"] == id) else {
             continue;
@@ -191,6 +171,32 @@ fn bind(
             continue;
         }
         let aligned = align::align(c, raw);
+        let layout_only = found["layout_view"] == true && !print_search::exact_labels(c, &aligned);
+        let conflict =
+            print_search::option_conflict(c, raw) || print_search::label_conflict(c, &aligned);
+        let gap = print_search::passage_gap(raw, c);
+        if conflict || gap || layout_only || found["fragment_only"] == true {
+            // Never feed a different edition's choices or solution into the
+            // answer flow. Only retain text independently visible on this page.
+            let observed = print_search::observed_excerpt(raw, c);
+            if !observed.is_empty()
+                && !out
+                    .references
+                    .iter()
+                    .any(|r| r["image"] == number && r["text"] == observed)
+            {
+                out.references.push(json!({"source":"同页原文片段","image":number,
+                    "text":observed,"supplemental":true,"print_fragment":true,"scope_passage":observed,
+                    "mapping":"仅逐字核对原文，题号和选项看原图"}));
+            }
+            if !record["print_only"].is_array() {
+                record["print_only"] = json!([]);
+            }
+            record["print_only"].as_array_mut().unwrap().push(json!({
+                "candidate_id":id,"option_conflict":conflict,"passage_gap":gap,"excerpt":!observed.is_empty()
+            }));
+            continue;
+        }
         let body = text(&aligned, "text");
         let passage = c["passage"]
             .as_str()
@@ -274,7 +280,7 @@ pub fn collect_sources(
     db: &Connection,
     cache_only: bool,
 ) -> Result<Option<Value>, String> {
-    let reader = st.values["print_reader"].as_str().unwrap_or("youdao");
+    let reader = st.values["print_reader"].as_str().unwrap_or("local");
     let search = truthy(&st.values["zyb_enabled"]);
     let scope = if search {
         crate::worker::writing::images::Scope::for_submission(db, q, tasks, cache_only)
@@ -287,19 +293,23 @@ pub fn collect_sources(
     let mut local = Vec::new();
     let mut selection = Vec::new();
     for photo in items(&q["image_catalog"]) {
-        if !photo["image_number"].as_i64().is_some_and(|n| numbers.contains(&n)) {
+        if !photo["image_number"]
+            .as_i64()
+            .is_some_and(|n| numbers.contains(&n))
+        {
             continue;
         }
         if search && scope.searchable(photo) {
             selection.push(photo);
-        } else if matches!(reader, "local" | "joint") {
+        } else {
             // Local print separation is independent of search and credentials.
             // A mixed sheet can still supply objective text without being sent.
             let path = Path::new(text(photo, "image_path"));
             if !text(photo, "text").trim().is_empty()
                 && fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
                 && let Ok(bytes) = fs::read(path)
-                && let Some(mut layer) = local_print::reread(ocr, &bytes, &journal::sha(&bytes), text(photo, "text"))
+                && let Some(mut layer) =
+                    local_print::reread(ocr, &bytes, &journal::sha(&bytes), text(photo, "text"))
             {
                 layer["image"] = photo["image_number"].clone();
                 layer["original_text"] = photo["text"].clone();
@@ -339,7 +349,10 @@ pub fn collect_sources(
         config: &cfg,
     };
     let mut records = Vec::new();
-    let mut out = Evidence { cleaned: local, ..Default::default() };
+    let mut out = Evidence {
+        cleaned: local,
+        ..Default::default()
+    };
     for &photo in &selection {
         let number = photo["image_number"].clone();
         let mut record = json!({"image":number,"source":"图片目录","status":"NO_ORIGINAL","matches":[],"candidates":[]});
@@ -380,7 +393,9 @@ pub fn collect_sources(
             let (mut matches, mut longest) = matching::confirm(raw, &candidates);
             if !cache_only
                 && let Some(candidate) = matches.first().and_then(|m| {
-                    candidates.iter().find(|c| c["hint_id"] == m["candidate_id"])
+                    candidates
+                        .iter()
+                        .find(|c| c["hint_id"] == m["candidate_id"])
                 })
             {
                 // A cached match can serve as a future reference, but only a
@@ -411,33 +426,51 @@ pub fn collect_sources(
             });
             let mut second = String::new();
             let mut layer = None;
-            if matches.is_empty() && bank_page.as_ref().is_some_and(|p| full_print(reader, mode, p)) {
+            if matches.is_empty()
+                && bank_page
+                    .as_ref()
+                    .is_some_and(|p| full_print(reader, mode, p))
+            {
                 record["matched_on"] = "本机已核对整页印刷文字".into();
+            } else if matches.is_empty()
+                && let Some((mut found, n)) =
+                    print_search::locate_print(ocr, &bytes, raw, &candidates, longest)
+            {
+                for hit in &mut found {
+                    hit["layout_view"] = true.into();
+                }
+                record["matched_on"] = "本机分栏复核".into();
+                longest = longest.max(n);
+                matches = found;
             } else if matches.is_empty() {
-                let allow_youdao = allow_erase(reader, &st.values["youdao_erase_enabled"]);
-                let use_erase = allow_youdao && !cache_only;
-                let cached = read_first(
-                    reader,
-                    || local_print::reread(ocr, &bytes, &hash, raw),
-                    || derivative(st, &hash, allow_youdao),
-                );
                 let original = |ocr: &mut PageOcr, alternate: bool| {
+                    if !local_print::supported(&bytes) {
+                        return None;
+                    }
                     let (value, label) = if alternate {
                         (local_print::alternate(ocr, &bytes)?, "本机异尺度复核")
                     } else {
-                        (paper::original_text_from_bytes(ocr, &bytes).ok()?, "原图本地复读")
+                        (
+                            paper::original_text_from_bytes(ocr, &bytes).ok()?,
+                            "原图本地复读",
+                        )
                     };
-                    (!value.is_empty() && value != raw).then(
-                        || json!({"reader":label,"text":value,"original_sha256":hash}),
-                    )
+                    (!value.is_empty()
+                        && value != raw
+                        && (alternate
+                            || raw.trim().is_empty()
+                            || local_print::preserves(raw, &value)))
+                    .then(|| json!({"reader":label,"text":value,"original_sha256":hash}))
                 };
-                layer = if cached.is_none() && use_erase {
-                    read_joint(&mut record, reader, ocr, raw, &candidates, original, |ocr| {
-                        erase::page(ocr, st, path, &hash, q["id"].as_i64())
-                    })
-                } else {
-                    cached.or_else(|| original(ocr, false))
-                };
+                let mut print = local_print::Page::new(&bytes, &hash);
+                layer = read_joint(&mut record, ocr, raw, &candidates, original, |ocr| {
+                    let layer = read_first(|| print.read(ocr, raw), || derivative(st, &hash, raw));
+                    Ok(layer.unwrap_or_else(|| {
+                        json!({
+                            "status":"ORIGINAL", "reader":"本机复读保留原图", "original_sha256":hash
+                        })
+                    }))
+                });
                 if let Some(r) = &layer {
                     second = text(r, "text").to_owned();
                 }
@@ -449,30 +482,37 @@ pub fn collect_sources(
                     }
                     longest = longest.max(n);
                 }
-                if matches.is_empty()
-                    && !candidates.is_empty()
-                    && longest < 40
-                    && let Some(layer) = &layer
-                    && let (Some(clean_path), Some(clean_hash)) = (
-                        layer["processed_path"].as_str(),
-                        layer["processed_sha256"].as_str(),
-                    )
-                {
-                    let cleaned = json!({"attachments":[{"path":clean_path,"sha256":clean_hash}]});
-                    let again = provider::search_originals(
-                        &cleaned,
-                        &cfg,
-                        &st.home.join("zyb-search"),
-                        None,
-                        !online,
-                        false,
-                    )?;
+                let mut again = None;
+                if matches.is_empty() && erase::eligible(reader, &candidates, longest) {
+                    match erase::retry(&print, &cfg, &st.home.join("zyb-search"), !online, None) {
+                        Ok(value) => again = value,
+                        Err(_) => record["erased_search"] = json!({"status":"UNAVAILABLE"}),
+                    }
+                }
+                if let Some(again) = again {
                     let info = &again["images"][0];
                     let more = items(&info["question_candidates"]);
-                    record["erased_search"] =
-                        json!({"status":again["status"],"candidates":more.len()});
+                    record["erased_search"] = json!({"status":again["status"],"candidates":more.len(),"render":again["render"]});
                     if !more.is_empty() {
-                        let (found, n) = matching::confirm(&second, more);
+                        let (mut found, mut n) = matching::confirm(raw, more);
+                        if found.is_empty() && !second.is_empty() {
+                            let (retry, run) = matching::confirm(&second, more);
+                            found = retry;
+                            n = n.max(run);
+                        } else if !found.is_empty() {
+                            record["matched_on_original"] = true.into();
+                        }
+                        if found.is_empty()
+                            && let Some((mut hits, run)) =
+                                print_search::locate_print(ocr, &bytes, raw, more, n)
+                        {
+                            for hit in &mut hits {
+                                hit["layout_view"] = true.into();
+                            }
+                            record["matched_on_original"] = true.into();
+                            found = hits;
+                            n = n.max(run);
+                        }
                         longest = longest.max(n);
                         for c in more {
                             if let Some(old) =
@@ -495,23 +535,30 @@ pub fn collect_sources(
                             analyses.extend(values.clone());
                         }
                     }
-                    if record["search_degraded"] == true && matches.is_empty() {
+                    if record["search_degraded"] == true
+                        && matches.is_empty()
+                        && let Some(clean_hash) = again["render"]["processed_sha256"].as_str()
+                    {
                         trust::forget(&st.home, info, clean_hash);
                     }
                 }
             }
             record["longest_run"] = longest.into();
-            let observed = if !second.is_empty() && record.get("matched_on").is_some() {
-                second.as_str()
-            } else {
-                raw
-            };
+            // Second readings can find the source, but the original remains
+            // authoritative for passage gaps, labels and answer binding.
+            if layer.as_ref().is_some_and(|r| r["partial"] == true)
+                && record["matched_on_original"] != true
+            {
+                for hit in &mut matches {
+                    hit["fragment_only"] = true.into();
+                }
+            }
             let mut seen = HashSet::new();
             bind(
                 &mut out,
                 &mut record,
                 &mut seen,
-                observed,
+                raw,
                 Edition {
                     candidates: &candidates,
                     matches: &matches,
@@ -656,6 +703,16 @@ pub fn collect_sources(
         .filter(|r| r["status"] == "UNAVAILABLE")
         .count();
     let mut note = format!("{} 张题图，{} 张确认原题", records.len(), hits);
+    let partial = records
+        .iter()
+        .filter(|r| {
+            items(&r["matches"]).is_empty()
+                && items(&r["print_only"]).iter().any(|v| v["excerpt"] == true)
+        })
+        .count();
+    if partial > 0 {
+        note.push_str(&format!("，{partial} 张仅核对原文片段"));
+    }
     if bank_unavailable {
         note.push_str("，本机原卷库不可用，保留本轮其他题面继续作答");
     }
@@ -664,7 +721,9 @@ pub fn collect_sources(
     }
     let degraded = records.iter().filter(|r| r["status"] == "DEGRADED").count();
     if degraded > 0 {
-        note.push_str(&format!("，{degraded} 张搜题结果不可信（之前搜到过的原题复查也搜不到；已继续按原图核对）"));
+        note.push_str(&format!(
+            "，{degraded} 张搜题结果不可信（之前搜到过的原题复查也搜不到；已继续按原图核对）"
+        ));
     }
     let erase_failures = records
         .iter()
@@ -705,6 +764,77 @@ mod tests {
     }
 
     #[test]
+    fn fs_vision_074_same_passage_different_choices_cannot_supply_an_answer_or_analysis() {
+        use crate::worker::marking::local_choice::SHEET;
+        let run = |raw: &str, source: &str, layout: bool| {
+            let mut candidate = provider::projection::structure(source);
+            candidate["text"] = source.into();
+            candidate["hint_id"] = "synthetic".into();
+            let (mut matches, _) = matching::confirm(raw, std::slice::from_ref(&candidate));
+            assert_eq!(matches.len(), 1);
+            matches[0]["layout_view"] = layout.into();
+            let mut record = json!({"image":1,"matches":[],"candidates":[candidate],"matched_on":"去手写后重搜"});
+            let mut evidence = Evidence::default();
+            bind(
+                &mut evidence,
+                &mut record,
+                &mut HashSet::new(),
+                raw,
+                Edition {
+                    candidates: std::slice::from_ref(&candidate),
+                    matches: &matches,
+                    keys: &json!({"synthetic":"4. A"}),
+                    analyses: &json!({"synthetic":"private review only"}),
+                },
+            );
+            (record, evidence)
+        };
+        for layout in [false, true] {
+            let variant = SHEET.replace("Do homework.", "Visit another town.");
+            let (record, observed) = run(SHEET, &variant, layout);
+            assert_eq!(record["print_only"][0]["option_conflict"], true);
+            assert!(items(&record["matches"]).is_empty());
+            assert!(keys::candidates_for(&record, None).is_empty());
+            assert!(observed.keys.is_empty());
+            let result = json!(observed.references).to_string();
+            assert!(result.contains("village library"));
+            assert!(!result.contains("Visit another town"));
+            assert!(!result.contains("private review only"));
+            let changed = SHEET.replace("A. Find space.", "E. Find space.");
+            let (wrong, rejected) = run(&changed, SHEET, layout);
+            assert_eq!(wrong["print_only"][0]["option_conflict"], true);
+            assert!(rejected.keys.is_empty());
+            assert!(items(&wrong["matches"]).is_empty());
+            let target = json!({"images":[1],"material":"village library"});
+            let other = json!({"images":[2],"material":"village library"});
+            let q = json!({"references":rejected.references});
+            assert_eq!(keys::task_references(&q, &target).len(), 1);
+            assert!(keys::task_references(&q, &other).is_empty());
+            let (exact, verified) = run(SHEET, SHEET, layout);
+            assert_eq!(items(&exact["matches"]).len(), 1);
+            assert_eq!(verified.keys[0]["student_key"]["4"], "A");
+            assert!(
+                !json!(verified.references)
+                    .to_string()
+                    .contains("private review only")
+            );
+        }
+        let hidden = "This additional paragraph changes the conclusion of the story. All the books were lost and the children stopped reading immediately.";
+        let source = SHEET.replace("Their teacher", &format!("{hidden} Their teacher"));
+        let (record, observed) = run(SHEET, &source, false);
+        assert_eq!(record["print_only"][0]["passage_gap"], true);
+        assert!(observed.keys.is_empty());
+        assert!(!json!(observed.references).to_string().contains("lost"));
+        assert!(keys::candidates_for(&record, None).is_empty());
+        let reordered = SHEET.replace(
+            "A. Find space.\nB. Buy books.",
+            "A. Buy books.\nB. Find space.",
+        );
+        let (_, verified) = run(&reordered, SHEET, false);
+        assert_eq!(verified.keys[0]["student_key"]["4"], "B");
+    }
+
+    #[test]
     fn fs_vision_061_only_independent_complete_choice_replaces_erase() {
         use crate::worker::marking::local_choice::SHEET;
         let mut c = provider::projection::structure(SHEET);
@@ -720,12 +850,11 @@ mod tests {
                 .0
                 .is_empty()
         );
-        let run = |reader, raw: &str, items: &[Value], recovered: &str, fail: bool| {
+        let run = |raw: &str, items: &[Value], recovered: &str, fail: bool| {
             let mut record = json!({});
             let mut order = String::new();
             let result = read_joint(
                 &mut record,
-                reader,
                 &mut order,
                 raw,
                 items,
@@ -750,17 +879,14 @@ mod tests {
             (order, record, result)
         };
         let candidates = std::slice::from_ref(&c);
-        let (calls, receipt, layer) = run("joint", &raw, candidates, SHEET, false);
+        let (calls, receipt, layer) = run(&raw, candidates, SHEET, false);
         assert_eq!(calls, "L");
         assert_eq!(receipt["local_print_verified"], true);
         assert!(receipt["handwriting_erase"].is_null());
         assert_eq!(layer.unwrap()["text"], SHEET);
-        assert_eq!(run("youdao", &raw, candidates, SHEET, false).0, "E");
-        assert_eq!(run("joint", &raw, &[], SHEET, false).0, "E");
-        assert_eq!(
-            run("joint", &raw, &[c.clone(), c.clone()], SHEET, false).0,
-            "E"
-        );
+        assert_eq!(run(&raw, candidates, SHEET, false).0, "L");
+        assert_eq!(run(&raw, &[], SHEET, false).0, "E");
+        assert_eq!(run(&raw, &[c.clone(), c.clone()], SHEET, false).0, "E");
         for recovered in [
             String::new(),
             raw.clone(),
@@ -769,35 +895,21 @@ mod tests {
             SHEET.replace("Buy", "Sell"),
             SHEET.replace("4.", "5."),
         ] {
-            let (calls, receipt, layer) = run("joint", &raw, candidates, &recovered, false);
+            let (calls, receipt, layer) = run(&raw, candidates, &recovered, false);
             assert_eq!(calls, "LE");
             assert!(receipt["local_print_verified"].is_null());
             assert_eq!(layer.unwrap()["status"], "CLEANED");
         }
-        let (calls, receipt, layer) = run(
-            "joint",
-            &raw,
-            candidates,
-            "unmatched independent reread",
-            true,
-        );
+        let (calls, receipt, layer) = run(&raw, candidates, "unmatched independent reread", true);
         assert_eq!(calls, "LEO");
         assert_eq!(receipt["handwriting_erase"]["status"], "FAILED");
         assert_eq!(layer.unwrap()["text"], "original fallback");
         assert_eq!(
-            run(
-                "joint",
-                &raw.replace("Buy", "Sell"),
-                candidates,
-                SHEET,
-                false
-            )
-            .0,
+            run(&raw.replace("Buy", "Sell"), candidates, SHEET, false).0,
             "E"
         );
         assert_eq!(
             run(
-                "joint",
                 &raw.replace("winter", "winter never"),
                 candidates,
                 SHEET,
@@ -820,11 +932,7 @@ mod tests {
         ] {
             let mut changed = c.clone();
             *changed.pointer_mut(path).unwrap() = value;
-            assert_eq!(
-                run("joint", &raw, &[changed], SHEET, false).0,
-                "E",
-                "{path}"
-            );
+            assert_eq!(run(&raw, &[changed], SHEET, false).0, "E", "{path}");
         }
     }
 
@@ -836,7 +944,11 @@ mod tests {
             for mode in ["off", "shadow"] {
                 assert!(!full_print(reader, mode, &exact));
             }
-            for m in [json!({"exact_photo":true}), json!({"verified_print":true}), json!({})] {
+            for m in [
+                json!({"exact_photo":true}),
+                json!({"verified_print":true}),
+                json!({}),
+            ] {
                 assert!(!full_print(reader, "supplement", &json!({"matches":[m]})));
             }
         }
@@ -847,38 +959,46 @@ mod tests {
     #[test]
     fn fs_vision_053_native_print_precedes_erase_and_honors_settings() {
         let local = json!({"reader":"本地印刷层"});
-        for reader in ["joint", "local"] {
-            assert_eq!(
-                read_first(reader, || Some(local.clone()), || panic!("unneeded derivative")),
-                Some(local.clone())
-            );
-            assert_eq!(read_first(reader, || None, || Some(json!(2))), Some(json!(2)));
-        }
+        assert_eq!(
+            read_first(|| Some(local.clone()), || panic!("unneeded derivative")),
+            Some(local.clone())
+        );
+        assert_eq!(read_first(|| None, || Some(json!(2))), Some(json!(2)));
+        assert_eq!(read_first(|| None, || None), None);
         for reader in ["joint", "assisted", "youdao", "local"] {
-            assert!(!allow_erase(reader, &json!(false)));
-            assert_eq!(allow_erase(reader, &json!(true)), reader != "local");
+            assert!(!erase::eligible(reader, &[], 0));
+            assert!(!erase::eligible(reader, &[json!({})], 40));
+            assert_eq!(erase::eligible(reader, &[json!({})], 39), reader == "joint");
         }
-        assert_eq!(read_first("youdao", || panic!("wrong mode"), || None), None);
         let writing = json!({"type":"应用文","images":[1,2],"unit":{"prompt":[[1,"全图"]]}});
         assert!(wanted(&Value::Null, &[writing.clone()]).is_none());
-        assert_eq!(wanted(&Value::Null, &[writing,json!({"type":"阅读理解","images":[3]})]), Some(BTreeSet::from([3])));
+        assert_eq!(
+            wanted(
+                &Value::Null,
+                &[writing, json!({"type":"阅读理解","images":[3]})]
+            ),
+            Some(BTreeSet::from([3]))
+        );
     }
 
     #[test]
     fn aa_037_degraded_health_keeps_live_search_available() {
         let service = json!({"status":"ok","protocolVersion":"14.53.0"});
         let degraded = crate::service::health::search_status(
-            &service, &json!({"verdict":"degraded","checked_at":1000,"since":900}),
+            &service,
+            &json!({"verdict":"degraded","checked_at":1000,"since":900}),
         );
         assert_eq!(degraded["ok"], false);
         assert!(allows_live_search(&degraded));
         let unknown = crate::service::health::search_status(
-            &service, &json!({"verdict":"unknown","checked_at":1000,"reason":"ZYB_RATE_LIMIT_WAIT"}),
+            &service,
+            &json!({"verdict":"unknown","checked_at":1000,"reason":"ZYB_RATE_LIMIT_WAIT"}),
         );
         assert_eq!(unknown["ok"], false);
         assert!(allows_live_search(&unknown));
         let incompatible = crate::service::health::search_status(
-            &json!({"status":"ok","protocolVersion":"wrong"}), &Value::Null,
+            &json!({"status":"ok","protocolVersion":"wrong"}),
+            &Value::Null,
         );
         assert!(!allows_live_search(&incompatible));
     }

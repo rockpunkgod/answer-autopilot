@@ -1,13 +1,6 @@
 //! Lossless raster output for cleaned paper evidence. SHA-256 covers the saved PNG.
-use crate::{
-    detector::PageOcr,
-    paper,
-    photos::{self, PhotoResult},
-};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use crate::photos::{self, PhotoResult};
 use image::{ImageDecoder, ImageFormat, ImageReader, RgbImage};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     io::{Cursor, Write},
     path::Path,
@@ -147,7 +140,7 @@ pub fn cleaned_raster(bytes: &[u8]) -> PhotoResult<(Vec<u8>, RgbImage)> {
     let decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
     if u64::from(w) * u64::from(h) > 20_000_000 {
-        return Err("有道返回图片尺寸超限".into());
+        return Err("清洗图尺寸超限".into());
     }
     let color = decoder.color_type();
     if format == Some(ImageFormat::Jpeg) {
@@ -178,35 +171,4 @@ pub fn cleaned_raster(bytes: &[u8]) -> PhotoResult<(Vec<u8>, RgbImage)> {
         _ => rgb_png(&raster.to_rgb8())?,
     };
     Ok((png, raster.into_rgb8()))
-}
-pub fn finish(
-    ocr: &mut PageOcr,
-    response: &Value,
-    state: &mut Value,
-    output: &Path,
-    when: impl FnOnce() -> f64,
-) -> PhotoResult<()> {
-    let code = match &response["errorCode"] {
-        Value::String(s) => s.clone(),
-        Value::Null => "None".into(),
-        v => v.to_string(),
-    };
-    if code != "0" {
-        state["status"] = "FAILED".into();
-        state["error"] = format!("有道错误码 {code}").into()
-    } else {
-        let raw = STANDARD.decode(
-            response["eraseEnhanceImg"]
-                .as_str()
-                .ok_or("missing eraseEnhanceImg")?,
-        )?;
-        let (png, rgb) = cleaned_raster(&raw)?;
-        save_locked(output, &png)?;
-        let text = paper::photo_text(ocr, &rgb, 2200)?;
-        let fields = json!({"status":"CLEANED","processed_path":output,"processed_sha256":format!("{:x}",Sha256::digest(&png)),"text":text,"request_id":response["requestId"],"print_preservation_verified":false});
-        crate::checked_papers::extend(state, &fields);
-        crate::checked_papers::remove(state, "error");
-    }
-    state["finished_at"] = when().into();
-    Ok(())
 }

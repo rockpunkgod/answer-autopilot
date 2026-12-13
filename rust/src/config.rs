@@ -186,16 +186,15 @@ pub(crate) fn coerce(name: &str, value: &Value) -> Result<Value, String> {
         }
         "writing_image_side" => json!(integer(value)?.clamp(512, 2048)),
         "writing_inventory_max_tokens" => json!(integer(value)?.clamp(24000, 32000)),
-        "zyb_timeout_seconds" | "youdao_timeout_seconds" => json!(float(value)?.min(120.).max(1.)),
+        "zyb_timeout_seconds" => json!(float(value)?.min(120.).max(1.)),
         "u2_timeout_seconds" => json!(float(value)?.min(600.).max(10.)),
         "history_recovery_pages" => json!(integer(value)?.max(30)),
         "local_model_timeout" => json!(float(value)?.min(180.).max(5.)),
+        // Older clients may still submit a cloud reader. It can never select a
+        // remote erase provider or silently opt a new installation into image retries.
+        "print_reader" if matches!(value.as_str(), Some("youdao" | "assisted")) => json!("local"),
         "print_reader" => {
-            return enum_value(
-                value,
-                &["youdao", "local", "assisted", "joint"],
-                "印刷文字来源无效",
-            );
+            return enum_value(value, &["local", "joint"], "印刷文字来源无效");
         }
         "paper_bank_mode" if value == "on" => json!("supplement"),
         "paper_bank_mode" => {
@@ -322,11 +321,17 @@ impl Settings {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
         {
+            // An explicit opt-out on an older installation still means no
+            // derivative image may be submitted for a second search.
+            let legacy_erase = saved.get("youdao_erase_enabled").map(|v| v == true);
             for (name, v) in saved {
                 if !values.contains_key(&name) {
                     continue;
                 }
                 let normalized = match name.as_str() {
+                    "print_reader" if legacy_erase == Some(false) => json!("local"),
+                    "print_reader" if legacy_erase == Some(true)
+                        && matches!(v.as_str(), Some("youdao" | "assisted")) => json!("joint"),
                     "self_display_name" | "resync_after_hours" | "max_message_chars"
                     | "paper_bank_mode" | "print_reader" | "min_chat_width" | "min_chat_height" => {
                         match coerce(&name, &v) {
@@ -385,6 +390,9 @@ impl Settings {
             if values.contains_key(key) && key != "initially_enabled" {
                 values.insert(key.clone(), coerce(key, value)?);
             }
+        }
+        if changes.get("youdao_erase_enabled").is_some_and(|v| v != true) {
+            values.insert("print_reader".into(), json!("local"));
         }
         // Keep each write wholly in this directory. Persist replaces the destination atomically.
         let mut staged = NamedTempFile::new_in(&self.home).map_err(|e| e.to_string())?;

@@ -94,7 +94,7 @@ La fenêtre WeCom se comporte comme un **CPU monocœur**, tandis que l'inférenc
 - **Suivis par lots & rattrapage des rédactions oubliées** : Traite des séries multipages complètes et corrige automatiquement une rédaction manuscrite jointe même si l'élève ne l'a pas mentionnée.
 
 ### 5. Recherche graduée, banque locale FTS5 et boucle anti-hallucination
-- **Preuves sur 4 niveaux** : Banque locale SQLite FTS5 → recherche par image (avec sonde de dégradation silencieuse) → effacement manuscrit Youdao / transcription VLM locale → assemblage multicouche.
+- **Preuves sur 4 niveaux** : Banque locale SQLite FTS5 → recherche par image (avec sonde de dégradation silencieuse) → séparation des annotations et lecture des colonnes par OCR local → assemblage multicouche.
 - **Vérification fermée** : Contrôle des options sur la photo, vérification du genre rédactionnel, relecture sémantique aveugle avec options mélangées et **verdict majoritaire à 3 voix** (`deepseek-v4-pro`) en cas de divergence avec le corrigé ou l'encre rouge.
 
 ### 6. Livraison humanisée et reprise fluide en cours d'envoi
@@ -119,7 +119,7 @@ La fenêtre WeCom se comporte comme un **CPU monocœur**, tandis que l'inférenc
 ### Prérequis
 - **OS** : Windows 10 / 11 avec WeCom Desktop connecté
 - **Compilation** : Chaîne d'outils stable Rust Edition 2024, x64 MSVC et dépendances OCR natives (voir [Guide de vision native](rust/research/vision.md)) ; Node.js pour les tests de l'interface.
-- **Clés** : Clé API DeepSeek (requise) ; U2-Flash, Youdao, Ollama local (`qwen3.5:9b`) et recherche locale sont optionnels et configurables depuis l'interface Web.
+- **Clés** : Clé API DeepSeek (requise) ; U2-Flash, Ollama local (`qwen3.5:9b`) et recherche locale sont optionnels et configurables depuis l'interface Web.
 
 ```powershell
 git clone https://github.com/rockpunkgod/answer-agent.git

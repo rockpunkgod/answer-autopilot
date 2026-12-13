@@ -94,7 +94,7 @@ La ventana de WeCom funciona como una **CPU de un solo núcleo**, mientras las l
 - **Consultas por lotes y recuperación de redacciones omitidas**: Planifica lotes multipágina completos y detecta automáticamente redacciones manuscritas adjuntas aunque el alumno olvidara mencionarlas.
 
 ### 5. Búsqueda escalonada, banco local FTS5 y verificación antialucinaciones
-- **Evidencia en 4 niveles**: Banco local SQLite FTS5 → búsqueda por imagen (con sondas contra degradación silenciosa) → borrado de escritura Youdao / transcripción VLM local → texto en capas.
+- **Evidencia en 4 niveles**: Banco local SQLite FTS5 → búsqueda por imagen (con sondas contra degradación silenciosa) → separación de anotaciones y lectura de columnas con OCR local → texto en capas.
 - **Bucle de verificación**: Comprobación de opciones contra la foto original, verificación de género en redacción práctica, revisión semántica ciega con opciones barajadas y **veredicto por mayoría de 3 votos** (`deepseek-v4-pro`) ante conflictos con la corrección del profesor o clave oficial.
 
 ### 6. Entrega humanizada e interrupción fluida al completar materiales
@@ -119,7 +119,7 @@ La ventana de WeCom funciona como una **CPU de un solo núcleo**, mientras las l
 ### Requisitos
 - **Sistema**: Windows 10 / 11 con WeCom Desktop iniciado
 - **Compilación**: Toolchain estable Rust Edition 2024, x64 MSVC y dependencias nativas de OCR (ver [Guía de visión nativa](rust/research/vision.md)); Node.js para las pruebas de la interfaz.
-- **Credenciales**: API Key de DeepSeek (obligatoria); U2-Flash, Youdao, Ollama local (`qwen3.5:9b`) y búsqueda local son opcionales y configurables desde el panel web.
+- **Credenciales**: API Key de DeepSeek (obligatoria); U2-Flash, Ollama local (`qwen3.5:9b`) y búsqueda local son opcionales y configurables desde el panel web.
 
 ```powershell
 git clone https://github.com/rockpunkgod/answer-agent.git

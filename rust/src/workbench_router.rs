@@ -335,7 +335,10 @@ impl Workbench {
         if !body.is_object() {
             return Err(bad("请求内容不对"));
         }
-        if matches!(target, balance::U2_SYNC | balance::YOUDAO_SYNC) {
+        if target == balance::U2_SYNC {
+            if device["id"] != "local" {
+                return Err(ApiError { status: 403, message: "套餐积分只能在本机同步".into() });
+            }
             let tx = self
                 .store
                 .connection_mut()
@@ -369,7 +372,7 @@ impl Workbench {
                 )?;
                 self.view()?
             }
-            "/api/key" | "/api/u2-key" | "/api/youdao-key" | "/api/mail-key" => {
+            "/api/key" | "/api/u2-key" | "/api/mail-key" => {
                 self.credential(path, body, rt)?;
                 self.view()?
             }
@@ -495,26 +498,7 @@ impl Workbench {
                     "发信邮箱的授权码已保存"
                 }
             }
-            _ => {
-                let p = home.join("youdao.key");
-                if body["clear"] == true {
-                    unlink(&p)?;
-                    "有道应用凭证已清除"
-                } else {
-                    let k = string(body, "app_key").trim();
-                    let secret = string(body, "app_secret").trim();
-                    if k.is_empty() || secret.is_empty() {
-                        return Err(bad("请同时填写应用 ID 和应用密钥"));
-                    }
-                    save_file(
-                        &p,
-                        json!({"app_key":k,"app_secret":secret})
-                            .to_string()
-                            .as_bytes(),
-                    )?;
-                    "有道应用凭证已保存"
-                }
-            }
+            _ => return Err(not_found()),
         };
         event(db, rt, message, None, None)
     }

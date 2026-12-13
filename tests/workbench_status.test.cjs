@@ -50,6 +50,47 @@ test('fs_infra_040_workbench_distinguishes_client_outage_and_worker_liveness', a
   assert.equal(await status(), '工作进程重启中');
 });
 
+test('fs_infra_084_workbench_distinguishes_local_print_from_verified_editions', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../helpdesk/autopilot/ui/app.js'), 'utf8');
+  const start = source.indexOf('function printReview(');
+  const end = source.indexOf('async function chooseCachePhotos(');
+  assert.ok(start > 0 && end > start);
+  const question = {status:'SENT', id:1};
+  const elements = {};
+  const page = vm.createContext({
+    document: {querySelector: name => elements[name] ??= {querySelectorAll: () => []}},
+    location: {hostname:'localhost'},
+    fetch: async url => {
+      assert.equal(url, '/api/question?id=1');
+      return {ok:true, json:async () => ({question, parts:[], segments:[], history:[]})};
+    }
+  });
+  vm.runInContext(source.slice(0, source.indexOf('// ---------- pages ----------')) + source.slice(start, end), page);
+  async function render(image) {
+    question.search_result = JSON.stringify({images:[{image:1, status:'NO_MATCH', ...image}]});
+    await vm.runInContext('openQuestion(1)', page);
+    return elements['#drawerBody'].innerHTML;
+  }
+  const html = await render({
+    handwriting_erase:{reader:'本地印刷层', status:'CLEANED', partial:true},
+    erased_search:{render:{reader:'本机明暗调整'}, candidates:2},
+    print_only:[{option_conflict:true,passage_gap:true,excerpt:true}]
+  });
+  assert.match(html, /仅核对原文片段/);
+  assert.match(html, /仅补入已核对的行/);
+  assert.match(html, /本机明暗调整 · 2 个候选/);
+  assert.match(html, /选项或标号不一致，原文不连续或有出入/);
+  assert.match(html, /未采用这些候选的答案和解析/);
+  const fallback = await render({
+    handwriting_erase:{status:'ORIGINAL'},
+    erased_search:{status:'UNAVAILABLE',candidates:0,render:{reader:'<sample>'}}
+  });
+  assert.match(fallback, /保留原图/);
+  assert.match(fallback, /&lt;sample&gt; · 补搜不可用/);
+  assert.doesNotMatch(fallback, /<sample>|0 个候选|仅核对原文片段/);
+  assert.doesNotMatch(await render({}), /印刷层复读|同页补搜/);
+});
+
 test('fs_infra_077_performance_check_ignores_late_poll_and_preserves_current_page', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../helpdesk/autopilot/ui/app.js'), 'utf8');
   const elements = {}, posts = [];

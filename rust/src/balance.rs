@@ -3,7 +3,7 @@ use crate::{
     config::Settings,
     cursor::ledger::{kv, put},
     history_api::ApiError,
-    settings_view::{key, youdao_keys},
+    settings_view::key,
 };
 use bigdecimal::{BigDecimal, Signed, Zero};
 use chrono::{DateTime, Local, SecondsFormat, Utc};
@@ -19,7 +19,6 @@ use std::{
 use subtle::ConstantTimeEq;
 
 pub const U2_SYNC: &str = "/api/balances/u2-sync";
-pub const YOUDAO_SYNC: &str = "/api/balances/youdao-sync";
 pub const EXTENSION: &str = "chrome-extension://pdledbgpfgicbmalcllociodicocedpd";
 fn digest(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
@@ -152,14 +151,6 @@ fn deepseek(s: &Settings, key: &str, now: DateTime<Utc>, fetch: &mut FetchBalanc
     });
     base
 }
-fn youdao_account(s: &Settings) -> String {
-    let (app, secret) = youdao_keys(&s.home);
-    if secret.is_empty() {
-        String::new()
-    } else {
-        app
-    }
-}
 fn live(
     db: &Connection,
     provider: &str,
@@ -185,19 +176,6 @@ fn live(
         });
     }
     Ok(result)
-}
-fn youdao(db: &Connection, s: &Settings, now: DateTime<Utc>) -> Result<Value, ApiError> {
-    let key = youdao_account(s);
-    let present = !key.is_empty();
-    live(
-        db,
-        "youdao",
-        &key,
-        "有道账号总余额",
-        now,
-        json!({"status":if present{"CONSOLE_REQUIRED"}else{"MISSING_CREDENTIALS"},"items":[],"updated_at":null,
-        "configured":present,"console_url":"https://ai.youdao.com/console/#/","message":if present{"等待已登录的有道浏览器同步余额"}else{"请先配置有道 API 密钥"}}),
-    )
 }
 fn u2(db: &Connection, s: &Settings, key: &str, now: DateTime<Utc>) -> Result<Value, ApiError> {
     let mut result = json!({"status":"CONSOLE_REQUIRED","items":[],"updated_at":null,"configured":!key.is_empty()});
@@ -256,7 +234,7 @@ impl Cache {
             value
         };
         let u2key = crate::settings_view::key(&s.home, "u2.key", "UNISOUND_API_KEY");
-        Ok(json!({"deepseek":value,"u2":u2(db,s,&u2key,now)?,"youdao":youdao(db,s,now)?}))
+        Ok(json!({"deepseek":value,"u2":u2(db,s,&u2key,now)?}))
     }
 }
 fn adjusted(n: &BigDecimal) -> i64 {
@@ -272,22 +250,6 @@ pub fn receive(
 ) -> Result<(), ApiError> {
     let cap = BigDecimal::from(1_000_000_000_000i64);
     let (provider, hash, item) = match path {
-        YOUDAO_SYNC => {
-            let key = youdao_account(s);
-            let hash = digest(&key);
-            if key.is_empty()
-                || !body["apps"]
-                    .as_array()
-                    .is_some_and(|apps| apps.contains(&json!(hash)))
-            {
-                return Err(ApiError::bad("有道登录账号未包含工作台配置的应用"));
-            }
-            let (n, negative) = amount(&body["total"])
-                .filter(|(n, _)| n.abs() <= cap && adjusted(n) >= -12)
-                .ok_or_else(|| ApiError::bad("无效的有道余额"))?;
-            let total = fixed(&n, negative);
-            ("youdao", hash, json!({"currency":"CNY","total":total}))
-        }
         U2_SYNC => {
             let key = key(&s.home, "u2.key", "UNISOUND_API_KEY");
             let hash = digest(&key);

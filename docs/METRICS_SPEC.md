@@ -40,7 +40,7 @@ $$\text{单工单平均直接成本} = \frac{\text{统计周期内全部云端�
 - **费用透明度约束**：
   - 明确区分 `actual_billed`（实际账单/精确单价计算）、`estimated`（按参考单价估算）、`unknown_price`（无单价或缺少 `usage-*.jsonl`）；
   - **本地推理（Ollama / RapidOCR）仅记录调用次数与资源占用，严禁混入云端实际账单金额**。
-- **细分项**：总调用次数、Token 消耗（`prompt`/`hit`/`miss`/`output`/`reasoning`）、Prompt Cache 命中率、按供应商与模型拆分、第三方服务（U2/有道/作业帮）调用次数与费用、重试成本占比、失败工单浪费消耗。
+- **细分项**：总调用次数、Token 消耗（`prompt`/`hit`/`miss`/`output`/`reasoning`）、Prompt Cache 命中率、按供应商与模型拆分、第三方服务（U2、作业帮及停用前的有道）调用次数与费用、重试成本占比、失败工单浪费消耗。
 
 ### 4. 连续无故障运行时间（`continuous_fault_free_duty_hours`）
 

@@ -12,6 +12,7 @@ async function boot(savedAlarm) {
   const listeners = {};
   const alarms = [];
   const published = [];
+  const requests = [];
   let signedIn = true;
   const on = name => ({addListener(fn) { listeners[name] = fn; }});
   const context = vm.createContext({
@@ -26,9 +27,8 @@ async function boot(savedAlarm) {
         published.push([new URL(url).pathname, JSON.parse(request.body)]);
         return {ok: true};
       }
-      const data = url.endsWith('getUserBalance') ? {code: 20000, data: {curTotalBalance: '7.25'}}
-        : url.endsWith('getAllApp') ? {code: 20000, data: [{appId: 'example-app'}]}
-        : {errorCode: 0, result: {apiKey: 'tp-example', weeklyPointsRemain: 17, weeklyPointsTotal: 100}};
+      requests.push(url);
+      const data = {errorCode: 0, result: {apiKey: 'tp-example', weeklyPointsRemain: 17, weeklyPointsTotal: 100}};
       return {ok: signedIn, json: async () => data};
     },
   });
@@ -37,17 +37,20 @@ async function boot(savedAlarm) {
   // This is the same V8 module-graph property Chromium checks before startup.
   assert.equal(worker.hasAsyncGraph(), false);
   await worker.evaluate();
-  return {listeners, alarms, published, login(value) { signedIn = value; }};
+  return {listeners, alarms, published, requests, login(value) { signedIn = value; }};
 }
 
-test('cold startup creates the one-minute alarm and overlapping events publish once per provider', async () => {
-  const {listeners, alarms, published} = await boot(undefined);
+test('cold startup creates the one-minute alarm and overlapping events publish U Plan once', async () => {
+  const {listeners, alarms, published, requests} = await boot(undefined);
   await Promise.all([listeners.alarm({name: 'u-plan-quota'}), listeners.startup()]);
   assert.deepEqual(alarms, [['u-plan-quota', 1]]);
-  assert.equal(published.length, 2);
+  assert.equal(published.length, 1);
   const updates = Object.fromEntries(published);
   assert.equal(updates['/api/balances/u2-sync'].weekly_remaining, 17);
-  assert.equal(updates['/api/balances/youdao-sync'].total, '7.25');
+  assert.equal(updates['/api/balances/u2-sync'].weekly_total, 100);
+  assert.deepEqual(requests, ['https://maas.unisound.com/manager/u-plan/subscription/current']);
+  const manifest = JSON.parse(readFileSync(join(__dirname, '../tools/u2-quota-sync/manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.host_permissions, ['https://maas.unisound.com/*', 'http://127.0.0.1/*']);
 });
 
 test('a restored worker uses the existing alarm and resumes publication after sign-in', async () => {
@@ -61,5 +64,5 @@ test('a restored worker uses the existing alarm and resumes publication after si
   await listeners.alarm({name: 'other'});
   assert.equal(published.length, 0);
   await listeners.alarm({name: 'u-plan-quota'});
-  assert.equal(published.length, 2);
+  assert.equal(published.length, 1);
 });

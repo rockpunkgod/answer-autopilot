@@ -1,6 +1,6 @@
 use super::{Result, Runtime, Settings, cfg, get, list, number, on, rows, strv, truthy};
 use crate::{
-    settings_view::{key, youdao},
+    settings_view::key,
     usage::{Usage, describe},
 };
 use rusqlite::Connection;
@@ -115,7 +115,6 @@ pub(super) fn view(
     let zyb = &rt.health["zyb"];
     let no_u2 = key(&s.home, "u2.key", "UNISOUND_API_KEY").is_empty();
     let zyb_on = on(s, "zyb_enabled");
-    let youdao_on = on(s, "youdao_erase_enabled");
     let writing_down = truthy(writing) && writing["available"] == false;
     let archive = get(db, "archive:last_run")?;
     let archive_error = truthy(&archive["error"]);
@@ -223,9 +222,7 @@ pub(super) fn view(
             "search",
             "原题检索与印刷文字识别",
             "原题帮 DeepSeek 看清题面、作答后核对答案",
-            if !zyb_on && !matches!(cfg(s, "print_reader"), "local" | "joint") {
-                "off"
-            } else if zyb_on && truthy(zyb) && !truthy(&zyb["ok"]) {
+            if zyb_on && truthy(zyb) && !truthy(&zyb["ok"]) {
                 "warn"
             } else {
                 "ok"
@@ -244,27 +241,11 @@ pub(super) fn view(
                 } else {
                     "作业帮搜题已关闭".to_owned()
                 },
-                format!(
-                    "有道去手写：{}",
-                    if cfg(s, "print_reader") == "local" || !zyb_on {
-                        "当前模式不使用"
-                    } else if !youdao_on {
-                        "已关闭"
-                    } else if truthy(&youdao(&s.home)["youdao_configured"]) {
-                        "已开启"
-                    } else {
-                        "缺 Key"
-                    }
-                ),
-                format!(
-                    "印刷文字：{}",
-                    match cfg(s, "print_reader") {
-                        "local" => "本机分色和 OCR",
-                        "assisted" => "有道保留题面，本机补查原卷",
-                        "joint" => "本机分色优先，必要时按设置使用有道",
-                        _ => "有道去手写",
-                    }
-                ),
+                if zyb_on && cfg(s, "print_reader") == "joint" {
+                    "本机去手写与复读，可用清洗图补搜原卷".into()
+                } else {
+                    "本机去手写与复读，清洗图仅留在本机".into()
+                },
                 format!(
                     "本地原卷库：{}",
                     match cfg(s, "paper_bank_mode") {
@@ -274,7 +255,6 @@ pub(super) fn view(
                         v => v,
                     }
                 ),
-                describe(&spent, "youdao", None, &[], "去手写"),
             ],
             doing(&["作业帮"]),
         ),

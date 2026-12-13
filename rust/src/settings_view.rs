@@ -146,33 +146,6 @@ fn hint(key: &str, min: usize) -> String {
         )
     }
 }
-pub(crate) fn youdao_keys(home: &Path) -> (String,String) {
-    let filename = home.join("youdao.key");
-    let credentials = if filename.is_file() {
-        match fs::read(&filename)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        {
-            Some(v) => v,
-            None => return (String::new(),String::new()),
-        }
-    } else {
-        Value::Null
-    };
-    let pick = |field: &str, var: &str| {
-        credentials[field]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| env::var(var).unwrap_or_default())
-    };
-    (pick("app_key", "YOUDAO_ERASE_APP_KEY"),pick("app_secret", "YOUDAO_ERASE_APP_SECRET"))
-}
-pub(crate) fn youdao(home: &Path) -> Value {
-    let (app_key,app_secret)=youdao_keys(home);
-    json!({"youdao_configured":!app_key.is_empty()&&!app_secret.is_empty(),"youdao_key_hint":hint(&app_key,0)})
-}
-
 fn kv(db: &Connection, k: &str) -> Result<Option<Value>, String> {
     let s: Option<String> = db
         .query_row("SELECT value FROM kv WHERE key=?", [k], |r| r.get(0))
@@ -188,7 +161,6 @@ pub fn settings_view(settings: &Settings, db: &Connection, bundle: &Path) -> Res
     let home = &settings.home;
     let deepseek = key(home, "deepseek.key", "DEEPSEEK_API_KEY");
     let u2 = key(home, "u2.key", "UNISOUND_API_KEY");
-    value["youdao_credentials"] = youdao(home);
     value["u2_configured"] = json!(!u2.is_empty());
     value["u2_key_hint"] = json!(hint(&u2, 8));
     value["archive_last_run"] = kv(db, "archive:last_run")?.unwrap_or_default();

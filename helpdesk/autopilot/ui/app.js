@@ -207,11 +207,11 @@ pages.overview = {
     const showBalances = data => {
       const target = $('#balanceCards', view); if (!target) return;
       const consoleUrls = [
-        'https://platform.deepseek.com/', 'https://ai.youdao.com/console/#/',
+        'https://platform.deepseek.com/',
         'https://maas.unisound.com/admin/subscript',
         'https://maas.unisound.com/admin/plan/balance?model=u2-flash',
       ];
-      target.innerHTML = [['deepseek', 'DeepSeek'], ['u2', 'U2 Flash'], ['youdao', '有道去手写']].map(([key, title]) => {
+      target.innerHTML = [['deepseek', 'DeepSeek'], ['u2', 'U2 Flash']].map(([key, title]) => {
         const b = data[key] || {};
         return `<div class="card"><h3>${title}</h3>${(b.items || []).map(i =>
           `<div class="value">${esc(i.currency)} ${esc(i.total)}${i.limit != null ? ` <span class="muted small">/ ${esc(i.limit)}</span>` : ''}</div>`).join('')}
@@ -347,6 +347,33 @@ pages.questions = {
   keepFocus: true,
 };
 
+function printReview(image) {
+  const receipt = image.handwriting_erase;
+  const search = image.erased_search;
+  const limited = Array.isArray(image.print_only) ? image.print_only : [];
+  const lines = [];
+  if (receipt) {
+    const states = {ORIGINAL:'保留原图', CLEANED:receipt.partial ? '仅补入已核对的行' : '已复读印刷层',
+      FAILED:'不可用，按原图继续', UNKNOWN:'未确认'};
+    lines.push([receipt.reader || '印刷层复读', states[receipt.status] || receipt.status,
+      receipt.reused && '复用已有结果', receipt.error].filter(Boolean).join(' · '));
+  }
+  if (search) {
+    const state = search.status === 'UNAVAILABLE' || search.candidates == null
+      ? '补搜不可用，按原图继续' : search.candidates + ' 个候选';
+    lines.push((search.render?.reader || '同页补搜') + ' · ' + state);
+  }
+  if (limited.length) {
+    const reasons = [];
+    if (limited.some(m => m?.option_conflict)) reasons.push('选项或标号不一致');
+    if (limited.some(m => m?.passage_gap)) reasons.push('原文不连续或有出入');
+    if (!reasons.length) reasons.push('未核实整份题面');
+    lines.push(reasons.join('，') + '。' + (limited.some(m => m?.excerpt) ? '仅补充同页能核对的片段。' : '') +
+      '未采用这些候选的答案和解析。');
+  }
+  return lines.map(line => '<p>' + esc(line) + '</p>').join('');
+}
+
 async function openQuestion(id) {
   const data = await api('/api/question?id=' + id);
   const q = data.question;
@@ -394,11 +421,11 @@ async function openQuestion(id) {
         ${r.note ? `<div class="muted small">${esc(r.note)}</div>` : ''}</details>`).join('')}</div>`; })() : ''}
     ${q.search_result ? (() => { let r; try { r = JSON.parse(q.search_result); } catch { return ''; }
       return `<h3>作业帮搜题</h3><div class="card"><div>${esc(r.note)}</div>${(r.images || []).map(i =>
-        `<details><summary>${esc(i.source)} ${i.image} · ${esc(({MATCHED:'已核对',UNCONFIRMED:'未确认同题',NO_ORIGINAL:'未找到原图',NO_MATCH:'未命中',MATCH_NO_TEXT:'有匹配但没有题面文字',UNAVAILABLE:'服务不可用',DEGRADED:'搜题结果不可信',QUESTION_HINTS:'待核对',NO_SUPPORTED_IMAGE:'图片格式或大小不支持'})[i.status] || i.status)}</summary>
+        `<details><summary>${esc(i.source)} ${i.image} · ${esc(({MATCHED:'已核对',UNCONFIRMED:'未确认同题',NO_ORIGINAL:'未找到原图',NO_MATCH:Array.isArray(i.print_only) && i.print_only.some(m => m?.excerpt) ? '仅核对原文片段' : '未命中',MATCH_NO_TEXT:'有匹配但没有题面文字',UNAVAILABLE:'服务不可用',DEGRADED:'搜题结果不可信',QUESTION_HINTS:'待核对',NO_SUPPORTED_IMAGE:'图片格式或大小不支持'})[i.status] || i.status)}</summary>
         ${i.error ? `<div class="err">${esc(i.error)}</div>` : ''}
         ${i.print_match?.confirmed ? '<p>U2 题号和本机转录均与阅读原卷相符</p>' : ''}
         ${i.keyword_search?.status === 'MATCHED' ? `<p>关键词补查 · ${esc(i.keyword_search.source)}${i.keyword_search.source_only ? ' · 仅记录来源' : ''} ${i.keyword_search.page ? '· 第 ' + esc(i.keyword_search.page) + ' 页' : ''} ${/^https:\/\//.test(i.keyword_search.document || i.keyword_search.url || '') ? `<a target="_blank" rel="noopener noreferrer" href="${esc(i.keyword_search.document || i.keyword_search.url)}">查看来源</a>` : ''}</p>` : ''}
-        ${i.handwriting_erase ? `<p>有道去手写：${esc(i.handwriting_erase.status)}${i.handwriting_erase.reused ? '（复用已有结果）' : ''}${i.handwriting_erase.error ? ' · ' + esc(i.handwriting_erase.error) : ''}</p>` : ''}
+        ${printReview(i)}
         ${(i.matches || []).map(m => `<p>${esc(m.mapping)}<br>${esc(m.reason)}</p>`).join('')}
         ${[...(i.candidates || []), ...(i.bank_candidates || [])].map(c => `<pre style="white-space:pre-wrap">${esc(c.text)}</pre>`).join('')}</details>`).join('')}</div>`; })() : ''}
     <h3>回答</h3>
@@ -578,19 +605,15 @@ const FIELDS = [
   ]],
   ['作业帮搜题', [
     ['paper_bank_mode', '本地原卷库', 'bank', '并跑只记录命中。补充原卷保留原有搜题和题号核对结果，补入同篇原文和在学生卷上定位的答案。'],
-    ['zyb_enabled', '启用图片搜题', 'boolean', '开启后会将客观题原图经本机服务上传至作业帮，用于查找原题。默认关闭；核对题面后才使用候选，不直接采用参考答案。'],
+    ['zyb_enabled', '启用图片搜题', 'boolean', '开启后可将允许搜题的客观题原图交给作业帮查找原卷。默认关闭。候选原卷经核对后使用，参考答案单独保留。'],
+    ['keyword_search_enabled', '关键词补找原卷（试用）', 'boolean', '作业帮未确认时，用卷名或同图两份识别都读到的英文短语查公开试卷。原卷库选“补充原卷”时先查本地。只采用和本图逐字相符的原文。'],
+    ['print_reader', '本机去手写', 'printreader', '本机分离笔迹、复读印刷文字，保留原图和批改痕迹。允许补搜时，仅在已开启图片搜题且原图未匹配时，才可能用同页清洗图向作业帮再搜一次。批改识别仍由 U2 设置控制。'],
     ['zyb_timeout_seconds', '搜题等待（秒）', 'number', '1–120 秒。搜题失败或无法确认同题时，按学生原图继续答疑。'],
   ]],
   ['外部服务看护', [
     ['keep_services', '自动拉起外部服务', 'boolean', '每 30 秒检查一次：作业帮搜题服务（开着图片搜题时）和本地模型 Ollama（开启本地意图判断或原文复核时）。没在运行就启动；端口开着但连续 3 次不响应就强制重启；连续重启仍起不来记报错（会进提醒邮件），之后每 5 分钟再试。启动的服务独立运行，本程序更新或重启不影响它们。'],
     ['zyb_service_command', '搜题服务启动命令', 'text', '一般留空：自动找装了 zyb_search_api 的 Python，在后台启动 127.0.0.1:8080。服务装在别处时才填完整命令。'],
     ['local_model_start_command', 'Ollama 启动命令', 'text', '一般留空：程序会记住当前 Ollama 是怎么启动的（比如 DeepTutor 的 Start-Ollama-Embeddings.ps1，它带着模型目录等设置），停了就用同样的方式再启动。'],
-  ]],
-  ['有道去手写兜底', [
-    ['youdao_erase_enabled', '搜题未确认时去手写', 'boolean', '作业帮未找到同题时，将原图交有道去手写并识别干净题面。需启用图片搜题并配置有道应用。原图和学生笔迹仍保留。'],
-    ['keyword_search_enabled', '关键词补找原卷（试用）', 'boolean', '作业帮未确认时，用卷名或同图两份识别都读到的英文短语查公开试卷。原卷库选“补充原卷”时先查本地。只采用和本图逐字相符的原文。'],
-    ['youdao_timeout_seconds', '去手写等待（秒）', 'number', '外部服务失败时继续使用原图；相同图片复用已保存结果。'],
-    ['print_reader', '印刷文字来源', 'printreader', '联合模式先用本机分离彩笔并核对印刷文字，证据不足时按开关使用有道。有道按张计费。仅本地模式不用有道。批改识别另由 U2 开关控制。'],
   ]],
   ['识别', [
     ['self_display_name', '当前答疑账号的企业微信显示名', 'text', '填写引用消息中显示的完整名字，用于确认回执来自当前账号。留空后，回执不能作为本账号发过消息的依据。'],
@@ -616,7 +639,7 @@ pages.settings = {
       if (key === 'min_chat_width' || key === 'min_chat_height') hint += s.chat_size_hint || '';
       let control;
       if (type === 'cursor') control = `<select class="select" data-key="${key}">${[['legacy','原算法'],['shadow','原算法＋并跑报告'],['active','多证据定位']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
-      else if (type === 'printreader') control = `<select class="select" data-key="${key}">${[['youdao','有道去手写'],['joint','本机分色优先，必要时有道补读'],['assisted','有道 + 本机补查'],['local','仅本机分色和 OCR']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
+      else if (type === 'printreader') control = `<select class="select" data-key="${key}">${[['local','仅在本机复读'],['joint','允许用清洗图补搜原卷']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'bank') control = `<select class="select" data-key="${key}">${[['off','关闭'],['shadow','并跑记录'],['supplement','补充原卷']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'level') control = `<select class="select" data-key="${key}">${[['WARN','警告和报错'],['ERROR','只发报错']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'boolean') control = `<label class="switch"><input type="checkbox" data-key="${key}" ${s[key] ? 'checked' : ''}><span></span></label>`;
@@ -647,13 +670,6 @@ pages.settings = {
             <button class="btn primary" id="saveU2Key">保存</button>${s.u2_configured ? '<button class="btn danger" id="clearU2Key">清除</button>' : ''}
             <button class="btn" id="testU2">测试连接</button></div>
           <div class="hint">在云知声 MaaS 控制台“按量计费 → API Key 管理”创建。保存在本机 ${esc(s.data_dir)}\\u2.key，立即生效。</div>
-        </div></div>
-        <div class="card"><h3>有道去手写应用</h3><div class="form">
-          <label>状态</label><div>${s.youdao_credentials?.youdao_configured ? `<span class="pill ok">已配置 ${esc(s.youdao_credentials.youdao_key_hint)}</span>` : '<span class="pill">未配置</span>'}</div>
-          <label>应用 ID</label><input class="input" id="youdaoAppKey" autocomplete="off">
-          <label>应用密钥</label><input class="input" id="youdaoSecret" type="password" autocomplete="off">
-          <div class="wide"><button class="btn primary" id="saveYoudao">保存应用凭证</button><button class="btn danger" id="clearYoudao">清除</button></div>
-          <div class="hint">使用已开通“试卷手写体擦除”的应用。凭证仅保存在本机，不随安装包发布。</div>
         </div></div>
         <div class="card"><h3>出问题时发邮件</h3><div class="form">
           ${[['mail_notice_enabled', '发提醒邮件', 'boolean', '程序拿不准（警告）或出错（报错）时发邮件，每条按修复工单写：发生了什么、在哪一步、多半是程序这边还是外部、可能原因、怎么查、怎么修、题目现在的状态、最近的记录、程序异常的出错位置，以及工作台和运行日志的链接、版本号。学生名字、学生原话和电话号码会替换掉。同一类问题、同一道题一小时内只提醒一次；几乎同时出现的几条合成一封。开启后从下一条算起，关掉期间的不补发。'],
@@ -760,13 +776,6 @@ pages.settings = {
       const r = await act('/api/test/mail', {}).finally(() => { e.target.disabled = false; e.target.textContent = '发测试邮件'; });
       r.ok ? toast(`测试邮件已发到 ${r.to.join('、')}（${r.seconds} 秒）`) : toast('发送失败：' + r.error, true); };
     $('#runArchive').onclick = async () => { await act('/api/archive/run', {}, '已开始整理，完成后在活动记录里查看'); };
-    $('#saveYoudao').onclick = async () => {
-      const app_key = $('#youdaoAppKey').value.trim(), app_secret = $('#youdaoSecret').value.trim();
-      if (!app_key || !app_secret) return toast('请同时填写应用 ID 和应用密钥', true);
-      await act('/api/youdao-key', {app_key, app_secret}, '有道应用凭证已保存'); render(); };
-    $('#clearYoudao').onclick = async () => {
-      if (!confirm('清除本机有道应用凭证？')) return;
-      await act('/api/youdao-key', {clear: true}, '有道应用凭证已清除'); render(); };
     if ($('#clearKey')) $('#clearKey').onclick = async () => { if (!confirm('清除 DeepSeek Key？')) return;
       await act('/api/key', {key: ''}, '已清除'); render(); refreshShell(); };
     $('#testKey').onclick = async e => { e.target.disabled = true; e.target.textContent = '测试中…';

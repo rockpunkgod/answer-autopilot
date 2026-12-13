@@ -5,6 +5,10 @@ use std::{collections::{BTreeSet,HashSet},sync::LazyLock};
 #[path="../../../shared/sequence.rs"] mod sequence;
 use sequence::Matcher;
 
+pub(super) fn aligned_blocks(first: &str, second: &str) -> Vec<(usize, usize, usize)> {
+    Matcher::new(first, second, false).blocks()
+}
+
 fn on_photo(piece:&str,photo:&[char])->f64{
     let p:Vec<_>=piece.chars().collect();
     if p.len()<8{return 0.}

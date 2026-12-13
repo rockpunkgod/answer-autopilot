@@ -31,6 +31,8 @@ pub mod ocr;
 #[cfg(feature = "ocr")]
 pub mod paper;
 #[cfg(feature = "ocr")]
+pub mod print_layer;
+#[cfg(feature = "ocr")]
 pub mod photo_fragments;
 #[cfg(feature = "ocr")]
 pub mod photo_url;

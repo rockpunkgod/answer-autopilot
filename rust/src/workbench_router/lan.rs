@@ -187,7 +187,7 @@ pub fn dispatch(
             path,
             "/api/key"
                 | "/api/u2-key"
-                | "/api/youdao-key"
+                | balance::U2_SYNC
                 | "/api/mail-key"
                 | "/api/system/open"
                 | "/api/system/shortcut"
@@ -221,7 +221,7 @@ pub fn dispatch(
         .to_lowercase();
     let origins = req.values("Origin");
     let origin_ok = origins.is_empty() || origins == [format!("http://{auth}").as_str()];
-    let denied = if matches!(req.target, balance::U2_SYNC | balance::YOUDAO_SYNC) {
+    let denied = if req.target == balance::U2_SYNC {
         "Local requests or balance sync extension only"
     } else {
         "local requests only"

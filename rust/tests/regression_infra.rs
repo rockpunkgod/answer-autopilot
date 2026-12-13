@@ -1728,6 +1728,167 @@ fn fs_infra_044_stale_phone_input_cannot_operate_after_handoff() {
 }
 
 #[test]
+fn fs_infra_081_legacy_reader_only_migrates_local_processing_and_permitted_retries() {
+    for value in [json!(false), json!("false"), json!(1), json!(null)] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let legacy = json!({"print_reader":"joint", "youdao_erase_enabled":value});
+        fs::write(&config, legacy.to_string()).unwrap();
+        let mut s = Settings::load(dir.path());
+        assert_eq!(s.values["print_reader"], "local");
+        s.save(json!({"print_reader":"joint"}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(Settings::load(dir.path()).values["print_reader"], "joint");
+        s.save(json!({"youdao_erase_enabled":value}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(Settings::load(dir.path()).values["print_reader"], "local");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    assert_eq!(Settings::load(dir.path()).values["print_reader"], "local");
+    for input in ["youdao", "assisted", "local", "joint", "unrecognized"] {
+        for enabled in [true, false] {
+            let raw = json!({"print_reader":input,"youdao_erase_enabled":enabled,"youdao_timeout_seconds":34,"zyb_enabled":false,"keyword_search_enabled":true});
+            let encoded = raw.to_string();
+            fs::write(&config, &encoded).unwrap();
+            let mut s = Settings::load(dir.path());
+            let expected = if enabled && matches!(input, "youdao" | "assisted" | "joint") {
+                "joint"
+            } else {
+                "local"
+            };
+            assert_eq!(s.values["print_reader"], expected);
+            assert_eq!(s.values["zyb_enabled"], false);
+            assert_eq!(s.values["keyword_search_enabled"], true);
+            assert!(!s.values.contains_key("youdao_erase_enabled"));
+            assert!(!s.values.contains_key("youdao_timeout_seconds"));
+            assert_eq!(fs::read_to_string(&config).unwrap(), encoded);
+            s.save(&Default::default()).unwrap();
+            let v = Settings::load(dir.path());
+            assert_eq!(v.values["print_reader"], expected);
+            assert!(!fs::read_to_string(&config).unwrap().contains("youdao"));
+            let old = json!({"print_reader":"joint","youdao_erase_enabled":false});
+            s.save(old.as_object().unwrap()).unwrap();
+            assert_eq!(s.values["print_reader"], "local");
+        }
+    }
+}
+
+#[test]
+fn fs_infra_082_retired_balance_and_credential_routes_leave_local_data_untouched() {
+    let mut f = PhotoFixture::new("READY");
+    let sentinel = f.home.path().join("youdao.key");
+    let historical = json!({"total":"historical only"});
+    f.db.put("balance:youdao", &historical).unwrap();
+    fs::write(&sentinel, b"synthetic retired file").unwrap();
+    let device = json!({"id":"local"});
+    let read = |app: &mut Workbench, path: &str| -> Value {
+        let output = app.get(path, &device, &f.rt, &mut MockHost).unwrap();
+        serde_json::from_slice(&output.bytes).unwrap()
+    };
+    let settings = read(&mut f.app, "/api/settings");
+    assert!(settings.get("youdao_credentials").is_none());
+    let balances = read(&mut f.app, "/api/balances");
+    assert!(balances.get("youdao").is_none());
+    assert!(balances.get("u2").is_some() && balances.get("deepseek").is_some());
+    for target in ["/api/youdao-key", "/api/balances/youdao-sync"] {
+        let res = f.app.post(
+            target,
+            &json!({"clear":true}),
+            &device,
+            &f.rt,
+            &mut MockHost,
+        );
+        assert!(matches!(res, Err(ApiError { status: 404, .. })));
+    }
+    assert_eq!(fs::read(&sentinel).unwrap(), b"synthetic retired file");
+    assert_eq!(f.db.get("balance:youdao").unwrap(), Some(historical));
+    for (path, allowed) in [
+        ("/api/balances/youdao-sync", false),
+        ("/api/balances/u2-sync", true),
+    ] {
+        let req = LocalRequest {
+            method: "OPTIONS",
+            target: path,
+            port: 8770,
+            headers: vec![
+                ("Host", "127.0.0.1:8770"),
+                ("Origin", answer_autopilot::balance::EXTENSION),
+            ],
+        };
+        assert_eq!(
+            req.response_headers("application/json")
+                .iter()
+                .any(|(k, _)| *k == "Access-Control-Allow-Origin"),
+            allowed
+        );
+        assert_eq!(
+            http::dispatch(&mut f.app, &req, &mut io::empty(), &f.rt, &mut MockHost).is_ok(),
+            allowed
+        );
+    }
+}
+
+#[test]
+fn fs_infra_083_uplan_balance_remains_desktop_only_and_bound_to_the_configured_plan() {
+    use answer_autopilot::balance::{EXTENSION, U2_SYNC};
+    use sha2::{Digest, Sha256};
+    let mut fixture = PhotoFixture::new("READY");
+    let temp = "tp-example-plan";
+    fs::write(fixture.home.path().join("u2.key"), temp).unwrap();
+    let body = json!({"account":format!("{:x}",Sha256::digest(temp.as_bytes())),"weekly_remaining":19,"weekly_total":30});
+    let local = json!({"id":"local"});
+    let dispatch = |app: &mut Workbench, origin: &str, payload: &Value| {
+        let raw = serde_json::to_vec(payload).unwrap();
+        let len = raw.len().to_string();
+        let request = LocalRequest {
+            method: "POST",
+            target: U2_SYNC,
+            port: 8770,
+            headers: vec![
+                ("Host", "127.0.0.1:8770"),
+                ("Origin", origin),
+                ("Content-Length", &len),
+            ],
+        };
+        http::dispatch(
+            app,
+            &request,
+            &mut raw.as_slice(),
+            &fixture.rt,
+            &mut MockHost,
+        )
+    };
+    assert!(
+        fixture
+            .app
+            .post(
+                U2_SYNC,
+                &body,
+                &json!({"id":"mobile"}),
+                &fixture.rt,
+                &mut MockHost
+            )
+            .is_err()
+    );
+    assert!(dispatch(&mut fixture.app, "https://example.invalid", &body).is_err());
+    let mut other = body.clone();
+    other["account"] = "different".into();
+    assert!(dispatch(&mut fixture.app, EXTENSION, &other).is_err());
+    assert!(fixture.db.get("balance:u2").unwrap().is_none());
+    dispatch(&mut fixture.app, EXTENSION, &body).unwrap();
+    let response = fixture
+        .app
+        .get("/api/balances", &local, &fixture.rt, &mut MockHost)
+        .unwrap();
+    let v: Value = serde_json::from_slice(&response.bytes).unwrap();
+    assert_eq!(v["u2"]["status"], "OK");
+    assert_eq!(v["u2"]["items"][0]["total"], "19");
+    assert_eq!(v["u2"]["items"][0]["limit"], "30");
+    assert!(v.get("youdao").is_none());
+}
+
+#[test]
 fn fs_infra_080_skip_timestamps_the_ack_risk_without_overwriting_its_journal() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = Workbench::open(dir.path(), dir.path()).unwrap();

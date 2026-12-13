@@ -1,7 +1,7 @@
-//! 彩笔分离后的本地卷面复读。只提供补充文本，黑色手写仍可能保留。
+//! 本机印刷层只作补充。保留原图、批改和无法确认的原行。
 use super::super::journal;
-use answer_vision::{desk, detector::PageOcr, ink, paper, photos};
-use image::{GrayImage, ImageReader, RgbImage};
+use answer_vision::{detector::PageOcr, paper, photos, print_layer};
+use image::{ImageReader, RgbImage};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{io::Cursor, sync::LazyLock};
@@ -13,13 +13,125 @@ use sequence::Matcher;
 
 const SIDE: u32 = 2200;
 
-pub(super) fn reread(ocr: &mut PageOcr, bytes: &[u8], hash: &str, original: &str) -> Option<Value> {
-    static PRINT: LazyLock<paper::ReadCache<Value>> = LazyLock::new(Default::default);
-    with_cache(&PRINT, bytes, hash, original, |page| {
-        paper::photo_text(ocr, page, SIDE).ok()
-    })
+// Retain pixels only for this page's OCR and optional search. The cross-ticket
+// cache contains independent text, never RGB buffers or an acceptance decision.
+pub(super) struct Page<'a> {
+    bytes: &'a [u8],
+    hash: &'a str,
+    photo: std::cell::OnceCell<Option<RgbImage>>,
+    layer: std::cell::OnceCell<Option<print_layer::Layer>>,
+    safe_image: bool,
+    angle: Option<u16>,
 }
 
+static PRINT: LazyLock<paper::ReadCache<Value>> = LazyLock::new(Default::default);
+impl<'a> Page<'a> {
+    pub(super) fn new(bytes: &'a [u8], hash: &'a str) -> Self {
+        Self {
+            bytes,
+            hash,
+            photo: Default::default(),
+            layer: Default::default(),
+            safe_image: false,
+            angle: paper::known_angle(bytes),
+        }
+    }
+    fn original(&self) -> Option<&RgbImage> {
+        self.photo
+            .get_or_init(|| {
+                bounded_page(self.bytes, SIDE).map(|p| paper::orient_print(p, self.angle))
+            })
+            .as_ref()
+    }
+    fn separated(&self) -> Option<&print_layer::Layer> {
+        self.layer
+            .get_or_init(|| print_layer::separate(self.original()?).ok()?)
+            .as_ref()
+    }
+    pub(super) fn search_view(&self) -> Option<(&RgbImage, &'static str)> {
+        if self.safe_image
+            && let Some(layer) = self.separated()
+        {
+            return Some((&layer.page, "本机去笔迹"));
+        }
+        Some((self.original()?, "本机明暗调整"))
+    }
+    pub(super) fn hash(&self) -> Option<&str> {
+        (journal::sha(self.bytes) == self.hash).then_some(self.hash)
+    }
+    pub(super) fn read(&mut self, ocr: &mut PageOcr, original: &str) -> Option<Value> {
+        // An intake reading may have expired while the question waited.
+        // Measure the raw page before separating it, also on a cache miss.
+        if self.angle.is_none() && !original.trim().is_empty() {
+            let angle = ocr.orientation(self.original()?).ok()?;
+            self.apply_angle(angle);
+        }
+        let upright = self.angle.is_some();
+        self.read_with(&PRINT, original, |page| {
+            paper::print_text(ocr, upright, page).ok()
+        })
+    }
+
+    fn apply_angle(&mut self, angle: u16) {
+        debug_assert!(self.angle.is_none());
+        self.angle = Some(angle);
+        self.layer.take();
+        if let Some(Some(page)) = self.photo.take() {
+            let _ = self.photo.set(Some(paper::orient_print(page, self.angle)));
+        }
+    }
+
+    fn read_with(
+        &mut self,
+        cache: &paper::ReadCache<Value>,
+        original: &str,
+        read: impl FnOnce(&RgbImage) -> Option<String>,
+    ) -> Option<Value> {
+        self.safe_image = false;
+        if original.trim().is_empty() || self.hash().is_none() {
+            return None;
+        }
+        let identity = format!("{}:{:?}", self.hash, self.angle);
+        let mut layer = cache
+            .read(identity.as_bytes(), |_| Ok(self.extract(read)))
+            .ok()??;
+        let observed = layer["text"].as_str()?;
+        // No upload of a cleaned raster when the OCR lost a number, option,
+        // negation or cue. A new search can only adjust the original lighting.
+        if observed == original.trim() {
+            // Equal OCR can also mean that a decorative or printed mark
+            // was missed twice. Only adjust lighting in this case.
+            return None;
+        }
+        if preserves(original, observed) {
+            // A blue printed symbol can have the same geometry as a blue
+            // correction. Keep the original pixels for an external retry.
+            self.safe_image = !matches!(layer["ink_colour"].as_str(), Some("蓝" | "多色"));
+        } else {
+            layer["text"] = reconcile(original, observed)?.into();
+            layer["partial"] = true.into();
+        }
+        Some(layer)
+    }
+    fn extract(&self, read: impl FnOnce(&RgbImage) -> Option<String>) -> Option<Value> {
+        let layer = self.separated()?;
+        let text = read(&layer.page)?;
+        let text = text.trim();
+        (!text.is_empty() && !text.contains('\u{fffd}')).then(|| {
+            json!({
+                "reader":"本地印刷层","status":"CLEANED","text":text,"original_sha256":self.hash,
+                "ink_colour":layer.colour,"mark_count":layer.marks,"dark_marks":layer.dark_marks,
+                "print_preservation_verified":false
+            })
+        })
+    }
+}
+
+pub(super) fn reread(ocr: &mut PageOcr, bytes: &[u8], hash: &str, original: &str) -> Option<Value> {
+    Page::new(bytes, hash).read(ocr, original)
+}
+
+#[cfg(test)]
 fn with_cache(
     cache: &paper::ReadCache<Value>,
     bytes: &[u8],
@@ -27,23 +139,13 @@ fn with_cache(
     original: &str,
     read: impl FnOnce(&RgbImage) -> Option<String>,
 ) -> Option<Value> {
-    if original.trim().is_empty() || journal::sha(bytes) != hash {
-        return None;
-    }
-    // Cache the independent visual reading, never a decision about a
-    // specific transcript. A corrected original can change the verdict.
-    let layer = cache
-        .read(bytes, |snapshot| Ok(extract(snapshot, hash, read)))
-        .ok()??;
-    preserves(original, layer["text"].as_str()?).then_some(layer)
+    Page::new(bytes, hash).read_with(cache, original, read)
 }
 
-fn extract(
-    bytes: &[u8],
-    hash: &str,
-    read: impl FnOnce(&RgbImage) -> Option<String>,
-) -> Option<Value> {
-    // 与 photos::load 共用解码和 EXIF 校正，尺寸、哈希和复读绑定同一份字节。
+fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() > 32 * 1024 * 1024 {
+        return None;
+    }
     let (w, h) = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
@@ -55,69 +157,118 @@ fn extract(
     {
         return None;
     }
-    let page = photos::thumbnail(&photos::decode(bytes).ok()?, SIDE);
-    let detected = ink::detect(&page).ok()?;
-    if detected.colour.is_empty() {
-        return None;
-    }
-    let boxes = ink::red_marks(&detected.mask).ok()?;
-    if boxes.is_empty() || (detected.colour == "红" && desk::barrel(&detected.mask, &boxes).ok()?)
-    {
-        return None;
-    }
+    Some((w, h))
+}
 
-    // 只修补 red_marks 接受的内框。跳过贴边杂物，遇到跨页线条或实色块则放弃。
-    let (w, h) = page.dimensions();
-    let mut mask = GrayImage::new(w, h);
-    for &[x, y, r, b] in &boxes {
-        let (width, height) = ((r - x) as u32, (b - y) as u32);
-        if width > w / 2 || height > h / 2 {
-            return None;
-        }
-        let mut count = 0;
-        for yy in y..b {
-            for xx in x..r {
-                let pos = (xx as u32, yy as u32);
-                mask[pos] = detected.mask[pos];
-                count += u32::from(mask[pos][0] != 0);
-            }
-        }
-        if count * 2 > width * height {
-            return None;
-        }
-    }
-    let before = coloured(&page, &mask);
-    if before < 30 || before * 25 > mask.as_raw().len() {
-        return None;
-    }
-    let print = ink::print_layer(&page, &mask).ok()?;
-    // 至少去掉四分之三的强色像素，且卷面仍有深色字迹。
-    let dark = print
-        .pixels()
-        .filter(|p| p.0.iter().all(|&v| v < 150))
-        .take(100)
-        .count();
-    if dark < 100 || coloured(&print, &mask) * 4 > before {
-        return None;
-    }
-    let text = read(&print)?;
-    let text = text.trim();
-    (!text.is_empty() && !text.contains('\u{fffd}')).then(|| {
-        json!({
-            "reader": "本地印刷层", "text": text, "original_sha256": hash,
-            "ink_colour": detected.colour, "mark_count": boxes.len()
-        })
+pub(super) fn supported(bytes: &[u8]) -> bool {
+    dimensions(bytes).is_some()
+}
+
+fn bounded_page(bytes: &[u8], side: u32) -> Option<RgbImage> {
+    dimensions(bytes)?;
+    let img = photos::decode(bytes).ok()?;
+    Some(if img.width().max(img.height()) <= side {
+        img
+    } else {
+        photos::thumbnail(&img, side)
     })
 }
 
-fn coloured(page: &RgbImage, mask: &GrayImage) -> usize {
-    mask.pixels()
-        .zip(page.pixels())
-        .filter(|(m, p)| {
-            let [r, g, b] = p.0;
-            m[0] != 0 && r.max(g).max(b) - r.min(g).min(b) >= 32
-        })
-        .count()
+#[cfg(test)]
+fn frame(bytes: &[u8]) -> Option<print_layer::Layer> {
+    print_layer::separate(&bounded_page(bytes, SIDE)?).ok()?
+}
+
+fn same_numbers(original: &str, observed: &str) -> bool {
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new("[0-9]+").unwrap());
+    let a = original.nfkc().collect::<String>();
+    let b = observed.nfkc().collect::<String>();
+    NUMBER
+        .find_iter(&a)
+        .map(|m| m.as_str())
+        .eq(NUMBER.find_iter(&b).map(|m| m.as_str()))
+}
+
+// Keep changed numbers and options exactly as photographed. Match a
+// complete printed line between two unique word anchors, never a candidate
+// paper. If digits differ elsewhere, require an independent neighbour too.
+fn reconcile(original: &str, observed: &str) -> Option<String> {
+    if original.len() > 40_000 || observed.len() > 40_000 || original == observed {
+        return None;
+    }
+    let numbers_match = same_numbers(original, observed);
+    let before = original.lines().collect::<Vec<_>>();
+    let after = observed.lines().collect::<Vec<_>>();
+    fn index(lines: &[&str]) -> std::collections::HashMap<(String, String), Option<usize>> {
+        let mut index = std::collections::HashMap::new();
+        for (i, line) in lines.iter().enumerate() {
+            let words: Vec<_> = line
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|w| w.len() >= 3)
+                .collect();
+            if words.len() < 6 {
+                continue;
+            }
+            let key = (
+                words[..2].join(" ").to_ascii_lowercase(),
+                words[words.len() - 2..].join(" ").to_ascii_lowercase(),
+            );
+            index
+                .entry(key)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(i));
+        }
+        index
+    }
+    let src = index(&before);
+    let other = index(&after);
+    let mut result = before.clone();
+    let mut changed = false;
+    for (key, line) in src {
+        let (Some(i), Some(Some(j))) = (line, other.get(&key).copied()) else {
+            continue;
+        };
+        let (old, new) = (before[i], after[j]);
+        if old == new || !preserves(old, new) {
+            continue;
+        }
+        if !numbers_match {
+            // No correction to a numbered or multiple-choice line if this
+            // reading disagrees about the numbering anywhere on the page.
+            if old
+                .chars()
+                .chain(new.chars())
+                .any(|c| c.is_numeric() || c == '_')
+                || old.bytes().filter(u8::is_ascii_alphabetic).count() < 40
+            {
+                continue;
+            }
+            let adjacent = [-1isize, 1].into_iter().any(|d| {
+                use crate::cursor::fingerprint::{shared_run, text_key};
+                let (Some(a), Some(b)) = (
+                    i.checked_add_signed(d).and_then(|k| before.get(k)),
+                    j.checked_add_signed(d).and_then(|k| after.get(k)),
+                ) else {
+                    return false;
+                };
+                if a.len() > 1200 || b.len() > 1200 || !same_numbers(a, b) {
+                    return false;
+                }
+                let (a, b) = (text_key(a), text_key(b));
+                a.bytes().filter(u8::is_ascii_alphabetic).count() >= 24 && shared_run(&a, &b) >= 24
+            });
+            if !adjacent {
+                continue;
+            }
+        }
+        changed = true;
+        result[i] = new;
+    }
+    if !changed {
+        return None;
+    }
+    let result = result.join("\n");
+    preserves(original, &result).then_some(result)
 }
 
 fn fully_aligned(raw: &str, candidate: &Value) -> bool {
@@ -151,6 +302,9 @@ fn reread_at_scale(
 ) -> Option<String> {
     cache
         .read(bytes, |raw| {
+            if !supported(raw) {
+                return Ok(None);
+            }
             let img = photos::decode(raw)?;
             let side = second_scale(&img);
             if side < 256
@@ -224,22 +378,60 @@ fn options_unchanged(raw: &str, layer: &str) -> bool {
     first["questions"] == second["questions"]
 }
 
-fn preserves(original: &str, text: &str) -> bool {
+pub(super) fn preserves(original: &str, text: &str) -> bool {
+    if original.len() > 40_000 || text.len() > 40_000 {
+        return false;
+    }
     static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new("[a-z]{2,}").unwrap());
     let normalize = |s: &str| s.nfkc().collect::<String>().to_ascii_lowercase();
     let old = normalize(original);
     let new = normalize(text);
     // 保留行内题号、选项标识和否定词的顺序与重复次数，短词丢失会改变题意。
     fn anchors(s: &str) -> impl Iterator<Item = &str> {
-        static ANCHOR: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r"[0-9]+|\b[a-g][.、)]|\b(?:no|not|never|except|least|false|incorrect)\b|n['’]t\b",
-            )
-            .unwrap()
-        });
+        static ANCHOR: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"[0-9]+|\b[a-g][.、)]|n['’]t").unwrap());
         ANCHOR.find_iter(s).map(|m| m.as_str())
     }
+    fn cues(s: &str) -> impl Iterator<Item = &str> {
+        // OCR often attaches underscores and Chinese punctuation to words.
+        s.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| {
+            (w.len() == 1 && *w != "x")
+                || matches!(
+                    *w,
+                    "no" | "not"
+                        | "cannot"
+                        | "never"
+                        | "except"
+                        | "least"
+                        | "false"
+                        | "incorrect"
+                        | "none"
+                        | "neither"
+                        | "nor"
+                        | "without"
+                        | "unless"
+                        | "hardly"
+                        | "scarcely"
+                        | "rarely"
+                        | "seldom"
+                        | "nothing"
+                        | "nobody"
+                        | "nowhere"
+                        | "only"
+                        | "always"
+                        | "all"
+                        | "wrong"
+                        | "true"
+                        | "correct"
+                        | "most"
+                        | "few"
+                        | "less"
+                        | "more"
+                )
+        })
+    }
     if old == new
+        || !cues(&old).eq(cues(&new))
         || new.trim().is_empty()
         || new.contains('\u{fffd}')
         || !anchors(&old).eq(anchors(&new))
@@ -248,6 +440,38 @@ fn preserves(original: &str, text: &str) -> bool {
         return false;
     }
 
+    // Include one-letter words, fill-in rules and printed cues. An otherwise
+    // near-identical transcript may change the answer by losing only "a".
+    static PROTECTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\p{Han}]|\b[a-gi]\b|_+|[（(]\s*[a-z]+(?:\s+[a-z]+){0,3}\s*[)）]").unwrap()
+    });
+    let protected = |s: &str| {
+        PROTECTED
+            .find_iter(s)
+            .map(|m| m.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    if protected(&old) != protected(&new) {
+        return false;
+    }
+    // The structured parser only sees complete A-D blocks. Preserve partial
+    // options too, including single labelled lines on the following page.
+    fn partial_options(s: &str) -> Vec<&str> {
+        static LABEL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?:^|[^A-Za-z])[A-G]\s*[.、):]\s*").unwrap());
+        // Keep the text following a partial option, including wrapped lines.
+        // When the next printed question is unclear, keep the whole tail.
+        LABEL
+            .find(s)
+            .map(|m| s[m.start()..].trim())
+            .into_iter()
+            .collect()
+    }
+    let old_options = original.nfkc().collect::<String>();
+    let new_options = text.nfkc().collect::<String>();
+    if partial_options(&old_options) != partial_options(&new_options) {
+        return false;
+    }
     // 按完整英文词的顺序核对双向覆盖，长页也限制绝对损失和新增字母数。
     fn words(s: &str) -> Vec<&str> {
         WORD.find_iter(s).map(|m| m.as_str()).collect()
@@ -313,6 +537,347 @@ mod tests {
         read: impl FnOnce(&RgbImage) -> Option<String>,
     ) -> Option<Value> {
         with_cache(&Default::default(), bytes, hash, original, read)
+    }
+
+    #[test]
+    fn fs_vision_069_print_layer_removes_mixed_ink_without_erasing_nearby_glyphs() {
+        let mut page = sheet();
+        mark(&mut page);
+        for x in 40..100 {
+            for d in 0..3 {
+                page.put_pixel(x, 32 + (x - 40) / 2 + d, Rgb([21, 45, 196]));
+            }
+        }
+        for x in 20..112 {
+            page.put_pixel(x, 98, Rgb([16; 3]));
+        }
+        let before = page.clone();
+        let v = print_layer::separate(&page).unwrap().unwrap();
+        assert_eq!(v.colour, "多色");
+        assert!(v.page[(60, 130)][1] > 185);
+        assert!(v.page[(70, 48)][0] > 190);
+        for x in 20..112 {
+            assert_eq!(v.page[(x, 98)], before[(x, 98)]);
+        }
+        assert_eq!(page, before);
+    }
+
+    #[test]
+    fn fs_vision_070_preserve_filling_rules_and_circled_print_when_removing_dark_strokes() {
+        let mut page = sheet();
+        let black = Rgb([20; 3]);
+        for y in 82..94 {
+            for x in 57..63 {
+                page.put_pixel(x, y, black);
+            }
+        }
+        for y in 60i32..118 {
+            for x in 32i32..88 {
+                let rad = (x - 60).pow(2) + (y - 88).pow(2);
+                if (18 * 18..=20 * 20).contains(&rad) {
+                    page.put_pixel(x as u32, y as u32, black)
+                }
+            }
+        }
+        for x in 35..104 {
+            page.put_pixel(x, 214, black);
+        }
+        for n in 0..=18 {
+            for d in 0..3 {
+                page.put_pixel(56 + n / 2 + d, 196 + n, black);
+                page.put_pixel(75 - n / 2 + d, 196 + n, black);
+            }
+        }
+        // A short printed number above the rule must be left alone.
+        for y in 201..209 {
+            for x in 42..46 {
+                page.put_pixel(x, y, black);
+            }
+        }
+        let bytes = rgb_png(&page).unwrap();
+        let layer = frame(&bytes).unwrap();
+        assert_eq!(layer.dark_marks, 2);
+        let rotated = rgb_png(&image::imageops::rotate90(&page)).unwrap();
+        let digest = journal::sha(&rotated);
+        let mut tilted = Page::new(&rotated, &digest);
+        assert_ne!(tilted.original(), Some(&page));
+        tilted.apply_angle(90);
+        assert_eq!(tilted.original(), Some(&page));
+        assert_eq!(tilted.separated().unwrap().page, layer.page);
+        assert_eq!(tilted.search_view().unwrap().0, &page);
+        assert_eq!(layer.page[(60, 88)], black);
+        assert_eq!(layer.page[(44, 205)], black);
+        assert!(layer.page[(60, 69)][0] > 185);
+        assert!(layer.page[(58, 198)][0] > 185);
+        for x in 35..104 {
+            assert_eq!(layer.page[(x, 214)], black);
+        }
+        assert_eq!(layer.page[(130, 86)], page[(130, 86)]);
+        // A printed border, isolated O or normal underline is not a pen stroke.
+        let mut form = sheet();
+        for x in 30..100 {
+            for y in [30, 94] {
+                form.put_pixel(x, y, black);
+            }
+        }
+        for y in 30..95 {
+            for x in [30, 99] {
+                form.put_pixel(x, y, black);
+            }
+        }
+        for x in 35..104 {
+            form.put_pixel(x, 214, black);
+        }
+        assert!(print_layer::separate(&form).unwrap().is_none());
+        let mut capital = sheet();
+        for x in 35..104 {
+            capital.put_pixel(x, 214, black);
+        }
+        for x in 56..71 {
+            capital.put_pixel(x, 196, black);
+        }
+        for y in 196..214 {
+            capital.put_pixel(63, y, black);
+        }
+        assert!(print_layer::separate(&capital).unwrap().is_none());
+        for x in 56..71 {
+            capital.put_pixel(x, 196, Rgb([255; 3]));
+        }
+        for x in [63, 80] {
+            for dx in x - 3..=x + 3 {
+                capital.put_pixel(dx, 196, black);
+            }
+            for y in 196..214 {
+                capital.put_pixel(x, y, black);
+            }
+        }
+        assert!(print_layer::separate(&capital).unwrap().is_none());
+        capital.put_pixel(62, 204, black);
+        assert!(print_layer::separate(&capital).unwrap().is_none());
+        let mut blue = sheet();
+        for x in 35..104 {
+            blue.put_pixel(x, 214, Rgb([21, 45, 196]));
+        }
+        assert!(print_layer::separate(&blue).unwrap().is_none());
+    }
+
+    #[test]
+    fn fs_vision_071_short_cues_and_incomplete_options_survive_local_rereads() {
+        for (raw, word, other) in [
+            (
+                "The children should not____ the library books during their summer holiday.",
+                "not____",
+                "____",
+            ),
+            (
+                "The children learned about their village library after dinner. T T ____",
+                "T T ",
+                "",
+            ),
+            (
+                "The children cannot borrow storybooks from the public library after dinner.",
+                "cannot",
+                "can",
+            ),
+            (
+                "The children met near the garden gate in the afternoon. 下列说法不正确的是",
+                "不正确",
+                "正确",
+            ),
+            (
+                "The children met near the garden gate in the afternoon.\nＢ．Buy books.",
+                "Buy",
+                "Sell",
+            ),
+            (
+                "The children met near the garden gate in the afternoon.\nB）Buy books.",
+                "Buy",
+                "Sell",
+            ),
+            (
+                "The children saw a rabbit beside the garden fence.",
+                " a ",
+                " ",
+            ),
+            (
+                "That day I went to speak with the village teacher.",
+                " I ",
+                " ",
+            ),
+            (
+                "One day they arrived at ___ theatre in the village.",
+                "___",
+                "the",
+            ),
+            (
+                "56. We returned to the station after ____ (we) train had left.",
+                "(we)",
+                "(he)",
+            ),
+            (
+                "The children met near the garden gate in the afternoon.\nB. Buy books.",
+                "Buy",
+                "Sell",
+            ),
+            (
+                "The children met near the garden gate in the afternoon.\nB. Buy books.",
+                "B.",
+                "D.",
+            ),
+        ] {
+            let changed = raw.replace(word, other);
+            assert!(!preserves(raw, &changed), "{word}");
+            assert!(reconcile(raw, &changed).is_none());
+        }
+        let wrapped = "The children met near the garden gate in the afternoon.\nB. They decided to\nbuy books together.";
+        assert!(!preserves(wrapped, &wrapped.replace("buy", "sell")));
+        let first = "The X children walked through the garden beside some tall trees.";
+        let rest = "\n22. On the way home they found a bottle in the river.";
+        let old = format!("{first}{rest}");
+        let expected = old.replace(" X ", " ");
+        let unknown = format!("{}\n22. Other text", first.replace(" X ", " "));
+        assert_eq!(reconcile(&old, &unknown), Some(expected));
+        assert_eq!(reconcile(&old, &unknown.replace("22.", "28.")), None);
+        assert_eq!(reconcile(&old, &format!("{unknown}\n{first}")), None);
+    }
+
+    #[test]
+    fn fs_vision_078_never_copy_a_changed_number_from_a_different_line() {
+        let lead = "Every afternoon the teachers waited by the gate for the last bus.";
+        let plain = "The happy children X walked through the garden beside the tall trees.";
+        let last = "22. At the station they found a bottle beside the railings.";
+        let raw = format!("{lead}\n{plain}\n{last}");
+        let changed = raw.replace(" X ", " ").replace("22.", "28.");
+        let expected = raw.replace(" X ", " ");
+        assert_eq!(reconcile(&raw, &changed), Some(expected));
+        let other = changed.replace(
+            lead,
+            "A very different paragraph without the printed anchor.",
+        );
+        assert_eq!(reconcile(&raw, &other), None);
+        assert_eq!(
+            reconcile(
+                &raw,
+                &other.replace(
+                    "At the station they found a bottle beside the railings.",
+                    "More words."
+                )
+            ),
+            None
+        );
+        let duplicate = format!("{raw}\n{plain}");
+        assert!(reconcile(&duplicate, &changed).is_none());
+        assert!(reconcile(&raw, &changed.replace("happy", "sad")).is_none());
+        let question = raw.replace("children X", "children cannot");
+        assert!(reconcile(&question, &changed).is_none());
+        let cues = raw.replace("children X", "children ____ X");
+        assert!(reconcile(&cues, &changed.replace("children", "children ____")).is_none());
+    }
+
+    #[test]
+    fn fs_vision_072_search_render_is_bound_to_the_authorized_snapshot_and_respects_cache_only() {
+        use super::super::{erase, provider};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut page = sheet();
+        mark(&mut page);
+        let bytes = rgb_png(&page).unwrap();
+        let hash = journal::sha(&bytes);
+        let mut cfg = provider::ZybConfig {
+            enabled: true,
+            allow_image_upload: true,
+            ..Default::default()
+        };
+        let calls = std::cell::Cell::new(0);
+        let mocked = |_: &provider::ZybConfig, sent: &[u8]| -> Result<Value, String> {
+            calls.set(calls.get() + 1);
+            assert_ne!(journal::sha(sent), hash);
+            let p = photos::decode(sent).unwrap();
+            assert_eq!(p.dimensions(), page.dimensions());
+            assert!(p[(60, 130)][1] > 185);
+            assert!(p[(128, 96)][1] < 75);
+            Err("fixture offline".into())
+        };
+        let mut local = Page::new(&bytes, &hash);
+        let result = local
+            .read_with(&Default::default(), RAW, |_| Some(CLEAN.into()))
+            .unwrap();
+        assert_eq!(result["text"], CLEAN);
+        assert_eq!(local.search_view().unwrap().1, "本机去笔迹");
+        let cache = paper::ReadCache::default();
+        let mut uncached = Page::new(&bytes, &hash);
+        assert!(
+            uncached
+                .read_with(&cache, RAW, |_| Some(CLEAN.into()))
+                .is_some()
+        );
+        let mut recovered = Page::new(&bytes, &hash);
+        recovered.apply_angle(90);
+        let mut reran = false;
+        let _ = recovered.read_with(&cache, RAW, |_| {
+            reran = true;
+            None
+        });
+        assert!(reran);
+        let mut identical = Page::new(&bytes, &hash);
+        assert!(
+            identical
+                .read_with(&Default::default(), RAW, |_| Some(RAW.into()))
+                .is_none()
+        );
+        assert_eq!(identical.search_view().unwrap().0, &page);
+        let mut conflict = Page::new(&bytes, &hash);
+        assert!(
+            conflict
+                .read_with(&Default::default(), RAW, |_| Some(
+                    CLEAN.replace("21.", "28.")
+                ))
+                .is_none()
+        );
+        assert_eq!(conflict.search_view().unwrap().1, "本机明暗调整");
+        assert_eq!(conflict.search_view().unwrap().0, &page);
+        let run = |cfg: &provider::ZybConfig, h: &str, offline: bool| {
+            if h != hash {
+                return erase::retry(
+                    &Page::new(&bytes, h),
+                    cfg,
+                    tmp.path(),
+                    offline,
+                    Some(&mocked),
+                );
+            }
+            erase::retry(&local, cfg, tmp.path(), offline, Some(&mocked))
+        };
+        assert!(run(&cfg, "stale", false).unwrap().is_none());
+        cfg.allow_image_upload = false;
+        assert!(run(&cfg, &hash, false).unwrap().is_none());
+        cfg.allow_image_upload = true;
+        cfg.enabled = false;
+        assert!(run(&cfg, &hash, false).unwrap().is_none());
+        cfg.enabled = true;
+        cfg.authorized_image_sha256 = Some(vec![hash.clone()]);
+        assert_eq!(
+            run(&cfg, &hash, false).unwrap_err(),
+            "ZYB_IMAGE_OUTSIDE_AUTHORIZED_SCOPE"
+        );
+        cfg.authorized_image_sha256 = None;
+        let cold = run(&cfg, &hash, true).unwrap().unwrap();
+        assert_eq!(calls.get(), 0);
+        assert_eq!(cold["status"], "UNAVAILABLE");
+        let online = run(&cfg, &hash, false).unwrap().unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(online["images"][0]["error"], "fixture offline");
+        assert_eq!(online["render"], cold["render"]);
+        assert_eq!(online["render"]["original_sha256"], hash);
+        assert_eq!(
+            online["render"]["processed_sha256"],
+            online["images"][0]["image_sha256"]
+        );
+        assert_eq!(journal::sha(&bytes), hash);
+        assert!(std::fs::read_dir(tmp.path()).unwrap().flatten().all(|f| {
+            !f.path()
+                .extension()
+                .is_some_and(|ext| ext == "jpg" || ext == "png")
+        }));
     }
 
     #[test]

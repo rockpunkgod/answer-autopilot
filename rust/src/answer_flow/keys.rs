@@ -5,6 +5,7 @@ use serde_json::json;
 use std::collections::{HashMap,HashSet};
 fn material_words(text:&str)->HashSet<String>{const STOP:&str=" paragraph question reading passage text article what with about from when which that this they their does have underlined words following according ";words(r"[A-Za-z]{4,}|\b(?:19|20)\d{2}\b",text).into_iter().filter(|s|!STOP.contains(&format!(" {s} "))).collect()}
 pub fn for_task(e:&Value,t:&Value,multipart:bool)->bool{
+    if e["print_fragment"]==true && !list(&t["images"]).is_empty() && !list(&t["images"]).contains(&e["image"]){return false}
     if truthy(&e["task_materials"])&&!list(&e["task_materials"]).contains(&t["material"]){return false}if !truthy(&e["supplemental"])&&!truthy(&e["mixed_page"]){return true}
     if !truthy(t){return false}let material=either(s(t,"checked_section"),s(t,"material"));let kind=s(e,"paper_kind");if !kind.is_empty()&&kind!=review_kind(t){return false}
     let mut names=material_words(material.split(['（','(']).next().unwrap_or(""));if names.len()<2{names=material_words(material)}
@@ -22,6 +23,7 @@ pub fn candidates_for<'a>(record:&'a Value, task:Option<&Value>)->Vec<&'a Value>
     let mut out=Vec::new();
     for field in ["candidates","bank_candidates"]{for candidate in list(&record[field]){
         if !candidate.is_object(){continue}
+        if list(&record["print_only"]).iter().any(|r|r["candidate_id"]==candidate["hint_id"]){continue}
         if let Some(task)=task{
             let scope=matches.get(&candidate["hint_id"].as_str()).copied();
             let bank=field=="bank_candidates"||s(candidate,"hint_id").starts_with("bank:");

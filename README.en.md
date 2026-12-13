@@ -95,7 +95,7 @@ Feeding a raw photo of a graded worksheet straight into a VLM causes it to confu
 - **Batch follow-ups & missed-essay recovery**: Handles "explain all remaining blanks" across multi-page photo catalogs, and automatically catches unmentioned handwritten essays attached alongside objective-question photos.
 
 ### 5. Tiered Exam Retrieval, Local Paper Bank & Anti-Hallucination Loop
-- **4-tier evidence pipeline**: Local SQLite FTS5 paper bank (with answer reliability tiers) → original-image exam search (with silent-degradation canary probes) → Youdao de-handwriting / local VLM print transcription → layered text assembly.
+- **4-tier evidence pipeline**: Local SQLite FTS5 paper bank (with answer reliability tiers) → original-image exam search (with silent-degradation canary probes) → local ink separation and column-aware OCR → layered text assembly.
 - **Closed-loop verification**:
   - **Option verification**: Ensures every letter + option text in the summary exists under the exact same letter on the photo; mismatches trigger close-up re-reading and re-answering.
   - **Genre verification**: Extracts the required practical-writing genre (email, article, speech, notice, etc.) from the prompt to prevent genre hallucination.
@@ -109,7 +109,7 @@ Feeding a raw photo of a graded worksheet straight into a VLM causes it to confu
 
 ### 7. Pure Native Rust Backend, Zero-Dep Workbench & Mobile Takeover
 - **Pure Native Rust (Edition 2024) production backend**: `rust/` ships a 260+ file native Rust backend and `answer-vision` crate (`rusqlite`, `windows-sys`, `tiny_http`, RapidOCR ONNX). The legacy Python backend has been completely retired for lower memory footprint and rock-solid uptime.
-- **Zero-dependency Web Workbench**: Pure HTML/CSS/JS with a live **9-step processing pipeline diagram**, **RTOS-style scheduler task table**, 24-hour DeepSeek/U2/Youdao token & balance dashboard (paired with a Chrome/Edge quota-sync extension), and per-ticket inspection & manual override controls.
+- **Zero-dependency Web Workbench**: Pure HTML/CSS/JS with a live **9-step processing pipeline diagram**, **RTOS-style scheduler task table**, 24-hour DeepSeek and U2 usage, balance and quota dashboard (paired with a Chrome/Edge quota-sync extension), and per-ticket inspection & manual override controls.
 - **LAN Mobile Remote Takeover (PWA)**: Pair your phone on the same Wi-Fi via a 6-digit one-time code (HttpOnly hashed session cookies + sensitive-API isolation) to inspect the workbench, stream live background frames of WeCom, and hit **Takeover** to pause automation and click/type/scroll remotely — automatically handing control back on idle, lock screen, or timeout.
 
 ### 8. Production Unattended Ops & AI-Native Engineering Toolchain
@@ -146,7 +146,7 @@ AnswerAutopilot/
 ### Prerequisites
 - **OS**: Windows 10 / 11 with WeCom desktop signed in
 - **Build Toolchain**: Rust Edition 2024 stable toolchain, x64 MSVC, and native OCR dependencies; Node.js for frontend checks
-- **Credentials**: DeepSeek API key (required). U2-Flash, Youdao de-handwriting, local Ollama (recommended: `qwen3.5:9b`), and local exam search are all optional and configurable in the Web Workbench.
+- **Credentials**: DeepSeek API key (required). U2-Flash, local Ollama (recommended: `qwen3.5:9b`), and local exam search are all optional and configurable in the Web Workbench.
 
 ### 1. Build & Verify the Native Rust Release
 
@@ -174,7 +174,7 @@ cargo aa ops rehearsal           # Isolated package, upgrade & rollback rehearsa
 ### 2. Launch & Configure in the Workbench (Hot-Reload, No Restart)
 
 Run `AnswerAutopilot.exe service` from your deployment directory containing the OCR models/DLLs, then open `http://127.0.0.1:8770/`:
-1. **Settings**: Add your DeepSeek API key (with one-click connection test), duty hours, settle/delay timings, course skill path, optional Ollama/U2/Youdao keys, mail alerts, and LAN mobile access.
+1. **Settings**: Add your DeepSeek API key (with one-click connection test), duty hours, settle/delay timings, course skill path, optional Ollama and U2 settings, local print recognition and image search retries, mail alerts, and LAN mobile access.
 2. **Groups**: Add target WeCom group names (including emojis). Enable **Test Mode** first to verify end-to-end behavior in a dedicated test group.
 3. **Overview & Questions**: Monitor the live pipeline graph, scheduler task table, original photos, verification logs, and per-segment delivery status.
 
@@ -183,9 +183,9 @@ Run `AnswerAutopilot.exe service` from your deployment directory containing the 
 ## Optional Add-Ons & Docs
 
 <details>
-<summary><b>1. Browser Quota-Sync Extension (Live U2-Flash & Youdao Balances)</b></summary>
+<summary><b>1. Browser Quota-Sync Extension (U2-Flash plan credits)</b></summary>
 
-Located in [`tools/u2-quota-sync`](tools/u2-quota-sync). Load it as an unpacked extension in Chrome or Edge while logged into the provider consoles to sync remaining credits/balances to the workbench every minute.
+Located in [`tools/u2-quota-sync`](tools/u2-quota-sync). Load it as an unpacked extension in Chrome or Edge while signed in to the Unisound console to sync U Plan credits to the workbench every minute. Reload an existing installation and check that the version is at least 1.1.3.
 
 </details>
 

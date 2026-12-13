@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Answer Autopilot · 余额同步",
-  "version": "1.1.2",
-  "description": "把已登录的云知声 U Plan 积分和有道智云余额同步到本机答疑工作台。",
+  "version": "1.1.3",
+  "description": "仅将已登录的云知声 U Plan 积分同步到本机答疑工作台。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtfwlOPUAR+DVAD70SOAUxGf7NpKlQerqrh+UvuYlOoaF52vhEF8Vvual0sDdqZ5cdy1xjDsJVqSbdo++kDMNa4WBk/GDHLPRxJ5/0TFaWxWxNo8fWKGRkRt0aApnZ4c6z1waWLRyD+En67bq7WoQRfDye/AHA/grhKgdJXQQp5dglS10ZUjdXHguaDgBBvbYao1SPzwCVTZLp73dHm/f71yynheQB62M/BGN2U2zvjPsUJsLZf+SCHcSJLET+KPL9R0aINaXathJGpxoXtkUqP/w1Sn5nRuLf/PbI0S3ecUdi3I27aeO7KmcFJ/f0DVhhb13zEr/uqpxvtgGVVWthQIDAQAB",
   "background": {"service_worker": "sync.js", "type": "module"},
   "permissions": ["alarms"],
-  "host_permissions": ["https://maas.unisound.com/*", "https://ai.youdao.com/*", "http://127.0.0.1/*"]
+  "host_permissions": ["https://maas.unisound.com/*", "http://127.0.0.1/*"]
 }

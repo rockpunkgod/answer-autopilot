@@ -38,11 +38,18 @@ fn labels(text: &str) -> Vec<(usize, u8)> {
     let mut found = Vec::new();
     let mut prev = None;
     for (pos, c) in text.char_indices() {
-        if ('A'..='G').contains(&c)
+        let letter = match c {
+            'A'..='G' => Some(c as u8),
+            'Ａ'..='Ｇ' => Some((c as u32 - 'Ａ' as u32) as u8 + b'A'),
+            _ => None,
+        };
+        if let Some(letter) = letter
             && !prev.is_some_and(|c: char| c.is_ascii_alphabetic())
-            && text[pos + 1..].trim_start().starts_with(['.', '．', '、'])
+            && text[pos + c.len_utf8()..]
+                .trim_start()
+                .starts_with(['.', '．', '、', ')', '）', ':', '：'])
         {
-            found.push((pos, c as u8));
+            found.push((pos, letter));
         }
         prev = Some(c);
     }
@@ -61,7 +68,8 @@ fn cuts_option_table(rows: &[&Row], x: i32, height: f64) -> bool {
     let b = lines(&b);
     let mut carried = 0;
     for (y, text) in &b {
-        if let Some((0, right)) = labels(text.trim()).first()
+        let first = text.trim().trim_start_matches(['(', '（']).trim_start();
+        if let Some((0, right)) = labels(first).first()
             && let Some((_, left)) = a.iter().rev().find(|(yy, _)| (yy - y).abs() < height * 0.5)
             && let Some((_, last)) = labels(left).last()
             && *last + 1 == *right
@@ -219,29 +227,74 @@ pub fn original_text(ocr: &mut PageOcr, path: &std::path::Path) -> PhotoResult<S
 #[derive(Default)]
 struct Reading {
     angle: u16,
+    width: u32,
     lines: Vec<Row>,
     text: String,
 }
 type SharedReading = std::sync::Arc<Reading>;
 const ORIGINAL_EDGE: u32 = 2200;
 
+// The print image is separated from the same EXIF-oriented byte snapshot
+// as the regular intake reading. Changing the ink does not rotate the page.
+static ORIGINAL: std::sync::LazyLock<ReadCache<SharedReading>> =
+    std::sync::LazyLock::new(ReadCache::default);
+
+pub fn known_angle(bytes: &[u8]) -> Option<u16> {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let cache = ORIGINAL.0.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .completed
+        .iter()
+        .rev()
+        .find(|(key, _)| *key == digest)
+        .map(|(_, v)| v.angle)
+}
+
+/// Apply the measured orientation before inspecting horizontal blanks.
+/// The same upright raster can be used for OCR and a permitted image retry.
+pub fn orient_print(page: RgbImage, angle: Option<u16>) -> RgbImage {
+    match angle {
+        Some(a @ (90 | 180 | 270)) => PageOcr::turn(&page, a),
+        _ => page,
+    }
+}
+
+pub fn print_text(ocr: &mut PageOcr, upright: bool, page: &RgbImage) -> PhotoResult<String> {
+    if upright {
+        if let Ok(rows) = ocr.page_rows(page) {
+            let text = paper_text(&rows, page.width());
+            if !text.trim().is_empty() {
+                return Ok(text);
+            }
+        }
+    }
+    photo_text(ocr, page, ORIGINAL_EDGE)
+}
+
 fn original_reading(
     ocr: &mut PageOcr,
     bytes: &[u8],
     capture: Option<&mut Option<RgbImage>>,
 ) -> PhotoResult<Option<SharedReading>> {
-    use std::sync::LazyLock;
-    static CACHE: LazyLock<ReadCache<SharedReading>> = LazyLock::new(ReadCache::default);
-    CACHE.read(bytes, |raw| {
+    ORIGINAL.read(bytes, |raw| {
         let image = crate::photos::decode(raw)?;
         let (angle, oriented) = ocr.upright(&image)?;
         let small = thumbnail(&oriented, ORIGINAL_EDGE);
         let lines = ocr.page_rows(&small)?;
-        let text = paper_text(&lines, small.width());
+        let width = small.width();
+        let text = paper_text(&lines, width);
         if let Some(page) = capture {
             *page = Some(small);
         }
-        Ok((!text.trim().is_empty()).then(|| std::sync::Arc::new(Reading { angle, lines, text })))
+        Ok((!text.trim().is_empty()).then(|| {
+            std::sync::Arc::new(Reading {
+                angle,
+                width,
+                lines,
+                text,
+            })
+        }))
     })
 }
 
@@ -249,6 +302,93 @@ pub fn original_text_from_bytes(ocr: &mut PageOcr, bytes: &[u8]) -> PhotoResult<
     Ok(original_reading(ocr, bytes, None)?
         .map(|v| v.text.clone())
         .unwrap_or_default())
+}
+
+// These layout readings only locate an edition. They never replace the
+// transcript or the original question numbers and labels passed to alignment.
+fn layout_views(rows: &[Row], width: u32, original: &str) -> Vec<String> {
+    let mut alternatives = Vec::new();
+    let full = rows.iter().filter(|r| r.2 > 0.5).collect::<Vec<_>>();
+    let mut heights = full
+        .iter()
+        .map(|r| (r.0[3] - r.0[1]).max(1))
+        .collect::<Vec<_>>();
+    if heights.len() < 8 {
+        return alternatives;
+    }
+    let mid = heights.len() / 2;
+    let height = *heights.select_nth_unstable(mid).1;
+    let center = width as i32 / 2;
+    let (left, right) = split(&full, center);
+    let spans = full
+        .iter()
+        .filter(|r| r.0[0] + height / 3 < center && r.0[2] > center + height / 3)
+        .count();
+    let prose = |side: &[&Row]| {
+        side.iter()
+            .filter(|r| r.2 > 0.8 && r.1.bytes().filter(u8::is_ascii_alphabetic).count() >= 12)
+            .count()
+    };
+    let columns = spans <= 2.max(full.len() / 6)
+        && prose(&left) >= 4
+        && prose(&right) >= 4
+        && !cuts_option_table(&full, center, f64::from(height));
+    let build = |side: &[&Row], threshold: f64| {
+        let rows = side
+            .iter()
+            .copied()
+            .filter(|r| r.2 >= threshold)
+            .collect::<Vec<_>>();
+        lines(&rows)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut push = |text: String| {
+        if text.len() >= 100 && text != original && !alternatives.contains(&text) {
+            alternatives.push(text)
+        }
+    };
+    if columns {
+        let (a, b) = (build(&left, 0.5), build(&right, 0.5));
+        push(format!("{a}\n{b}"));
+        // A second passage in the other physical column must not dilute
+        // the full-column coverage of this one.
+        push(a);
+        push(b);
+    }
+    // A low confidence annotation can split a printed sentence. Omitting
+    // it is only a search hint. It never authorizes a new answer mapping.
+    if full.iter().any(|r| r.2 < 0.92) {
+        push(build(&full, 0.92));
+        if columns {
+            push(build(&left, 0.92) + "\n" + &build(&right, 0.92));
+        }
+    }
+    alternatives
+}
+
+pub fn search_views(ocr: &mut PageOcr, bytes: &[u8], raw: &str) -> PhotoResult<Vec<String>> {
+    let Some(page) = original_reading(ocr, bytes, None)? else {
+        return Ok(vec![]);
+    };
+    let mut views = layout_views(&page.lines, page.width, raw);
+    if !page.text.is_empty() && page.text != raw && !views.contains(&page.text) {
+        views.insert(0, page.text.clone());
+    }
+    Ok(views)
+}
+
+// Only needed if the inexpensive re-layout of the intake rows did not
+// resolve a near match. Reuse orientation and recognition caches.
+pub fn tight_search_view(ocr: &mut PageOcr, bytes: &[u8]) -> PhotoResult<Option<String>> {
+    with_original_rows(ocr, bytes, |ocr, original, _, get| {
+        let image = get()?;
+        let tight = ocr.rows(&image, true, true)?;
+        let body = paper_text(&tight, image.width());
+        Ok((body != original && body.len() >= 100).then_some(body))
+    })
 }
 
 pub(crate) fn with_original_rows<T, F>(
@@ -272,18 +412,107 @@ where
         if let Some(page) = image.take() {
             return Ok(page);
         }
-        let decoded = crate::photos::decode(bytes)?;
-        Ok(if rows.angle == 0 {
-            thumbnail(&decoded, ORIGINAL_EDGE)
-        } else {
-            thumbnail(&PageOcr::turn(&decoded, rows.angle), ORIGINAL_EDGE)
-        })
+        // Resize before turning to avoid a second full-resolution RGB copy.
+        let page = thumbnail(&crate::photos::decode(bytes)?, ORIGINAL_EDGE);
+        Ok(orient_print(page, Some(rows.angle)))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fs_vision_076_print_direction_only_follows_exact_original_bytes() {
+        let original = b"synthetic:print-direction-page";
+        let other = b"synthetic:print-direction-page!";
+        assert_eq!(known_angle(other), None);
+        ORIGINAL
+            .read(original, |_| {
+                Ok(Some(std::sync::Arc::new(Reading {
+                    angle: 90,
+                    width: 17,
+                    lines: vec![],
+                    text: "synthetic".into(),
+                })))
+            })
+            .unwrap();
+        assert_eq!(known_angle(original), Some(90));
+        assert_eq!(known_angle(other), None);
+        let page = RgbImage::from_fn(17, 8, |x, y| image::Rgb([x as u8, y as u8, 13]));
+        let tilted = image::imageops::rotate90(&page);
+        assert_eq!(orient_print(tilted.clone(), known_angle(original)), page);
+        assert_eq!(orient_print(tilted.clone(), known_angle(other)), tilted);
+        assert_eq!(orient_print(page.clone(), Some(0)), page);
+    }
+
+    #[test]
+    fn fs_vision_073_only_use_intact_columns_as_separate_search_views() {
+        let mut rows = Vec::new();
+        for i in 0..8 {
+            let y = 10 + i * 40;
+            for (x, name) in [(15, "Left"), (525, "Right")] {
+                rows.push((
+                    [x, y, x + 420, y + 30],
+                    format!("{name} passage line {i} continues with printed words."),
+                    0.99,
+                ));
+            }
+        }
+        let original = paper_text(&rows, 1000);
+        let snapshots = rows.clone();
+        let alts = layout_views(&rows, 1000, &original);
+        assert!(
+            alts.iter()
+                .any(|v| v.contains("Left passage line 7") && !v.contains("Right passage"))
+        );
+        assert!(
+            alts.iter()
+                .any(|v| v.contains("Right passage line 7") && !v.contains("Left passage"))
+        );
+        assert_eq!(snapshots, rows);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.1 = if i % 2 == 0 {
+                format!("A. First printed choice B. Second answer {i}")
+            } else {
+                format!("C. Another possible choice D. The final one {i}")
+            };
+        }
+        assert!(layout_views(&rows, 1000, "").is_empty());
+        for (a, b) in [
+            (
+                "A) first choice B) second choice",
+                "C) third choice D) final choice",
+            ),
+            (
+                "Ａ）first choice Ｂ）second choice",
+                "Ｃ）third choice Ｄ）final choice",
+            ),
+            (
+                "（Ａ）first choice （Ｂ）second choice",
+                "（Ｃ）third choice （Ｄ）final choice",
+            ),
+            (
+                "(A) first choice (B) second choice",
+                "(C) third choice (D) final choice",
+            ),
+        ] {
+            for (i, row) in rows.iter_mut().enumerate() {
+                row.1 = if i % 2 == 0 { a.into() } else { b.into() }
+            }
+            assert!(layout_views(&rows, 1000, "").is_empty());
+        }
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.0 = [5, 10 + i as i32 * 24, 985, 32 + i as i32 * 24];
+            r.1 = format!("One wide normal printed sentence number {i}.");
+        }
+        assert!(layout_views(&rows, 1000, "").is_empty());
+        rows[5].2 = 0.65;
+        let views = layout_views(&rows, 1000, "");
+        assert_eq!(views.len(), 1);
+        assert!(!views[0].contains("number 5."));
+        assert!(paper_text(&rows, 1000).contains("number 5."));
+    }
 
     #[test]
     fn fs_vision_058_readings_follow_bytes_and_retry_empty_or_failed_reads() {

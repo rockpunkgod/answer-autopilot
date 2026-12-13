@@ -26,7 +26,7 @@ impl LocalRequest<'_> {
         )
     }
     fn sync(&self) -> bool {
-        matches!(self.target, balance::U2_SYNC | balance::YOUDAO_SYNC)
+        self.target == balance::U2_SYNC
     }
     pub fn response_headers(&self, mime: &'static str) -> Vec<(&'static str, &'static str)> {
         let mut headers = vec![

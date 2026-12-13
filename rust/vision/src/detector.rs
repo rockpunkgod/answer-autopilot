@@ -496,7 +496,7 @@ impl PageOcr {
             _ => p.clone(),
         }
     }
-    pub fn upright(&mut self, image: &RgbImage) -> PhotoResult<(u16, RgbImage)> {
+    pub fn orientation(&mut self, image: &RgbImage) -> PhotoResult<u16> {
         let small = crate::photos::thumbnail(image, 1000);
         let (mut selected, mut best) = (0, 0);
         for angle in [0, 90, 270, 180] {
@@ -511,6 +511,10 @@ impl PageOcr {
                 best = score;
             }
         }
+        Ok(selected)
+    }
+    pub fn upright(&mut self, image: &RgbImage) -> PhotoResult<(u16, RgbImage)> {
+        let selected = self.orientation(image)?;
         Ok((selected, Self::turn(image, selected)))
     }
 }

@@ -31,32 +31,11 @@ async function readQuota() {
   });
 }
 
-async function youdaoRead(path) {
-  const response = await fetch('https://ai.youdao.com/consoleApi/' + path, {
-    method: 'POST', credentials: 'include', cache: 'no-store', redirect: 'error',
-    signal: AbortSignal.timeout(10000), headers: {'Content-Type': 'application/json'}, body: '{}',
-  });
-  if (!response.ok) return;
-  const {code, data} = await response.json();
-  if (String(code) === '20000') return data;
-}
-
-async function readYoudaoBalance() {
-  const [balance, apps] = await Promise.all([youdaoRead('getUserBalance'), youdaoRead('app/getAllApp')]);
-  if (balance?.curTotalBalance == null || !Array.isArray(apps)) return;
-  const appIds = apps.map(app => app.appId).filter(id => typeof id === 'string' || typeof id === 'number');
-  if (!appIds.length) return;
-  await publish('youdao-sync', {
-    apps: await Promise.all(appIds.map(id => fingerprint(String(id)))),
-    total: balance.curTotalBalance,
-  });
-}
-
 let syncing;
 function sync() {
   // An install/startup event can coincide with the first alarm. Keep one poll in flight.
   if (!syncing) {
-    syncing = Promise.allSettled([readQuota(), readYoudaoBalance()]).finally(() => { syncing = undefined; });
+    syncing = Promise.allSettled([readQuota()]).finally(() => { syncing = undefined; });
   }
   return syncing;
 }

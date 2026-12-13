@@ -82,9 +82,12 @@ pub fn project(record:&mut Value,data:&Value,hash:&str)->Result<(),String>{
     Ok(())
 }
 pub type Sender<'a>=dyn Fn(&ZybConfig,&[u8])->Result<Value,String>+'a;
+fn envelope() -> Value {
+    json!({"provider":"zyb-search-api","protocol":journal::PROTOCOL,"status":"DISABLED","attempted":false,"images":[],"unverified_hints_only":true})
+}
 pub fn search_originals(snapshot:&Value,config:&ZybConfig,dir:&Path,send:Option<&Sender<'_>>,cached_only:bool,skip_unauthorized:bool)->Result<Value,String>{
     config.port()?;
-    let mut result=json!({"provider":"zyb-search-api","protocol":journal::PROTOCOL,"status":"DISABLED","attempted":false,"images":[],"unverified_hints_only":true});
+    let result=envelope();
     if !config.enabled || (snapshot["simulated"]==true&&send.is_none()){return Ok(result)}
     let attachments=snapshot.get("attachments").map(Value::as_array).unwrap_or(None);
     if snapshot.get("attachments").is_some()&&attachments.is_none(){return Err("ZYB_ATTACHMENT_SCHEMA_INVALID".into())}
@@ -97,6 +100,35 @@ pub fn search_originals(snapshot:&Value,config:&ZybConfig,dir:&Path,send:Option<
         let digest=journal::sha(&raw);if item["sha256"]!=digest{return Err("ZYB_ORIGINAL_IMAGE_CHANGED".into())}
         files.push((raw,digest));if files.len()>=config.max_images{break}
     }
+    search_files(files,config,dir,send,cached_only,skip_unauthorized,result)
+}
+
+// A locally rendered page never has to be written back to a student's file,
+// or reopened by a path supplied in an old receipt.
+pub(super) fn search_rendered(
+    jpeg: Vec<u8>,
+    config: &ZybConfig,
+    dir: &Path,
+    send: Option<&Sender<'_>>,
+    cached_only: bool,
+) -> Result<Value, String> {
+    config.port()?;
+    if !config.enabled || !(1..=12 * 1024 * 1024).contains(&jpeg.len()) {
+        return Err("ZYB_RENDER_NOT_AVAILABLE".into());
+    }
+    let digest = journal::sha(&jpeg);
+    search_files(vec![(jpeg, digest)], config, dir, send, cached_only, false, envelope())
+}
+
+fn search_files(
+    files: Vec<(Vec<u8>, String)>,
+    config: &ZybConfig,
+    dir: &Path,
+    send: Option<&Sender<'_>>,
+    cached_only: bool,
+    skip_unauthorized: bool,
+    mut result: Value,
+) -> Result<Value, String> {
     if files.is_empty(){result["status"]=json!("NO_SUPPORTED_IMAGE");return Ok(result)}
     if config.authorized_image_sha256.as_ref().is_some_and(|scope|files.iter().any(|(_,h)|!scope.contains(h))){
         if skip_unauthorized{result["status"]=json!("UPLOAD_NOT_AUTHORIZED");result["reason"]=json!("Reviewed test-image grant does not cover these images");return Ok(result)}
