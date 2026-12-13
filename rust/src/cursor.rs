@@ -3,6 +3,7 @@ pub mod cases;
 #[cfg(all(windows, feature = "native-ocr"))]
 pub mod chat;
 pub mod controls;
+mod ack_claim;
 pub mod delivery;
 pub mod documents;
 pub mod reader_data;

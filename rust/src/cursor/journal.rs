@@ -3,6 +3,8 @@ use super::ledger::{self, Receipt, decode, kv, put};
 use rusqlite::{Connection, OptionalExtension, Result, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
+pub(super) const UNKNOWN_TIMEOUT: f64 = 600.0;
+
 pub fn pending_key(id: i64) -> String {
     format!("delivery_pending:{id}")
 }
@@ -162,6 +164,16 @@ pub fn advance(
         Advance::Typed => new["composer_posted"] = true.into(),
         Advance::Submitting(digest) => {
             new["phase"] = "submitting".into();
+            if expected["kind"] == "ack" {
+                // Readings made while typing cannot prove this submission.
+                let after: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(id),0) FROM messages WHERE group_name=(
+                         SELECT group_name FROM questions WHERE id=?)",
+                    [q],
+                    |r| r.get(0),
+                )?;
+                new["reader_after_id"] = after.into();
+            }
             new["composer_posted"] = true.into();
             if let Some(digest) = digest {
                 new["draft_digest"] = digest.into();
@@ -272,7 +284,8 @@ pub fn confirm_at(
         // An actual click plus positive readback is still an external send.
         // A late observation of a replaced checkpoint alone is not proof.
         if clicked {
-            ledger::append_at(&tx, &receipt, at)?;
+            let anchor = super::ack_claim::anchor(expected, text(row, "student"));
+            ledger::append_anchored_at(&tx, &receipt, at, anchor)?;
             tx.commit()?;
         }
         return Ok(Confirmation::Superseded);
@@ -303,7 +316,8 @@ pub fn confirm_at(
         confirm_units(&tx, row, done + 1)?;
         put(&tx, &confirmed_key(q), &json!(done + 1))?;
     }
-    ledger::append_at(&tx, &receipt, at)?;
+    let anchor = super::ack_claim::anchor(expected, text(row, "student"));
+    ledger::append_anchored_at(&tx, &receipt, at, anchor)?;
     tx.execute("DELETE FROM kv WHERE key=?", [pending_key(q)])?;
     tx.commit()?;
     Ok(Confirmation::Current)
@@ -378,7 +392,7 @@ pub fn settle(
         tx.commit()?;
         return Ok(Recovery::Wait);
     }
-    if now - started.unwrap_or(now) < 600.0 {
+    if now - started.unwrap_or(now) < UNKNOWN_TIMEOUT {
         if let Some(fields) = pending.as_object()
             && (fields.contains_key("absent_at") || started.is_none())
         {

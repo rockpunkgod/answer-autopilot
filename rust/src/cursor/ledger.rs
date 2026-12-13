@@ -53,6 +53,15 @@ pub fn append(tx: &Transaction<'_>, receipt: &Receipt<'_>) -> Result<i64> {
 }
 
 pub fn append_at(tx: &Transaction<'_>, receipt: &Receipt<'_>, at: &str) -> Result<i64> {
+    append_anchored_at(tx, receipt, at, None)
+}
+
+pub(super) fn append_anchored_at(
+    tx: &Transaction<'_>,
+    receipt: &Receipt<'_>,
+    at: &str,
+    anchor: Option<Value>,
+) -> Result<i64> {
     let key = format!("send_ledger:{}", receipt.group);
     let mut entries = list(tx, &key)?;
     if let Some(question) = receipt.question_id
@@ -72,10 +81,12 @@ pub fn append_at(tx: &Transaction<'_>, receipt: &Receipt<'_>, at: &str) -> Resul
             .ok_or(rusqlite::Error::InvalidQuery)?,
         None => 1,
     };
-    entries.push(
-        json!({"id":id,"at":at,"question_id":receipt.question_id,"index":receipt.index,
-                        "kind":receipt.kind,"text":receipt.text}),
-    );
+    let mut entry = json!({"id":id,"at":at,"question_id":receipt.question_id,"index":receipt.index,
+                        "kind":receipt.kind,"text":receipt.text});
+    if let Some(anchor) = anchor {
+        entry["ack_anchor"] = anchor;
+    }
+    entries.push(entry);
     for old in entries.drain(..entries.len().saturating_sub(CAP)) {
         if old["kind"] == "answer"
             && let Some(q) = old["question_id"].as_i64()

@@ -1708,6 +1708,339 @@ fn ack_checkpoint_for(
     (qid, at)
 }
 
+const DASH_STUDENT: &str = "甲乙丙丁—小同学";
+const ONE_STUDENT: &str = "甲乙丙丁一小同学";
+const ONE_ACK: &str = "@甲乙丙丁一小同学收到";
+
+fn ack_state(store: &Store, id: i64) -> String {
+    store
+        .connection()
+        .query_row("SELECT ack_state FROM questions WHERE id=?", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+fn dash_case(store: &mut Store) -> (i64, i64, f64, Vec<Value>) {
+    let tail = vec![
+        json!({"side":"left","kind":"text","sender":DASH_STUDENT,"fingerprint":"fixturecontext"}),
+        json!({"side":"left","kind":"text","sender":DASH_STUDENT,"fingerprint":"fixturequestion"}),
+    ];
+    let (a, at) = ack_checkpoint_for(store, &tail, 2, DASH_STUDENT);
+    let b = seed_answered(store, ACK_GROUP, ONE_STUDENT, "READY", "DUE", "");
+    (a, b, at, tail)
+}
+
+#[test]
+fn fs_read_142_uncertain_dash_ack_is_not_a_teacher_reply_to_another_ticket() {
+    for state in [
+        "submitting",
+        "prepared",
+        "confirmed",
+        "fresh",
+        "quoted",
+        "original",
+        "different",
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (a, b, at, _) = dash_case(&mut store);
+        let key = format!("delivery_pending:{a}");
+        if state == "prepared" {
+            let mut p = store.get(&key).unwrap().unwrap();
+            p["phase"] = "prepared".into();
+            store
+                .connection()
+                .execute(
+                    "UPDATE kv SET value=? WHERE key=?",
+                    params![p.to_string(), key],
+                )
+                .unwrap();
+        }
+        if matches!(state, "confirmed" | "fresh") {
+            let mut ui = MockWindow::new(at + 2.);
+            ui.recovered.push_back(Some(true));
+            delivery::send_due(store.connection_mut(), &mut ui, ACK_GROUP, &cfg(), None).unwrap();
+            assert_eq!(ui.sent_clicks, 0);
+            assert_eq!(ack_state(&store, a), "SENT");
+        }
+        if state == "fresh" {
+            read_ack(
+                &mut store,
+                ACK_GROUP,
+                "10:10",
+                "＠甲乙丙丁—小同学 收到",
+                false,
+                false,
+                false,
+            );
+        }
+        if state == "quoted" {
+            ingest_ack_view(
+                &mut store,
+                ACK_GROUP,
+                &[
+                    json!({"side":"right","kind":"text","text":ONE_ACK,"fingerprint":answer_autopilot::cursor::fingerprint::text_key(ONE_ACK),"extra":{"quote":{"sender":ONE_STUDENT,"text":"新问题"}}}),
+                ],
+                false,
+            );
+        } else {
+            let observed = match state {
+                "original" => "＠甲乙丙丁—小同学 收到",
+                "different" => "＠甲乙丙丁一小同学 收到，稍等",
+                _ => ONE_ACK,
+            };
+            read_ack(
+                &mut store, ACK_GROUP, "10:10", observed, false, false, false,
+            );
+        }
+        let protected = matches!(state, "submitting" | "confirmed" | "original");
+        assert_eq!(
+            ack_state(&store, b),
+            if protected { "DUE" } else { "SENT" },
+            "{state}"
+        );
+        if !matches!(state, "confirmed" | "fresh") {
+            let p = store.get(&key).unwrap().unwrap();
+            assert_eq!(p["reader_ack_id"].is_i64(), state == "original", "{state}");
+            assert_eq!(ack_state(&store, a), "DUE");
+        }
+    }
+}
+
+#[test]
+fn fs_read_144_pending_and_confirmed_receipts_keep_separate_manual_replies() {
+    use answer_autopilot::cursor::journal;
+    for mode in ["read_first", "student_gap", "replaced", "other_receipt"] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (a, b, at, _) = dash_case(&mut store);
+        let key = format!("delivery_pending:{a}");
+        let pending = store.get(&key).unwrap().unwrap();
+        if mode == "read_first" {
+            read_ack(
+                &mut store,
+                ACK_GROUP,
+                "10:10",
+                "＠甲乙丙丁—小同学 收到",
+                false,
+                false,
+                false,
+            );
+            assert!(store.get(&key).unwrap().unwrap()["reader_ack_id"].is_i64());
+        } else {
+            if mode == "replaced" {
+                store
+                    .put(&key, &json!({"kind":"ack","phase":"prepared","at":at+2.}))
+                    .unwrap();
+            }
+            let row =
+                json!({"id":a,"student":DASH_STUDENT,"group_name":ACK_GROUP,"sent_segments":0});
+            let result = journal::confirm_at(
+                store.connection_mut(),
+                &row,
+                &pending,
+                true,
+                ACK_SEEN,
+                at + 3.,
+            )
+            .unwrap();
+            assert_eq!(
+                result == journal::Confirmation::Superseded,
+                mode == "replaced"
+            );
+            if mode == "other_receipt" {
+                let key = format!("send_ledger:{ACK_GROUP}");
+                let mut entries = store.get(&key).unwrap().unwrap();
+                entries.as_array_mut().unwrap().push(json!({
+                    "id":2, "kind":"ack", "text":"＠第三位同学 收到", "question_id":99
+                }));
+                store.put(&key, &entries).unwrap();
+            }
+            if mode == "student_gap" {
+                store.connection().execute("INSERT INTO messages(group_name,side,sender,kind,text,role,seen_at) VALUES(?,'left','甲','text','还有一道','student',?)",params![ACK_GROUP,ACK_SEEN]).unwrap();
+            }
+        }
+        read_ack(&mut store, ACK_GROUP, "10:10", ONE_ACK, false, false, false);
+        assert_eq!(
+            ack_state(&store, b),
+            if mode == "read_first" { "SENT" } else { "DUE" },
+            "{mode}"
+        );
+    }
+}
+
+fn one_receipt_page(rows: Vec<Value>) -> impl answer_autopilot::cursor::receipts::Pages {
+    use answer_autopilot::cursor::receipts::{ChatPage, Pages};
+    struct Screen(Option<ChatPage>);
+    impl Pages for Screen {
+        fn page(&mut self, _: usize) -> delivery::Result<Option<ChatPage>> {
+            Ok(self.0.take())
+        }
+        fn content_shift(&mut self, _: usize, _: usize) -> delivery::Result<Option<i32>> {
+            panic!("one screen")
+        }
+    }
+    Screen(Some(ChatPage {
+        rows,
+        chat: Default::default(),
+    }))
+}
+
+#[test]
+fn fs_delivery_054_verified_pause_allows_the_other_students_short_ack_readback() {
+    use answer_autopilot::cursor::{fingerprint::text_key, receipts};
+    for mode in [
+        "verified",
+        "same",
+        "draft",
+        "missing",
+        "old",
+        "zero",
+        "different target",
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let tail = vec![
+            json!({"side":"right","kind":"text","fingerprint":"knownparagraph","text":"known paragraph"}),
+            json!({"side":"left","kind":"text","sender":"甲乙","fingerprint":"samequestion","text":"same question"}),
+        ];
+        ack_checkpoint_with(&mut store, &tail, 2);
+        let who = if mode == "same" {
+            ACK_STUDENT
+        } else {
+            "另一同学"
+        };
+        let q = seed_answered(&store, ACK_GROUP, who, "SENDING", "SENT", "known paragraph");
+        let done = if mode == "zero" { 0 } else { 1 };
+        store
+            .connection()
+            .execute(
+                "UPDATE questions SET sent_segments=? WHERE id=?",
+                params![done, q],
+            )
+            .unwrap();
+        if mode != "missing" {
+            store
+                .put(
+                    &format!("delivery_confirmed:{q}"),
+                    &json!(if mode == "old" { done + 1 } else { done }),
+                )
+                .unwrap();
+        }
+        let body = format!("＠{ACK_STUDENT} 收到");
+        if mode == "draft" {
+            store
+                .put(
+                    &format!("delivery_pending:{q}"),
+                    &json!({"kind":"answer","phase":"submitting","text":body}),
+                )
+                .unwrap();
+        }
+        let mut visible = tail;
+        visible[1]["sender"] = "丙丁".into();
+        let observed = if mode == "different target" {
+            "＠SomeoneElse 收到"
+        } else {
+            &body
+        };
+        visible.push(
+            json!({"side":"right","kind":"text","fingerprint":text_key(observed),"text":observed}),
+        );
+        let mut screen = one_receipt_page(visible);
+        let found =
+            receipts::find_sent(store.connection(), ACK_GROUP, &mut screen, &body, 12).unwrap();
+        assert_eq!(
+            found.receipt,
+            (mode == "verified").then_some(true),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn fs_read_145_noisy_submitted_ack_is_not_a_manual_answer() {
+    for (observed, comment) in [
+        ("＠甲乙 收到1", false),
+        ("＠甲乙 收到，1 题要用一般过去时", true),
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (q, _) = ack_checkpoint_for(&mut store, &[], 0, "甲乙");
+        read_ack(
+            &mut store, ACK_GROUP, "10:10", observed, false, false, false,
+        );
+        assert_eq!(
+            recovered_status(&store, q).0,
+            if comment { "HUMAN" } else { "READY" }
+        );
+        assert_eq!(ack_state(&store, q), "DUE");
+        let p = store
+            .get(&format!("delivery_pending:{q}"))
+            .unwrap()
+            .unwrap();
+        assert!(!p["reader_ack_id"].is_i64());
+    }
+}
+
+#[test]
+fn fs_read_143_manual_received_and_please_wait_does_not_cancel_the_answer() {
+    for (text, ack) in [
+        ("＠甲同学 收到，稍等", true),
+        ("@甲同学收到, 稍等一下～", true),
+        ("＠甲同学 收到了，稍等一下", true),
+        ("＠甲同学 收到 稍等！", true),
+        ("＠甲同学 收到，稍等，这道题选 A", false),
+        ("＠甲同学 这里填稍等一下的英文", false),
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let q = seed_answered(&store, ACK_GROUP, "甲同学", "READY", "DUE", "");
+        read_ack(&mut store, ACK_GROUP, "10:10", text, false, false, false);
+        assert_eq!(
+            recovered_status(&store, q).0,
+            if ack { "READY" } else { "HUMAN" },
+            "{text}"
+        );
+        assert_eq!(
+            ack_state(&store, q),
+            if ack { "SENT" } else { "DUE" },
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn fs_delivery_052_one_ack_bubble_cannot_confirm_two_students() {
+    use answer_autopilot::cursor::fingerprint::text_key;
+    for (extra, dropped) in [(false, 0), (true, 0), (false, 1), (false, 2)] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (a, b, at, mut tail) = dash_case(&mut store);
+        let mut ui = MockWindow::new(at + 2.);
+        ui.recovered.push_back(Some(true));
+        delivery::send_due(store.connection_mut(), &mut ui, ACK_GROUP, &cfg(), None).unwrap();
+        assert_eq!(ui.sent_clicks, 0);
+        assert_eq!(ack_state(&store, a), "SENT");
+        assert_eq!(ack_state(&store, b), "DUE");
+        if extra {
+            // After the claimed bubble a real second teacher reply is independent.
+            tail.push(json!({"side":"right","kind":"text","fingerprint":text_key("＠甲乙丙丁—小同学 收到")}));
+        }
+        tail.push(json!({"side":"right","kind":"text","fingerprint":text_key(ONE_ACK)}));
+        let mut ui = MockWindow::new(at + 30.);
+        tail.drain(..dropped);
+        ui.before["tail"] = json!(tail);
+        ui.recovered.push_back(Some(true));
+        let mut settings = cfg();
+        settings.ack_text = ACK_BODY;
+        delivery::send_due(store.connection_mut(), &mut ui, ACK_GROUP, &settings, None).unwrap();
+        assert_eq!(ui.sent_clicks, usize::from(!extra));
+        assert_eq!(ack_state(&store, b), "SENT");
+        let entries = ledger::recent(store.connection(), ACK_GROUP, 10).unwrap();
+        assert_eq!(entries.len(), if extra { 1 } else { 2 });
+        assert_eq!(entries[0]["question_id"], a);
+        if !extra {
+            assert_eq!(entries[1]["question_id"], b);
+            assert_eq!(entries[1]["text"], "＠甲乙丙丁一小同学 收到");
+        }
+    }
+}
+
 #[test]
 fn fs_read_052_readback_does_not_credit_the_other_blank_recipient() {
     let first = "wx-blank-00000000000000000000000000000001";
@@ -2209,6 +2542,53 @@ fn fs_delivery_034_pending_receipt_owns_group_during_readback_and_backoff() {
     .unwrap();
     let ready = queue::jobs(db, &groups, 2031., 300., true).unwrap();
     assert_eq!(ready["甲群"]["row"]["id"], third);
+}
+
+#[test]
+fn fs_delivery_053_waiting_on_work_without_a_due_send_still_holds_its_student() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let groups = ["合成甲群".to_owned(), "合成乙群".to_owned()];
+    let first = seed_answered(&store, &groups[0], "甲", "COLLECTING", "PENDING", "");
+    let later = seed_answered(&store, &groups[0], "甲", "READY", "DUE", "");
+    let other = seed_answered(&store, &groups[0], "乙", "CLASSIFIED", "DUE", "");
+    let other_group = seed_answered(&store, &groups[1], "甲", "READY", "DUE", "");
+    let db = store.connection();
+    for (status, ack) in [
+        ("COLLECTING", "PENDING"),
+        ("COLLECTING", "DUE"),
+        ("READY", "PENDING"),
+        ("CLASSIFYING", "SENT"),
+        ("NEEDS_CONTEXT", "SENT"),
+        ("CLASSIFIED", "SENT"),
+        ("ANSWERING", "FAILED"),
+    ] {
+        db.execute(
+            "UPDATE questions SET status=?,ack_state=? WHERE id=?",
+            params![status, ack, first],
+        )
+        .unwrap();
+        for summary in [true, false] {
+            let ready = queue::jobs(db, &groups, 2000., 300., summary).unwrap();
+            assert_eq!(
+                ready[&groups[0]]["row"]["id"], other,
+                "earlier {status} {ack}"
+            );
+            assert_eq!(ready[&groups[1]]["row"]["id"], other_group);
+        }
+    }
+    db.execute("UPDATE questions SET ack_state='SENT' WHERE id=?", [other])
+        .unwrap();
+    let only = std::slice::from_ref(&groups[0]);
+    assert_eq!(queue::next_due(db, only, 2000., 300.).unwrap(), None);
+    for done in ["SENT", "HUMAN", "IGNORED", "FAILED", "SKIPPED"] {
+        db.execute(
+            "UPDATE questions SET status=? WHERE id=?",
+            params![done, first],
+        )
+        .unwrap();
+        let ready = queue::jobs(db, only, 2000., 300., false).unwrap();
+        assert_eq!(ready[&groups[0]]["row"]["id"], later);
+    }
 }
 
 #[test]

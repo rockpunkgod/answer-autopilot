@@ -1382,6 +1382,68 @@ fn fs_ticket_057_deadline_origin_by_creation_window() {
 }
 
 #[test]
+fn fs_delivery_056_reopened_older_ticket_cannot_deadlock_a_later_answer() {
+    use answer_autopilot::{
+        cursor::queue,
+        worker::{self, Job::Model},
+    };
+    let (_dir, store, st, opens) = answer_window();
+    let now = opens.timestamp() as f64;
+    let groups = ["测试".to_owned()];
+    let db = store.connection();
+    for (id, student, status, ack) in [
+        (1, "甲", "READY", "SENT"),
+        (2, "乙", "READY", "DUE"),
+        (3, "甲", "ANSWERED", "SENT"),
+    ] {
+        db.execute("INSERT INTO questions(id,group_name,student,status,ack_state,created_at,updated_at) VALUES(?,'测试',?,?,?,?,?)",params![id,student,status,ack,opens.to_rfc3339(),now]).unwrap();
+    }
+    for state in ["READY", "COLLECTING", "CLASSIFIED"] {
+        db.execute("UPDATE questions SET status=? WHERE id=1", [state])
+            .unwrap();
+        for ack in ["PENDING", "SENT", "DUE"] {
+            db.execute("UPDATE questions SET ack_state=? WHERE id=1", [ack])
+                .unwrap();
+            assert!(
+                !worker::scheduled(&store, &st, opens, None)
+                    .unwrap()
+                    .contains(&Model(1))
+            );
+            db.execute("UPDATE questions SET ack_state='DUE' WHERE id=2", [])
+                .unwrap();
+            for summary in [true, false] {
+                assert_eq!(
+                    queue::jobs(db, &groups, now, 0., summary).unwrap()["测试"]["row"]["id"],
+                    2
+                );
+            }
+            db.execute("UPDATE questions SET ack_state='SENT' WHERE id=2", [])
+                .unwrap();
+            for summary in [true, false] {
+                assert_eq!(
+                    queue::jobs(db, &groups, now, 0., summary).unwrap()["测试"]["row"]["id"],
+                    3,
+                    "{state}/{ack}"
+                );
+            }
+        }
+    }
+    db.execute("UPDATE questions SET status='READY' WHERE id=1", [])
+        .unwrap();
+    db.execute("UPDATE questions SET status='SENT' WHERE id=3", [])
+        .unwrap();
+    assert!(
+        worker::scheduled(&store, &st, opens, None)
+            .unwrap()
+            .contains(&Model(1))
+    );
+    assert_eq!(
+        queue::jobs(db, &groups, now, 0., true).unwrap()["测试"]["row"]["id"],
+        1
+    );
+}
+
+#[test]
 fn fs_ticket_087_same_student_waits_for_final_delivery_receipt() {
     use answer_autopilot::worker::{self, Job::Model};
 

@@ -674,7 +674,7 @@ pub fn send_due(
         found = if legacy && repeated {
             None
         } else {
-            ui.recover(group, &body, &pending["before"])?
+            ui.recover(group, &body, &super::ack_claim::boundary(&pending, student))?
         };
         if found != Some(true) {
             match recorded_evidence(db, ui, row, &body, &pending, found, repeated)? {
@@ -708,6 +708,7 @@ pub fn send_due(
             && tail.is_some_and(|o| {
                 o["side"] == "right" && o["kind"] == "text" && o["fingerprint"] == text_key(&body)
             })
+            && !super::ack_claim::claimed_tail(db, group, &body, &before)?
         {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
@@ -814,7 +815,7 @@ pub fn send_due(
             }
             result => result?,
         }
-        let recovered = ui.recover(group, &body, &before)?;
+        let recovered = ui.recover(group, &body, &super::ack_claim::boundary(&intent, student))?;
         let confirmed = if recovered.is_none() && !repeated {
             ui.find_sent(group, &body, db)?.receipt
         } else {

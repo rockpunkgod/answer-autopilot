@@ -4231,6 +4231,107 @@
       "historical_ref": "AA-157 合成行框覆盖长度、裁边、行序和空间不足"
     },
     {
+      "case_id": "FS-DELIVERY-050",
+      "domain": "delivery",
+      "title": "回读退避不越过十分钟核对时点",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::kernel::dispatch_tests::fs_delivery_050_unknown_readback_is_scheduled_by_its_own_deadline",
+      "historical_ref": "AA-159 到期核对与跨时点导航失败重试，未知回执不重发"
+    },
+    {
+      "case_id": "FS-DELIVERY-051",
+      "domain": "delivery",
+      "title": "完整单行回执中的长横需原始笔画和双尺度复读同时证明",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::ack_dash::tests::fs_delivery_051_confirm_a_dash_from_pixels_and_two_aligned_rereads_only",
+      "historical_ref": "AA-159 合成气泡覆盖真实汉字一、污染、重叠行及二次读数分歧"
+    },
+    {
+      "case_id": "FS-DELIVERY-052",
+      "domain": "delivery",
+      "title": "同一条昵称相似的短回执不能被两人先后认领",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_052_one_ack_bubble_cannot_confirm_two_students",
+      "historical_ref": "AA-159 绑定原回执和发送前尾界，保留不同的人工回复"
+    },
+    {
+      "case_id": "FS-DELIVERY-053",
+      "domain": "delivery",
+      "title": "前单尚在收题或处理时也要维持同一学生串行",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_053_waiting_on_work_without_a_due_send_still_holds_its_student",
+      "historical_ref": "AA-159 只有当前无发送资格的前单也占同一学生，其他人及其他群独立"
+    },
+    {
+      "case_id": "FS-DELIVERY-054",
+      "domain": "delivery",
+      "title": "已确认的段间暂停允许另一名学生回读短回执",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_054_verified_pause_allows_the_other_students_short_ack_readback",
+      "historical_ref": "AA-159 排除同一学生、未确认、段号变化和未决发送"
+    },
+    {
+      "case_id": "FS-DELIVERY-055",
+      "domain": "delivery",
+      "title": "视觉复读结果只供同一提交的独立回执核对",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::ack_claim::tests::fs_delivery_055_dash_proof_requires_this_submission_and_one_new_bubble",
+      "historical_ref": "AA-159 强尾界与唯一气泡，拒绝截断、引用、旧气泡及收件人差异"
+    },
+    {
+      "case_id": "FS-READ-142",
+      "domain": "reading",
+      "title": "待核对的长横回执不能记到另一学生的人工回复",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_read_142_uncertain_dash_ack_is_not_a_teacher_reply_to_another_ticket",
+      "historical_ref": "AA-159 已提交与未提交分离，不代改真实姓名"
+    },
+    {
+      "case_id": "FS-READ-143",
+      "domain": "reading",
+      "title": "老师人工回复收到并请稍等不终止后续讲解",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_read_143_manual_received_and_please_wait_does_not_cancel_the_answer",
+      "historical_ref": "AA-159 完整短回复与包含实质讲解的长回复分开识别"
+    },
+    {
+      "case_id": "FS-READ-144",
+      "domain": "reading",
+      "title": "已确认的人工回执不被早先提交或晚入库的学生消息抢占",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_read_144_pending_and_confirmed_receipts_keep_separate_manual_replies",
+      "historical_ref": "AA-159 补充水位、晚入库学生消息和已替换提交三条路径"
+    },
+    {
+      "case_id": "FS-DELIVERY-056",
+      "domain": "delivery",
+      "title": "工作台重开旧单与后单定稿不会相互阻塞",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_delivery_056_reopened_older_ticket_cannot_deadlock_a_later_answer",
+      "historical_ref": "AA-159 在同学维度对齐模型与发送顺序，同时保持其他学生的队列位置"
+    },
+    {
+      "case_id": "FS-READ-145",
+      "domain": "reading",
+      "title": "已提交短回执尾部误识单个数字不能触发人工接管",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_read_145_noisy_submitted_ack_is_not_a_manual_answer",
+      "historical_ref": "AA-159 模拟气泡尾部噪声，保留真实人工讲解接管"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

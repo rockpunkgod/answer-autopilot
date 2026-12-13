@@ -2,7 +2,7 @@
 use super::ledger::{decode, kv, put};
 use rusqlite::{Connection, Result, TransactionBehavior, params_from_iter, types::ValueRef};
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const KEY: &str = "delivery_queue_v1";
 // Keep the status list outside the OR so questions_status can discard
@@ -30,6 +30,34 @@ pub struct Schedule {
     pub due: Map<String, Value>,
 }
 
+fn ticket_row(row: &rusqlite::Row<'_>, fields: usize) -> Result<Value> {
+    let mut obj = Map::with_capacity(fields);
+    for idx in 0..fields {
+        let k = row.as_ref().column_name(idx)?;
+        let value = match row.get_ref(idx)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(n) => n.into(),
+            ValueRef::Real(n) => n.into(),
+            ValueRef::Text(_) => row.get::<_, String>(idx)?.into(),
+            ValueRef::Blob(_) => {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    idx,
+                    k.to_owned(),
+                    rusqlite::types::Type::Blob,
+                ));
+            }
+        };
+        obj.insert(k.to_owned(), value);
+    }
+    Ok(Value::Object(obj))
+}
+
+fn full_ticket(db: &Connection, id: i64) -> Result<Value> {
+    let mut st = db.prepare_cached("SELECT * FROM questions WHERE id=?")?;
+    let fields = st.column_count();
+    st.query_row([id], |row| ticket_row(row, fields))
+}
+
 pub fn schedule(
     db: &Connection,
     enabled: &[String],
@@ -43,11 +71,10 @@ pub fn schedule(
         return Ok(Schedule { ready, due });
     }
     let saved = state(db)?;
-    let columns = if summary_only {
-        "q.id,q.group_name,q.student,q.status,q.ack_state,q.ack_at,q.sent_segments,q.created_at"
-    } else {
-        "q.*"
-    };
+    // Sort the narrow dispatch fields. Loading all answers and plans before
+    // choosing a group makes each turn proportional to the entire backlog.
+    let columns =
+        "q.id,q.group_name,q.student,q.status,q.ack_state,q.ack_at,q.sent_segments,q.created_at";
     let marks = std::iter::repeat_n("?", enabled.len())
         .collect::<Vec<_>>()
         .join(",");
@@ -59,49 +86,50 @@ pub fn schedule(
         LEFT JOIN kv restart ON restart.key='deadline_from:' || q.id
         LEFT JOIN kv pending ON pending.key='delivery_pending:' || q.id
         WHERE q.status IN ({ELIGIBLE},'COLLECTING') AND q.group_name IN ({marks})
-        AND CASE WHEN q.status='COLLECTING' THEN pending.key IS NOT NULL ELSE {OUTSTANDING} END
+        -- The model worker cannot start a reopened ticket while another
+        -- answer for this student awaits delivery, regardless of ticket ID.
+        AND (q.status IN ('ANSWERED','SENDING') OR pending.key IS NOT NULL OR NOT EXISTS (
+            SELECT 1 FROM questions a WHERE a.group_name=q.group_name
+                AND a.student=q.student AND a.status='ANSWERED'))
         ORDER BY resolving DESC,(q.status='SENDING') DESC,q.id");
     let mut st = db.prepare_cached(&sql)?;
-    let status_col = st.column_index("status")?;
-    let group_col = st.column_index("group_name")?;
-    let resolving_col = st.column_index("resolving")?;
-    let student_col = st.column_index("student")?;
-    let ack_state_col = st.column_index("ack_state")?;
-    let ack_at_col = st.column_index("ack_at")?;
-    let names = st
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let fields = names.len() - 4;
+    let fields = st.column_count() - 4;
     let mut rows = st.query(params_from_iter(enabled.iter()))?;
-    let mut sending = HashSet::new();
-    let mut resolving = HashSet::new();
-    let mut students = HashSet::new();
+    #[derive(Default)]
+    struct Group {
+        sending: bool,
+        resolving: bool,
+        students: HashSet<String>,
+    }
+    let mut groups: HashMap<_, _> = enabled
+        .iter()
+        .map(|g| (g.as_bytes(), (g.as_str(), Group::default())))
+        .collect();
     while let Some(row) = rows.next()? {
-        // An answer part-way sent holds its group even while it is under review.
-        let status: String = row.get(status_col)?;
-        let group: String = row.get(group_col)?;
-        // The previous draft or submission owns this group's composer
-        // during readback, including when a receipt interrupted an answer.
-        if resolving.contains(&group) {
+        let ValueRef::Text(name) = row.get_ref(1)? else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        let Some((group, state)) = groups.get_mut(name) else {
+            continue;
+        };
+        let group = *group;
+        if state.resolving {
             continue;
         }
-        if row.get::<_, bool>(resolving_col)? {
-            resolving.insert(group.clone());
-        }
-        // A supplement can put a ticket back into collection while its
-        // receipt is unconfirmed. Keep this composer reserved, but never
-        // send from COLLECTING. The settled ticket resumes its own readback.
-        if status == "COLLECTING" {
-            continue;
-        }
-        if status == "SENDING" {
-            sending.insert(group.clone());
-        }
-        // A later receipt may not pass the same student's unfinished work,
-        // even during review, backoff or a group cooldown.
-        if !students.insert((group.clone(), row.get::<_, String>(student_col)?)) {
+        let status = row.get_ref(3)?;
+        let sending = status == ValueRef::Text(b"SENDING");
+        let answered = status == ValueRef::Text(b"ANSWERED");
+        let collecting = status == ValueRef::Text(b"COLLECTING");
+        let receipt = row.get_ref(4)? == ValueRef::Text(b"DUE");
+        // A draft or submitted intent reserves the composer even during
+        // collection. The first open ticket also reserves its student while
+        // processing, including stages that have nothing to send yet.
+        state.resolving = row.get::<_, bool>(fields + 3)?;
+        state.sending |= sending;
+        if !state.students.insert(row.get::<_, String>(2)?)
+            || collecting
+            || !(sending || answered || receipt)
+        {
             continue;
         }
         if let Some(raw) = row.get::<_, Option<String>>(fields)?
@@ -110,16 +138,12 @@ pub fn schedule(
         {
             continue;
         }
-        let kind = if status != "SENDING" && row.get_ref(ack_state_col)? == ValueRef::Text(b"DUE") {
-            "ack"
-        } else {
-            "answer"
-        };
-        if status != "SENDING" && kind == "answer" && sending.contains(&group) {
+        let kind = if !sending && receipt { "ack" } else { "answer" };
+        if !sending && kind == "answer" && state.sending {
             continue;
         }
         let mut due_at = saved["not_before"]
-            .get(&group)
+            .get(group)
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
         if let Some(raw) = row.get::<_, Option<String>>(fields + 1)?
@@ -128,19 +152,20 @@ pub fn schedule(
             due_at = due_at.max(decode(&raw)?["retry_at"].as_f64().unwrap_or(0.0));
         }
         if kind == "answer"
-            && status == "ANSWERED"
-            && let Some(ack) = row.get::<_, f64>(ack_at_col).ok().filter(|t| *t != 0.0)
+            && answered
+            && let Some(ack) = row.get::<_, f64>(5).ok().filter(|t| *t != 0.0)
         {
             due_at = due_at.max(ack + delay);
         }
-        let earliest = due
-            .get(&group)
+        if due
+            .get(group)
             .and_then(Value::as_f64)
-            .unwrap_or(due_at)
-            .min(due_at);
-        due.insert(group.clone(), earliest.into());
+            .is_none_or(|old| due_at < old)
+        {
+            due.insert(group.to_owned(), due_at.into());
+        }
         if due_at <= now {
-            if let Some(earlier) = ready.get(&group) {
+            if let Some(earlier) = ready.get(group) {
                 if kind != "ack"
                     || earlier["kind"] == "ack"
                     || earlier["row"]["status"] != "SENDING"
@@ -149,23 +174,13 @@ pub fn schedule(
                     continue;
                 }
             }
-            let mut obj = Map::with_capacity(fields);
-            for (idx, k) in names[..fields].iter().enumerate() {
-                let value = match row.get_ref(idx)? {
-                    ValueRef::Null => Value::Null,
-                    ValueRef::Integer(n) => n.into(),
-                    ValueRef::Real(n) => n.into(),
-                    ValueRef::Text(_) => row.get::<_, String>(idx)?.into(),
-                    ValueRef::Blob(_) => {
-                        return Err(rusqlite::Error::InvalidColumnType(
-                            idx,
-                            k.to_owned(),
-                            rusqlite::types::Type::Blob,
-                        ));
-                    }
-                };
-                obj.insert(k.clone(), value);
-            }
+            // Keep the candidate query open while reading a selected full
+            // row so that both statements use the same SQLite snapshot.
+            let obj = if summary_only {
+                ticket_row(row, fields)?
+            } else {
+                full_ticket(db, row.get(0)?)?
+            };
             // Both deadlines run from the ticket's start, or from a regeneration restart.
             let restart = match row.get::<_, Option<String>>(fields + 2)? {
                 Some(raw) if !raw.is_empty() => decode(&raw)?.as_f64().unwrap_or(0.0),
@@ -175,8 +190,8 @@ pub fn schedule(
                 .unwrap_or(now)
                 .max(restart);
             let mut job = json!({"kind":kind,"since":since});
-            job["row"] = Value::Object(obj);
-            ready.insert(group, job);
+            job["row"] = obj;
+            ready.insert(group.to_owned(), job);
         }
     }
     Ok(Schedule { ready, due })
@@ -237,7 +252,7 @@ pub fn next_job(
     delay: f64,
 ) -> Result<Option<Value>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut ready = jobs(&tx, groups, now, delay, false)?;
+    let mut ready = jobs(&tx, groups, now, delay, true)?;
     let mut s = state(&tx)?;
     let outstanding: HashSet<String> = tx
         .prepare_cached(&format!(
@@ -261,12 +276,18 @@ pub fn next_job(
     let ack = pick(&ready)
         .filter(|g| ready[*g]["kind"] == "ack")
         .map(str::to_owned);
-    let result = ack.iter().chain(&order).find_map(|g| {
+    let mut result = ack.iter().chain(&order).find_map(|g| {
         ready.remove(g).map(|mut job| {
             job["group"] = g.clone().into();
             job
         })
     });
+    if let Some(job) = &mut result {
+        let id = job["row"]["id"]
+            .as_i64()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        job["row"] = full_ticket(&tx, id)?;
+    }
     s["order"] = json!(order);
     put(&tx, KEY, &s)?;
     tx.commit()?;

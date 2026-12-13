@@ -113,7 +113,7 @@ pub fn ingest(
     let mut replay = false;
     let mut has_history = false;
     let mut restored = BTreeSet::new();
-    let bodies = roles::ours(db, g, st)?;
+    let outgoing = roles::outgoing(db, g, st)?;
     if first {
         let history = rows(
             db,
@@ -208,7 +208,7 @@ pub fn ingest(
         }
         let role = match side {
             "right"
-                if bodies.iter().any(|body| delivery::is_ours(fp, body))
+                if outgoing.contains(fp)
                     && !(kind == "text" && roles::ack_copy(db, g, st, fp)?) =>
             {
                 "self"
@@ -264,7 +264,15 @@ pub fn ingest(
                 && quoted.is_none()
                 && fp == super::fingerprint::text_key(st.values["ack_text"].as_str().unwrap_or(""))
                 && roles::pending_blank_ack(db, g, &text)?;
-            let teacher = !shared_ack && matches!(role, "human" | "staff") && kind == "text";
+            let contested = role == "human"
+                && side == "right"
+                && kind == "text"
+                && quoted.is_none()
+                && super::ack_claim::reserved(db, g, &text)?;
+            let teacher = !shared_ack
+                && !contested
+                && matches!(role, "human" | "staff")
+                && kind == "text";
             let ack = if teacher && roles::teacher_ack_text(st, &text) {
                 Some(true)
             } else if teacher && local {

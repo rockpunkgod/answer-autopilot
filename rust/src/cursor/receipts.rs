@@ -455,6 +455,21 @@ pub fn recover(source: &mut impl Pages, body: &str, before: &Value) -> Result<Op
         for n in (2..=tail.len()).rev() {
             let part = &tail[tail.len() - n..];
             let local = boundary_ends(&older, part, before);
+            if ver == 4
+                && i == 0
+                && !incomplete
+                && n == 2
+                && before["_submitted_dash_ack"] == true
+                && let [end] = local.as_slice()
+                && super::ack_claim::text_pair(part)
+                && older[end - n..*end]
+                    .iter()
+                    .zip(part)
+                    .all(|(r, p)| r["fingerprint"] == p["fingerprint"])
+                && super::ack_claim::visual_ack(body, &older, *end)
+            {
+                return Ok(Some(true));
+            }
             if local.len() == 1
                 && distinctive(part)
                 && older[local[0]..]
@@ -570,8 +585,10 @@ fn find_short_ack(
         "SELECT q.student,k.value FROM questions q JOIN kv k ON k.key='delivery_pending:'||q.id
          WHERE q.group_name=?1 AND q.ack_state='DUE' AND json_extract(k.value,'$.text')=?2
          AND NOT EXISTS (SELECT 1 FROM questions a LEFT JOIN kv p ON p.key='delivery_pending:'||a.id
+             LEFT JOIN kv c ON c.key='delivery_confirmed:'||a.id
              WHERE a.group_name=?1 AND a.status='SENDING'
-             AND (p.value IS NULL OR json_extract(p.value,'$.text')=?2))",
+             AND (p.key IS NOT NULL OR a.student=q.student OR coalesce(a.sent_segments,0)<=0
+                  OR c.value IS NOT CAST(a.sent_segments AS TEXT)))",
         [group, body],
     )?;
     let [ticket] = pending.as_slice() else {

@@ -1,4 +1,5 @@
 //! Parse a single immutable chat frame. Pixel coordinates in messages refer to the whole window.
+mod ack_dash;
 mod bands;
 mod emoji_names;
 #[cfg(test)]

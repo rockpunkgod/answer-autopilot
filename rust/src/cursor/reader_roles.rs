@@ -351,22 +351,60 @@ pub(super) fn resolve_sender(
         .map_or(fallback, |r| r.1)
         .to_owned())
 }
+#[derive(Default)]
+pub(super) struct Outgoing {
+    answers: Vec<String>,
+    acks: BTreeSet<String>,
+    issued: BTreeSet<String>,
+}
+
+impl Outgoing {
+    fn add(&mut self, row: &Value) {
+        let key = text_key(s(row, "text"));
+        if row["kind"] == "ack" {
+            if (row["phase"] == "submitting" || row["id"].is_i64()) && key.ends_with("收到") {
+                self.issued.insert(key.clone());
+            }
+            self.acks.insert(key);
+        } else {
+            self.answers.push(key);
+        }
+    }
+
+    pub(super) fn contains(&self, key: &str) -> bool {
+        // Sharing only a recipient or the word 收到 is not evidence that a
+        // longer teacher reply is ours. Paragraph OCR can still be partial.
+        self.acks.contains(key)
+            // A one-digit OCR artifact following an actual short ACK
+            // cannot prove an answer or confirm the submitted receipt.
+            || key
+                .strip_suffix(|c: char| c.is_ascii_digit())
+                .is_some_and(|prefix| self.issued.contains(prefix))
+            || self.answers.iter().any(|body| delivery::is_ours(key, body))
+    }
+}
+
 pub fn ours(db: &Connection, g: &str, settings: &Settings) -> Result<Vec<String>> {
+    let outgoing = outgoing(db, g, settings)?;
+    Ok(outgoing.answers.into_iter().chain(outgoing.acks).collect())
+}
+
+pub(super) fn outgoing(db: &Connection, g: &str, settings: &Settings) -> Result<Outgoing> {
     let qs = rows(
         db,
         "SELECT id,student,status,answer,answer_messages,sent_segments FROM questions WHERE group_name=? ORDER BY id DESC LIMIT 30",
         [g],
     )?;
-    let mut bodies = ledger::recent(db, g, 300)?
-        .iter()
-        .map(|e| text_key(s(e, "text")))
-        .collect::<Vec<_>>();
+    let mut outgoing = Outgoing::default();
+    for row in ledger::recent(db, g, 300)? {
+        outgoing.add(&row);
+    }
     let mut students = BTreeSet::new();
     for r in qs {
         students.insert(s(&r, "student").to_owned());
         let id = &r["id"];
         if let Some(p) = ledger::kv(db, &format!("delivery_pending:{id}"))? {
-            bodies.push(text_key(s(&p, "text")))
+            outgoing.add(&p);
         }
         let sent = r["sent_segments"].as_u64().unwrap_or(0) as usize;
         let status = s(&r, "status");
@@ -376,9 +414,11 @@ pub fn ours(db: &Connection, g: &str, settings: &Settings) -> Result<Vec<String>
         let frozen = s(&r, "answer_messages");
         if !frozen.is_empty() && status != "SENT" {
             let messages = serde_json::from_str::<Vec<String>>(frozen).unwrap_or_default();
-            bodies.extend(messages.iter().take(sent).map(|t| text_key(t)))
+            outgoing
+                .answers
+                .extend(messages.iter().take(sent).map(|t| text_key(t)))
         } else if status == "SENT" || sent != 0 {
-            bodies.push(text_key(
+            outgoing.answers.push(text_key(
                 s(&r, "answer")
                     .split("\n\n【老师")
                     .next()
@@ -392,11 +432,12 @@ pub fn ours(db: &Connection, g: &str, settings: &Settings) -> Result<Vec<String>
             settings.values["reply_prefix"].as_str().unwrap_or_default(),
             &student,
         )?;
-        bodies.push(text_key(&format!("{prefix}{ack}")))
+        outgoing.acks.insert(text_key(&format!("{prefix}{ack}")));
     }
-    bodies.push(text_key(ack));
-    bodies.retain(|v| !v.is_empty());
-    Ok(bodies)
+    outgoing.acks.insert(text_key(ack));
+    outgoing.acks.remove("");
+    outgoing.answers.retain(|v| !v.is_empty());
+    Ok(outgoing)
 }
 pub fn waiting(db: &Connection, g: &str) -> Result<Vec<Value>> {
     let mut out = vec![];
@@ -629,7 +670,7 @@ fn pick<'a>(candidates: impl Iterator<Item = &'a Value>) -> Option<&'a Value> {
 }
 pub(crate) fn explicit_teacher_ack(text: &str) -> bool {
     static ACK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:收到|好的?|稍等(?:一下)?|马上|在的?|嗯+|ok|OK|好)(?:了|哈|啊|呀|哦|喔)*[!！。.~～]*$").unwrap()
+        Regex::new(r"^(?:收到(?:了?[,，、\s]*稍等(?:一下)?)?|好的?|稍等(?:一下)?|马上|在的?|嗯+|ok|OK|好)(?:了|哈|啊|呀|哦|喔)*[!！。.~～]*$").unwrap()
     });
     let body = teacher_body(text);
     ACK.is_match(body) || text_key(body) == "收到老师马上看"

@@ -1229,6 +1229,13 @@ pub(super) fn read(
             if let Some(q) = glyphs::quote(&region, st.main, &inside, top) {
                 m.text = q["reply"].as_str().unwrap().into();
                 m.extra["quote"] = q;
+            } else if side == "right"
+                && blue
+                && !m.cut
+                && inside.len() == 1
+                && super::ack_dash::reread(im, bounds, &m.text, name_ocr).is_some()
+            {
+                m.extra["_ack_dash"] = true.into();
             }
         }
         if m.kind == "name"

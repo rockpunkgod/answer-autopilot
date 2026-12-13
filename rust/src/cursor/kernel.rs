@@ -189,10 +189,32 @@ pub fn send_failed(db: &Connection, row: &Value, msg: &str, time: f64) -> Result
         let n = current + 1;
         (n, (10u64 << current.min(5)).min(300))
     };
+    // Backoff must leave a readback turn at the ten-minute boundary.
+    // An expired deadline cannot make a failing window spin.
+    let mut retry_at = time + delay as f64;
+    if let Some(id) = row["id"].as_i64()
+        && let Some(intent) = ledger::kv(db, &super::journal::pending_key(id))?
+        && (intent["phase"] == "submitting"
+            || intent["phase"] == "prepared" && intent["composer_posted"] == true)
+        && let Some(start) = intent["at"].as_f64().filter(|&t| t > 0. && t <= time)
+    {
+        let deadline = start + super::journal::UNKNOWN_TIMEOUT;
+        if deadline > time {
+            retry_at = retry_at.min(deadline);
+        } else if old["retry_at"]
+            .as_f64()
+            .is_some_and(|due| due >= start && due < deadline)
+        {
+            // This attempt crossed the deadline while navigating. Give it
+            // one short retry. Its new timestamp prevents an expired loop.
+            retry_at = retry_at.min(time + 10.);
+        }
+    }
+    let delay = (retry_at - time).ceil() as u64;
     put(
         db,
         &key,
-        &json!({"attempts":n,"first_at":old["first_at"].as_f64().unwrap_or(time),"retry_at":time+delay as f64,"error":msg.chars().take(300).collect::<String>()}),
+        &json!({"attempts":n,"first_at":old["first_at"].as_f64().unwrap_or(time),"retry_at":retry_at,"error":msg.chars().take(300).collect::<String>()}),
     )?;
     event(
         db,
@@ -887,6 +909,87 @@ pub fn run(
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+    #[test]
+    fn fs_delivery_050_unknown_readback_is_scheduled_by_its_own_deadline() {
+        use crate::cursor::journal::{self, Recovery};
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = store.connection_mut();
+        db.execute("INSERT INTO questions(id,group_name,student,status,ack_state,answer) VALUES(1,'G','S','ANSWERED','DUE','reply')", []).unwrap();
+        let row = json!({"id":1,"student":"S","group_name":"G"});
+        let groups = ["G".to_owned()];
+        let start = 1000.25;
+        let pending = json!({"kind":"ack","phase":"submitting","composer_posted":true,"at":start,"index":0,"text":"＠S 收到"});
+        let key = journal::pending_key(1);
+        let retry = "delivery_retry:1";
+        put(db, &key, &pending).unwrap();
+        let seed =
+            |db: &Connection| put(db, retry, &json!({"attempts":5,"first_at":start+13.})).unwrap();
+        seed(db);
+        send_failed(db, &row, "等待目标群回读", start + 385.).unwrap();
+        let due = start + 600.;
+        assert_eq!(
+            queue::next_due(db, &groups, due - 1., 0.).unwrap(),
+            Some(due)
+        );
+        assert!(
+            queue::jobs(db, &groups, due - 0.1, 0., true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            queue::jobs(db, &groups, due, 0., true).unwrap()["G"]["kind"],
+            "ack"
+        );
+        assert_eq!(
+            journal::settle(db, 1, &pending, None, false, due).unwrap(),
+            Recovery::SkipAck
+        );
+        assert_eq!(
+            queue::jobs(db, &groups, due, 0., true).unwrap()["G"]["kind"],
+            "answer"
+        );
+        assert!(ledger::kv(db, retry).unwrap().is_none());
+
+        let mut answer = pending.clone();
+        answer["kind"] = "answer".into();
+        put(db, &key, &answer).unwrap();
+        seed(db);
+        send_failed(db, &row, "等待目标群回读", start + 585.).unwrap();
+        assert_eq!(ledger::kv(db, retry).unwrap().unwrap()["retry_at"], due);
+        assert_eq!(
+            journal::settle(db, 1, &answer, Some(true), false, due).unwrap(),
+            Recovery::Confirmed
+        );
+
+        put(db, retry, &json!({"attempts":5,"retry_at":due-1.})).unwrap();
+        send_failed(db, &row, "窗口不可用", due + 1.).unwrap();
+        assert_eq!(
+            ledger::kv(db, retry).unwrap().unwrap()["retry_at"],
+            due + 11.
+        );
+        send_failed(db, &row, "窗口不可用", due + 11.).unwrap();
+        assert_eq!(
+            ledger::kv(db, retry).unwrap().unwrap()["retry_at"],
+            due + 311.
+        );
+
+        // A navigation error after the deadline must not create a busy loop.
+        for intent in [
+            answer,
+            json!({"kind":"ack","phase":"prepared","composer_posted":false,"at":due}),
+            json!({"kind":"answer","phase":"submitting","at":due+2.}),
+            json!({"kind":"answer","phase":"submitting"}),
+        ] {
+            put(db, &key, &intent).unwrap();
+            seed(db);
+            send_failed(db, &row, "窗口不可用", due).unwrap();
+            assert_eq!(
+                ledger::kv(db, retry).unwrap().unwrap()["retry_at"],
+                due + 300.
+            );
+        }
+    }
+
     #[test]
     fn fs_delivery_033_first_attempts_rotate_and_receipts_do_not_steal_reads() {
         let mut state = State::default();
