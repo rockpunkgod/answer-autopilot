@@ -581,6 +581,7 @@ const FIELDS = [
     ['writing_vision_model', '作文图片模型', 'text', '留空沿用作答模型'],
     ['writing_image_side', '作文图片最长边', 'number', '512 至 2048 像素'],
     ['writing_inventory_max_tokens', '作文清点输出预算', 'number', '24000 至 32000 token'],
+    ['writing_inventory_model', '作文清点模型', 'model', '清点作文原图、配对题目与手稿；留空用作答模型'],
     ['local_intent_enabled', '本地判断提问意图', 'boolean', '在本机判断新题、追问、补充、更正、其他小题、异议或非提问。'],
     ['semantic_review_enabled', '按原文独立复核答案', 'boolean', '本地模型根据原文与本卷选项独立解阅读、完形和七选五。原序与换序两次作答都提出同一异议且能引用原文时，再交判决模型核实。结果见每题的核对项。'],
     ['local_model_url', 'Ollama 地址', 'text', '默认 http://127.0.0.1:11434'],

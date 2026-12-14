@@ -30,6 +30,7 @@
   "writing_vision_model": "",
   "writing_image_side": 2048,
   "writing_inventory_max_tokens": 24000,
+  "writing_inventory_model": "deepseek-reasoner",
   "local_intent_enabled": true,
   "semantic_review_enabled": true,
   "local_model": "qwen3.5:9b",

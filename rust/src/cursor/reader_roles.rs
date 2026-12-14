@@ -30,6 +30,10 @@ pub(crate) fn mention_name(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+pub(crate) fn has_emoji(name: &str) -> bool {
+    NAME_EMOJI.is_match(name)
+}
+
 // Literal stretches must match in order. One pictured emoji can disappear in OCR,
 // be read verbatim, or account for a single guessed character at that position.
 pub(crate) fn matches_emoji_read(ocr: &str, name: &str) -> bool {

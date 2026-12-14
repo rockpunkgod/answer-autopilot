@@ -80,6 +80,12 @@ pub trait WindowDelivery {
     fn draft_text_matches(&self, _body: &str) -> bool {
         false
     }
+    /// Whether the editor shows any text, read from its pixels at the most recent
+    /// inspection; None when it cannot be read. A grey send button looks the same
+    /// for an empty editor and for text WeCom has not yet enabled it for.
+    fn draft_present(&self) -> Option<bool> {
+        None
+    }
     fn focus_draft_end(&mut self, _body: &str) -> Result<bool> {
         Ok(false)
     }
@@ -281,7 +287,7 @@ fn submit(
     posted: &mut bool,
 ) -> Result<()> {
     let mut state = ui.inspect(group, true)?;
-    if *posted && state.blank {
+    if *posted && state.blank && ui.draft_present() != Some(true) {
         return Err(nav("已记录输入的草稿已移出，等待目标群气泡回读"));
     }
     let mut reuse = None;
@@ -306,11 +312,23 @@ fn submit(
         ui.type_text(body)?;
         advance(db, q, intent, Advance::Typed)?;
     }
-    let deadline = ui.now() + 3.0 + body.chars().count() as f64 / 150.0;
+    // Text this attempt typed gets ten more seconds: WeCom can be slow to show it.
+    let typed_now = !*posted;
+    let deadline = ui.now()
+        + 3.0
+        + body.chars().count() as f64 / 150.0
+        + if typed_now { 10.0 } else { 0.0 };
     while !state.enabled {
         state = ui.inspect(group, false)?;
         if !state.enabled {
             if ui.now() >= deadline {
+                // A long draft left behind cannot be read back whole, so a later
+                // attempt could never send it. Take back what this attempt typed.
+                if typed_now && take_back_typed(db, ui, group, q, body)? {
+                    return Err(nav(
+                        "COMPOSER_SEND_NOT_READY：发送按钮迟迟不可用，已删掉刚输入的这段，核对群里没有后重新输入",
+                    ));
+                }
                 return Err(nav("COMPOSER_SEND_NOT_READY：已记录输入，等待发送按钮可用"));
             }
             ui.wait(200);
@@ -332,6 +350,46 @@ fn submit(
     }
     advance(db, q, intent, Advance::Submitting(ui.draft_digest()))?;
     ui.click_send()
+}
+
+/// Before any click the caret is still at the end of what this attempt typed, so
+/// that many Backspaces erase exactly it. Only text the editor actually shows is
+/// taken back: a teacher may have sent the draft meanwhile. The record still says
+/// typed, so the next attempt reads the group back before typing it again.
+/// Returns true once the editor shows no text; otherwise the draft stays.
+fn take_back_typed(
+    db: &mut Connection,
+    ui: &mut impl WindowDelivery,
+    group: &str,
+    q: i64,
+    body: &str,
+) -> Result<bool> {
+    if ui.paused() || ui.inspect(group, false).is_err() || ui.paused() {
+        return Ok(false);
+    }
+    if ui.draft_present() != Some(true) {
+        return Ok(false);
+    }
+    let units = body.replace("\r\n", "\n").replace('\n', "\u{2028}").encode_utf16().count();
+    ui.erase_typed(units)?;
+    let deadline = ui.now() + 3.0 + body.chars().count() as f64 / 150.0;
+    loop {
+        ui.inspect(group, false)?;
+        match ui.draft_present() {
+            Some(false) => break,
+            _ if ui.now() >= deadline => return Ok(false),
+            _ => ui.wait(200),
+        }
+    }
+    let row = json!({"id": q, "group_name": group});
+    event(
+        db,
+        &ui.now_iso(),
+        "INFO",
+        &format!("{group}：#{q} 发送按钮迟迟不可用，已删掉刚输入的这段，核对群里没有后重新输入"),
+        &row,
+    )?;
+    Ok(true)
 }
 
 fn clean_withdrawn_draft(
@@ -654,7 +712,7 @@ pub fn send_due(
         existing && pending["phase"] == "prepared" && pending["composer_posted"] == true;
     if posted {
         found = ui.recover(group, &body, &pending["before"])?;
-        if found != Some(true) && ui.inspect(group, true)?.blank {
+        if found != Some(true) && ui.inspect(group, true)?.blank && ui.draft_present() != Some(true) {
             // The draft could have been sent or cleared while we were away.
             // Check reader evidence and require the usual retry settlement.
             match recorded_evidence(db, ui, row, &body, &pending, found, repeated)? {

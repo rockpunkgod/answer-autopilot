@@ -4878,6 +4878,45 @@
       "historical_ref": "AA-173 合成名字；对应第 681、691、765（卷面姓名）与 767（自拟名字）"
     },
     {
+      "case_id": "FS-READ-158",
+      "domain": "reading",
+      "title": "表情加句点的昵称被 OCR 读成“1.”，且“@微信”标签首末行画成深色而非绿色时，仍找到标签并读出表情",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::bands::tests::fs_read_158_emoji_and_full_stop_beside_a_dark_edged_label",
+      "historical_ref": "AA-174 合成表情与标签，几何取自 2026-12-14 第 762 单所在群的昵称行；当时标签起点偏右 7 列，表情未读，昵称成了“1.”"
+    },
+    {
+      "case_id": "FS-READ-159",
+      "domain": "reading",
+      "title": "同一昵称像素读出表情时取代已存的 OCR 拼写（含已是熟名的拼写），v8 保存的已读位置仍能对上",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::sender_labels::tests::fs_read_159_emoji_reading_replaces_the_saved_spelling",
+      "historical_ref": "AA-174 合成字形；第 762 单所在群的昵称库已把该学生存成“1.”，只修读取仍会被改回"
+    },
+    {
+      "case_id": "FS-READ-160",
+      "domain": "reading",
+      "title": "转发聊天记录按非整像素滚动、照片与文字错开一行或边框重新抗锯齿时，翻页仍能唯一衔接；不同对齐仍不衔接",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::records::window::tests::fs_read_160_record_page_scrolled_by_a_fraction_still_joins",
+      "historical_ref": "AA-176 合成页面；第 788 单转发的聊天记录两次报“翻页无法唯一衔接”（照片位移 51 行、文字 52 行；另一次一行边框差异超限）"
+    },
+    {
+      "case_id": "FS-DELIVERY-063",
+      "domain": "delivery",
+      "title": "打字后发送按钮迟迟不可用时，输入框确有文字才删掉本次刚输入的整段，下次先回读群里两次不见再重新输入、只发一次；老师已发出时不删不重发，删不干净或旧草稿照旧保留，灰色按钮下仍有文字不当作空输入框",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_063_unready_send_button_takes_back_its_own_draft",
+      "historical_ref": "AA-175 合成讲解；第 777、779 单长段草稿停在输入框约 22 分钟，程序无法读回全文而一直等老师清空"
+    },
+    {
       "case_id": "FS-VISION-067",
       "domain": "vision_text",
       "title": "重复短语、缩写、残句及谓语分歧不得本机确认",

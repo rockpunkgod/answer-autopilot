@@ -28,6 +28,8 @@ struct MockWindow {
     edit_on_inspect: Option<usize>,
     unreadable_draft: bool,
     missing_digest: bool,
+    button_stuck: bool,
+    send_on_inspect: Option<usize>,
     erasures: Vec<usize>,
     typed: Vec<String>,
     sent_clicks: usize,
@@ -55,6 +57,8 @@ impl MockWindow {
             edit_on_inspect: None,
             unreadable_draft: false,
             missing_digest: false,
+            button_stuck: false,
+            send_on_inspect: None,
             erasures: vec![],
             typed: vec![],
             sent_clicks: 0,
@@ -100,6 +104,10 @@ impl WindowDelivery for MockWindow {
         if self.edit_on_inspect == Some(self.inspections.len()) {
             self.editor.extend("老师草稿".encode_utf16());
         }
+        if self.send_on_inspect == Some(self.inspections.len()) {
+            // A teacher pressed Enter on the draft.
+            self.editor.clear();
+        }
         if let Some((at, path, q)) = &self.withdraw_on_inspect
             && *at == self.inspections.len()
         {
@@ -110,8 +118,8 @@ impl WindowDelivery for MockWindow {
                 .unwrap();
         }
         self.views.pop_front().unwrap_or(Ok(Composer {
-            blank: self.editor.is_empty(),
-            enabled: !self.editor.is_empty(),
+            blank: self.editor.is_empty() || self.button_stuck,
+            enabled: !self.editor.is_empty() && !self.button_stuck,
         }))
     }
     fn draft_digest(&self) -> Option<String> {
@@ -119,6 +127,9 @@ impl WindowDelivery for MockWindow {
     }
     fn draft_text_matches(&self, body: &str) -> bool {
         !self.unreadable_draft && self.editor.iter().copied().eq(body.encode_utf16())
+    }
+    fn draft_present(&self) -> Option<bool> {
+        Some(!self.editor.is_empty())
     }
     fn focus_draft_end(&mut self, body: &str) -> delivery::Result<bool> {
         self.focus_editor()?;
@@ -696,6 +707,120 @@ fn fs_delivery_025_resume_only_unchanged_draft_after_interrupted_click() {
         assert_eq!(ui.typed.len(), 1);
         assert!(ui.erasures.is_empty());
     }
+}
+
+// AA-175: after a long segment was typed, the send button did not light up in
+// time. The draft stayed in the editor, could not be read back whole, and held
+// the group until a teacher cleared it. The attempt now takes back what it typed;
+// the group is read back before the segment is typed again.
+#[test]
+fn fs_delivery_063_unready_send_button_takes_back_its_own_draft() {
+    let body = "合成长段讲解，".repeat(60);
+    let taken_back = |store: &Store, q: i64| {
+        store.connection().query_row(
+            "SELECT COUNT(*) FROM events WHERE question_id=? AND level='INFO' AND text LIKE '%已删掉刚输入的这段%'",
+            [q], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    for case in ["taken back", "erase unconfirmed", "teacher sent it"] {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let group = "合成练习群";
+        let q = seed_answered(&store, group, "学生甲", "ANSWERED", "SENT", &body);
+        let key = journal::pending_key(q);
+        let mut ui = MockWindow::new(2000.0);
+        // The button stays grey, which also looks like an empty editor.
+        ui.button_stuck = true;
+        // Longer than the editor shows: it cannot be read back whole.
+        ui.unreadable_draft = true;
+        ui.fail_on = (case == "erase unconfirmed").then_some("erase");
+        // Open, check blank, type, then the third wait.
+        ui.send_on_inspect = (case == "teacher sent it").then_some(5);
+        let err = delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("COMPOSER_SEND_NOT_READY"), "{case}: {err}");
+        assert_eq!(ui.typed.len(), 1);
+        assert_eq!(ui.sent_clicks, 0);
+        let units = ui.typed[0].encode_utf16().count();
+        // It waited ten seconds more than before for the button.
+        assert!(ui.now - 2000.0 >= 13.0 + body.chars().count() as f64 / 150.0);
+        // The record still says typed: the next attempt reads the group first.
+        assert_eq!(store.get(&key).unwrap().unwrap()["composer_posted"], true);
+        ui.button_stuck = false;
+        ui.now += 30.0;
+        match case {
+            "erase unconfirmed" => {
+                // The editor still shows the text: draft and record stay as before.
+                assert_eq!(ui.erasures, [units]);
+                assert_eq!(ui.editor.len(), units);
+                assert_eq!(taken_back(&store, q), 0);
+            }
+            "teacher sent it" => {
+                // Nothing to take back; the readback finds the bubble, no second copy.
+                assert!(ui.erasures.is_empty());
+                assert_eq!(taken_back(&store, q), 0);
+                ui.recovered.push_back(Some(true));
+                delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+                assert_eq!(ui.typed.len(), 1);
+                assert_eq!(ui.sent_clicks, 0);
+                assert_eq!(recovered_status(&store, q), ("SENT".to_owned(), 1));
+            }
+            _ => {
+                assert_eq!(ui.erasures, [units]);
+                assert!(ui.editor.is_empty());
+                assert!(err.contains("已删掉刚输入的这段"));
+                assert_eq!(taken_back(&store, q), 1);
+                // Absent from the group twice, twenty seconds apart: typed again, sent once.
+                ui.recovered.extend([Some(false), Some(false), Some(true)]);
+                let wait = delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None)
+                    .unwrap_err()
+                    .to_string();
+                assert!(wait.contains("发送结果待恢复"), "{wait}");
+                assert_eq!(ui.typed.len(), 1);
+                ui.now += 25.0;
+                delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap();
+                assert_eq!(ui.typed.len(), 2);
+                assert_eq!(ui.typed[0], ui.typed[1]);
+                assert_eq!(ui.sent_clicks, 1);
+                assert_eq!(ui.erasures.len(), 1);
+                assert_eq!(recovered_status(&store, q), ("SENT".to_owned(), 1));
+            }
+        }
+    }
+
+    // A draft typed by an earlier attempt is never erased this way, and a grey
+    // button with text still in the editor is not taken for an empty editor.
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let group = "合成练习群";
+    let q = seed_answered(&store, group, "学生甲", "ANSWERED", "SENT", &body);
+    let mut ui = MockWindow::new(2000.0);
+    let blank = Composer {
+        blank: true,
+        enabled: false,
+    };
+    ui.views.extend([
+        Ok(blank),
+        Ok(blank),
+        Err(Error::Navigation("打字后窗口关闭".into())),
+    ]);
+    delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap_err();
+    assert_eq!(
+        store.get(&journal::pending_key(q)).unwrap().unwrap()["composer_posted"],
+        true
+    );
+    ui.now += 5.0;
+    ui.button_stuck = true;
+    ui.recovered.extend([Some(false), Some(false)]);
+    for _ in 0..2 {
+        let err = delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("COMPOSER_SEND_NOT_READY：已记录输入"), "{err}");
+        ui.now += 30.0;
+    }
+    assert!(ui.erasures.is_empty());
+    assert_eq!(ui.typed.len(), 1);
+    assert_eq!(ui.sent_clicks, 0);
+    assert_eq!(taken_back(&store, q), 0);
 }
 
 #[test]

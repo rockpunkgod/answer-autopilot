@@ -83,8 +83,10 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
                 .as_u64()
                 .unwrap_or(24000) as u32,
         };
+        let model = brain::inventory_model(&st.values);
         composition::inventory(ocr, &cfg, pictures, words, |prompt, content, limit| {
-            brain::inventory(&mut self.transport, prompt, content, limit.into()).map_err(Into::into)
+            brain::inventory(&mut self.transport, model, prompt, content, limit.into())
+                .map_err(Into::into)
         })
         .map_err(|e| e.to_string().into())
     }

@@ -18,6 +18,10 @@ mod tests;
 
 const HEIGHT: u32 = 20;
 const CAP: usize = 300;
+// Parser v8 kept OCR's spelling of an emoji nickname it could not read ("1." for
+// "🐽."); from v9 the emoji reading replaces it. A read position saved by v8 still
+// knows those lines by the spelling.
+const SPELLING_PARSER: u8 = 8;
 
 pub(super) fn signature(region: &RgbImage, bg: [u8; 3], badge_x: Option<u32>) -> Option<String> {
     // Keep both parts, checked separately so a shared badge cannot mask a
@@ -220,38 +224,64 @@ pub(super) fn finish(
         let unread_key = format!("sender_visuals:{group}");
         let known = ledger::kv(&tx, &format!("senders:{group}"))?.unwrap_or_default();
         let mut stored = ledger::kv(&tx, &key)?.unwrap_or_else(|| json!([]));
-        if resolve(&reads, messages, read_previous, &known, &mut stored) {
+        let mut visuals = ledger::kv(&tx, &unread_key)?.unwrap_or_else(|| json!([]));
+        if resolve(&reads, messages, read_previous, &known, &mut stored, &visuals) {
             ledger::put(&tx, &key, &stored)?;
         }
-        if !unread.is_empty() {
-            let mut visuals = ledger::kv(&tx, &unread_key)?.unwrap_or_else(|| json!([]));
-            if adopt(&unread, messages, previous, &stored, &mut visuals) {
-                ledger::put(&tx, &unread_key, &visuals)?;
-            }
+        if !unread.is_empty() && adopt(&unread, messages, previous, &stored, &mut visuals) {
+            ledger::put(&tx, &unread_key, &visuals)?;
         }
         tx.commit()?;
     } else {
         let mut stored = json!([]);
-        resolve(&reads, messages, read_previous, &Value::Null, &mut stored);
+        resolve(&reads, messages, read_previous, &Value::Null, &mut stored, &json!([]));
         adopt(&unread, messages, previous, &stored, &mut json!([]));
     }
     Ok(())
 }
 
-fn rename(read: &Read, winner: &str, messages: &mut [ChatMessage], previous: u8) {
+// `known_as`: the name a read position saved by the previous parser has for these
+// lines, when it is not the name they had before the rename.
+fn rename(
+    read: &Read,
+    winner: &str,
+    messages: &mut [ChatMessage],
+    previous: u8,
+    known_as: Option<&str>,
+) {
     for &index in &read.bubbles {
         let m = &mut messages[index];
-        let old_key = (previous != 0 && m.extra.get("previous_observations").is_none())
-            .then(|| crate::cursor::fingerprint::visual_sender(m.sender.as_bytes()));
+        let old = known_as.unwrap_or(&m.sender).to_owned();
         m.extra["sender_label_merged"] = json!(m.sender.chars().count());
         m.extra.as_object_mut().unwrap().remove("sender_alias");
         m.sender = winner.to_owned();
-        if let Some(key) = old_key {
-            let mut prior = m.record();
-            prior["sender_key"] = json!(key);
-            m.extra["previous_observations"] = json!([prior]);
+        if previous != 0 {
+            remember(m, &old);
         }
     }
+}
+
+fn remember(m: &mut ChatMessage, old: &str) {
+    if m.extra.get("previous_observations").is_none() {
+        let mut prior = m.record();
+        prior["sender_key"] = json!(crate::cursor::fingerprint::visual_sender(old.as_bytes()));
+        m.extra["previous_observations"] = json!([prior]);
+    }
+}
+
+// Entries are [signature, name] or [signature, name, former]: the name a read
+// position saved by parser v8 knows these pixels by, where v9 names them otherwise
+// (OCR's spelling an emoji reading replaced, or the unread identity v8 gave them).
+fn decode_entries(list: &[Value]) -> Vec<(Signature, String, Option<String>)> {
+    list.iter()
+        .filter_map(|v| {
+            Some((
+                Signature::decode(v[0].as_str()?)?,
+                v[1].as_str()?.to_owned(),
+                v[2].as_str().map(str::to_owned),
+            ))
+        })
+        .collect()
 }
 
 fn clusters(reads: &[Read]) -> Vec<Vec<&Read>> {
@@ -283,23 +313,16 @@ fn adopt(
     let Some(entries) = visual.as_array_mut() else {
         return false;
     };
-    let decode = |list: &[Value]| -> Vec<(Signature, String)> {
-        list.iter()
-            .filter_map(|v| {
-                Some((
-                    Signature::decode(v[0].as_str()?)?,
-                    v[1].as_str()?.to_owned(),
-                ))
-            })
-            .collect()
-    };
-    let readable = decode(named.as_array().map(Vec::as_slice).unwrap_or_default());
-    let saved = decode(entries);
+    let readable = decode_entries(named.as_array().map(Vec::as_slice).unwrap_or_default());
+    let saved = decode_entries(entries);
     // Some(None): no reference matches; None: the references disagree or only part
-    // of the cluster matches one, so leave the cluster as it is.
-    let lookup = |cluster: &[&Read], refs: &[(Signature, String)]| -> Option<Option<String>> {
+    // of the cluster matches one, so leave the cluster as it is. With the name comes
+    // the OCR spelling it replaced, if any.
+    type Found = Option<(String, Option<String>)>;
+    let lookup = |cluster: &[&Read], refs: &[(Signature, String, Option<String>)]| -> Option<Found> {
         let mut names = BTreeSet::new();
-        for (sig, name) in refs {
+        let mut spelling = None;
+        for (sig, name, spelled) in refs {
             let hits = cluster.iter().filter(|r| sig.matches(&r.signature)).count();
             if hits == 0 {
                 continue;
@@ -308,27 +331,34 @@ fn adopt(
                 return None;
             }
             names.insert(name.as_str());
+            spelling = spelling.or(spelled.as_deref());
         }
-        (names.len() <= 1).then(|| names.pop_first().map(str::to_owned))
+        (names.len() <= 1).then(|| {
+            names
+                .pop_first()
+                .map(|name| (name.to_owned(), spelling.map(str::to_owned)))
+        })
     };
     let mut additions = Vec::new();
     for cluster in clusters(unread) {
         let Some(read_name) = lookup(&cluster, &readable) else {
             continue;
         };
-        let winner = match read_name {
-            Some(name) => name,
+        let (winner, spelling) = match read_name {
+            Some(found) => found,
             None => match lookup(&cluster, &saved) {
                 None => continue,
-                Some(Some(name)) => name,
+                Some(Some((name, _))) => (name, None),
                 Some(None) => {
                     additions.push(json!([cluster[0].encoded, cluster[0].name]));
-                    cluster[0].name.clone()
+                    (cluster[0].name.clone(), None)
                 }
             },
         };
+        // Parser v8 gave these lines the spelling, not their unread identity.
+        let known_as = spelling.as_deref().filter(|_| previous == SPELLING_PARSER);
         for r in cluster.iter().filter(|r| r.name != winner) {
-            rename(r, &winner, messages, previous);
+            rename(r, &winner, messages, previous, known_as);
         }
     }
     if additions.is_empty() {
@@ -345,7 +375,9 @@ fn resolve(
     previous: u8,
     known: &Value,
     stored: &mut Value,
+    visual: &Value,
 ) -> bool {
+    use crate::cursor::reader_roles::{has_emoji, matches_emoji_read};
     let Some(entries) = stored.as_array_mut() else {
         return false;
     };
@@ -360,10 +392,18 @@ fn resolve(
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    // Parser v8 gave lines it could not read an unread identity; its read positions
+    // know a line read from v9 on by that identity.
+    let unread_names = if previous == SPELLING_PARSER {
+        decode_entries(visual.as_array().map(Vec::as_slice).unwrap_or_default())
+    } else {
+        Vec::new()
+    };
     let mut additions = Vec::new();
     let mut changed = false;
     'clusters: for cluster in clusters(reads) {
-        let mut saved = None;
+        let mut found: Option<String> = None;
+        let mut spelling: Option<String> = None;
         let mut matched = Vec::new();
         for (sig, index) in &references {
             let Some(name) = entries[*index][1].as_str() else {
@@ -373,25 +413,73 @@ fn resolve(
             if hits == 0 {
                 continue;
             }
-            if hits != cluster.len() || saved.is_some_and(|old| old != name) {
+            if hits != cluster.len() || found.as_deref().is_some_and(|old| old != name) {
                 continue 'clusters;
             }
             matched.push(*index);
-            saved = Some(name);
+            found = Some(name.to_owned());
+            spelling = spelling.or_else(|| entries[*index][2].as_str().map(str::to_owned));
         }
+        // OCR's spelling of an emoji ("1." for "🐽.") and the emoji read from the same
+        // pixels name one nickname: the reading replaces the spelling, saved or read,
+        // even where the spelling is a known sender.
+        let mut readings: BTreeSet<&str> = cluster
+            .iter()
+            .map(|r| r.name.as_str())
+            .chain(found.as_deref())
+            .filter(|&name| has_emoji(name))
+            .collect();
+        let reading = readings.pop_first().filter(|_| readings.is_empty());
+        let spelled = |name: &str| {
+            reading.is_some_and(|e| !has_emoji(name) && matches_emoji_read(name, e))
+        };
+        let upgrade = reading.filter(|_| found.as_deref().is_some_and(spelled));
+        if upgrade.is_some() {
+            spelling.clone_from(&found);
+        }
+        // Two known names on these pixels, spellings included: leave them as they are.
+        let known_here = cluster
+            .iter()
+            .map(|r| r.name.as_str())
+            .chain(found.as_deref())
+            .filter(|name| known.contains(name))
+            .collect::<BTreeSet<_>>();
+        if known_here.len() > 1 {
+            continue;
+        }
+        let saved = upgrade.or(found.as_deref()).map(str::to_owned);
         let mut known_names = cluster
             .iter()
             .map(|r| r.name.as_str())
-            .chain(saved)
+            .filter(|&name| !spelled(name))
+            .chain(saved.as_deref())
             .filter(|name| known.contains(name))
             .collect::<BTreeSet<_>>();
-        if known_names.len() > 1 {
-            continue;
-        }
         let correction = known_names
             .pop_first()
-            .filter(|name| saved.is_some_and(|old| old != *name));
-        let winner = if let Some(name) = correction.or(saved) {
+            .filter(|name| saved.as_deref().is_some_and(|old| old != *name))
+            .or(upgrade)
+            .map(str::to_owned);
+        // These lines' name in a read position parser v8 saved, where it differs from
+        // the one they had before this frame's renames.
+        let known_as = if previous != SPELLING_PARSER {
+            None
+        } else if spelling.is_some() {
+            spelling.clone()
+        } else if saved.is_none() {
+            let mut names = unread_names
+                .iter()
+                .filter(|(sig, _, _)| cluster.iter().all(|r| sig.matches(&r.signature)))
+                .map(|(_, name, _)| name.as_str())
+                .collect::<BTreeSet<_>>();
+            names
+                .pop_first()
+                .filter(|_| names.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let winner = if let Some(name) = correction.clone().or_else(|| saved.clone()) {
             name
         } else {
             let count = |r: &Read| cluster.iter().filter(|v| v.name == r.name).count();
@@ -399,6 +487,7 @@ fn resolve(
             let winner = cluster
                 .iter()
                 .copied()
+                .filter(|r| !spelled(r.name.as_str()))
                 .rev()
                 .max_by(|a, b| {
                     known
@@ -409,16 +498,33 @@ fn resolve(
                         .then_with(|| first(b).cmp(&first(a)))
                 })
                 .unwrap();
-            additions.push(json!([winner.encoded, winner.name]));
-            &winner.name
+            additions.push(match &known_as {
+                Some(former) => json!([winner.encoded, winner.name, former]),
+                None => json!([winner.encoded, winner.name]),
+            });
+            winner.name.clone()
         };
-        for r in cluster.iter().filter(|r| r.name != winner) {
-            rename(r, winner, messages, previous);
+        for r in &cluster {
+            if r.name != winner {
+                rename(r, &winner, messages, previous, known_as.as_deref());
+            } else if let Some(old) = known_as.as_deref().filter(|old| *old != winner) {
+                for &index in &r.bubbles {
+                    remember(&mut messages[index], old);
+                }
+            }
         }
         if let Some(name) = correction {
-            let name = json!(name);
             for index in matched {
-                entries[index][1] = name.clone();
+                let Some(entry) = entries[index].as_array_mut() else {
+                    continue;
+                };
+                entry[1] = json!(name);
+                if upgrade.is_some()
+                    && let Some(old) = &spelling
+                {
+                    entry.truncate(2);
+                    entry.push(json!(old));
+                }
             }
             changed = true;
         }

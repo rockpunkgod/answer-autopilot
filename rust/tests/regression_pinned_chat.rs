@@ -135,7 +135,7 @@ fn fs_read_061_v6_document_boundary_does_not_reopen_or_skip_a_file() {
             .is_none()
     );
     assert_eq!(boundary(&current), None);
-    assert_eq!(state::PARSER_VERSION, 8);
+    assert_eq!(state::PARSER_VERSION, 9);
 }
 
 #[test]
@@ -401,7 +401,7 @@ fn v4_cache_matched_strip_preserves_only_its_former_text_boundary() {
     use answer_autopilot::cursor::{read_anchor, state::PARSER_VERSION};
     use serde_json::json;
 
-    assert_eq!(PARSER_VERSION, 8);
+    assert_eq!(PARSER_VERSION, 9);
     let background = [245, 247, 250];
     let layout = Layout {
         chat: Rect {

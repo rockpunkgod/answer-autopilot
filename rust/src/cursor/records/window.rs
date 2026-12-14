@@ -484,6 +484,62 @@ mod tests {
         assert_eq!(page_shift(&stripes(0), &stripes(4), None).unwrap(), None);
     }
 
+    // AA-176: a forwarded record scrolled by a fraction of a pixel. Its photos
+    // landed one row off from its text and a photo's frame edge was anti-aliased
+    // anew, so no whole-pixel offset fitted every row and the record was not read.
+    #[test]
+    fn fs_read_160_record_page_scrolled_by_a_fraction_still_joins() {
+        let document = noise(160);
+        let page = |shot: &dyn Fn(u32) -> image::Rgb<u8>| {
+            RgbImage::from_fn(400, 400, |x, y| {
+                let image::Rgb(p) = shot(y);
+                let v = (u32::from(p[0]) / 2 + x / 50 * 7) as u8;
+                image::Rgb([v; 3])
+            })
+        };
+        // A blank band between messages, as at the bottom of a real screen.
+        let row = |y: u32| {
+            if (370..=420).contains(&y) {
+                image::Rgb([120; 3])
+            } else {
+                *document.get_pixel(0, y)
+            }
+        };
+        let first = page(&|y| row(y));
+        // Photos above row 150 moved 51 rows, text below it 52; row 250 is drawn
+        // half a row off.
+        let second = page(&|y| match y {
+            0..150 => row(y + 51),
+            250 => {
+                let (a, b) = (row(y + 52)[0], row(y + 53)[0]);
+                image::Rgb([((u16::from(a) + u16::from(b)) / 2) as u8; 3])
+            }
+            _ => row(y + 52),
+        });
+        assert_eq!(page_shift(&first, &second, None).unwrap(), Some(52));
+        // Without that row both 51 and 52 fit, each with the other part one row off:
+        // one alignment, taken where fewer rows are off.
+        let split = page(&|y| row(y + if y < 150 { 51 } else { 52 }));
+        assert_eq!(page_shift(&first, &split, None).unwrap(), Some(52));
+        // A whole-pixel scroll keeps its exact offset.
+        let exact = page(&|y| row(y + 40));
+        assert_eq!(page_shift(&first, &exact, None).unwrap(), Some(40));
+        assert_eq!(page_shift(&first, &first, None).unwrap(), Some(0));
+        // A page that did not move but was redrawn slightly is still where it was,
+        // so the end of the record is found.
+        let mut redrawn = first.clone();
+        for x in 0..400 {
+            let image::Rgb(p) = *redrawn.get_pixel(x, 200);
+            redrawn.put_pixel(x, 200, image::Rgb(p.map(|v| v.saturating_add(3))));
+        }
+        assert_eq!(page_shift(&first, &redrawn, None).unwrap(), Some(0));
+        // Separate alignments still cannot be joined.
+        let stripes = |start: u32| {
+            RgbImage::from_fn(400, 400, |_, y| image::Rgb([((y + start) % 20 * 10) as u8; 3]))
+        };
+        assert_eq!(page_shift(&stripes(0), &stripes(4), None).unwrap(), None);
+    }
+
     #[test]
     fn aa_045_failed_record_read_keeps_its_screenshots_locally() {
         let mut window = Replay {

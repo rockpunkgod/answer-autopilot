@@ -155,7 +155,7 @@ fn fs_read_051_label_identity_and_old_anchor() {
     );
     let old: Vec<_> = rows[..2].iter().rev().map(ChatMessage::record).collect();
     finish(&mut rows, 5, Some((&path, "练习组"))).unwrap();
-    assert_eq!(state::PARSER_VERSION, 8);
+    assert_eq!(state::PARSER_VERSION, 9);
     assert_eq!(
         rows.iter().map(|m| m.sender.as_str()).collect::<Vec<_>>(),
         ["乙", "乙", "丙"]
@@ -474,4 +474,145 @@ fn fs_read_155_unread_nickname_lines_keep_one_identity() {
         stored("sender_visuals").unwrap().as_array().unwrap().len(),
         2
     );
+}
+
+#[test]
+fn fs_read_159_emoji_reading_replaces_the_saved_spelling() {
+    use crate::cursor::fingerprint::visual_sender;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("synthetic.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let db = store.connection();
+    let group = Some((path.as_path(), "练习组"));
+    // The roster knows the student by OCR's spelling of an emoji nickname.
+    db.execute(
+        "INSERT INTO kv(key,value) VALUES('senders:练习组','[\"1.\"]')",
+        [],
+    )
+    .unwrap();
+    let saved = || ledger::kv(db, "sender_labels:练习组").unwrap().unwrap();
+    let key = |m: &ChatMessage| m.extra["previous_observations"][0]["sender_key"].clone();
+    let anchors = |visible: &[Value], old: &[Value], single: bool| {
+        read_anchor::anchor(
+            visible,
+            old,
+            "2026-01-01T12:00:00+09:00",
+            "",
+            single,
+            false,
+            &mut Default::default(),
+        )
+    };
+    // Parser v8 read both lines as "1." and saved that for these pixels.
+    let mut v8 = frame(&[("甲", "1.", 0.9), ("甲", "1.", 0.88)], 0., 1.);
+    finish(&mut v8, 0, group).unwrap();
+    assert!(v8.iter().all(|m| m.sender == "1."));
+    let pixels = saved()[0][0].clone();
+    let old: Vec<_> = v8.iter().rev().map(ChatMessage::record).collect();
+
+    // From v9 the emoji is read; one line still comes back as the spelling.
+    let mut v9 = frame(&[("甲", "1.", 0.9), ("甲", "1.", 0.88)], 0., 1.);
+    v9[0].sender = "🐽.".into();
+    finish(&mut v9, 8, group).unwrap();
+    assert!(v9.iter().all(|m| m.sender == "🐽."));
+    assert_eq!(saved(), json!([[pixels, "🐽.", "1."]]));
+    // A read position parser v8 saved still anchors on both lines.
+    let visible: Vec<_> = v9.iter().map(ChatMessage::record).collect();
+    let mut bare = visible[1].clone();
+    bare["extra"] = json!({});
+    assert_eq!(anchors(&[bare], &old[..1], true), None);
+    assert_eq!(anchors(&visible, &old, false), Some(1));
+
+    // Later screens in the same pass, read or unread, keep that evidence.
+    let mut later = frame(&[("甲", "1.", 0.9)], 0.18, 1.012);
+    later[0].sender = "🐽.".into();
+    finish(&mut later, 8, group).unwrap();
+    assert_eq!(later[0].sender, "🐽.");
+    assert_eq!(key(&later[0]), json!(visual_sender("1.".as_bytes())));
+    let mut unread = frame(&[("甲", "☁", 0.9)], 0.32, 1.04);
+    unread[0].sender = visual_sender(b"synthetic crop");
+    finish(&mut unread, 8, group).unwrap();
+    assert_eq!(unread[0].sender, "🐽.");
+    assert_eq!(key(&unread[0]), json!(visual_sender("1.".as_bytes())));
+    // Once the read position is saved by v9, the spelling is just renamed.
+    let mut current = frame(&[("甲", "1.", 0.9)], 0., 1.);
+    finish(&mut current, 0, group).unwrap();
+    assert_eq!(current[0].sender, "🐽.");
+    assert!(current[0].extra.get("previous_observations").is_none());
+    assert_eq!(saved(), json!([[pixels, "🐽.", "1."]]));
+
+    // Without a store, the reading still wins over its spelling in one screen.
+    let mut alone = frame(&[("甲", "1.", 0.99), ("甲", "1.", 0.9)], 0., 1.);
+    alone[1].sender = "🐽.".into();
+    finish(&mut alone, 0, None).unwrap();
+    assert!(alone.iter().all(|m| m.sender == "🐽."));
+
+    // Only OCR's spelling of this very emoji gives way: not another emoji reading,
+    // not a name the reading does not account for, not two readings at once.
+    for (first, second, kept) in [
+        ("🐷.", "🐽.", "🐷."),
+        ("12", "🐽.", "12"),
+        ("1.", "🐽.|🐷.", "1."),
+    ] {
+        let other = format!("隔壁组{first}");
+        let group = Some((path.as_path(), other.as_str()));
+        let mut seen = frame(&[("日", "1.", 0.9)], 0., 1.);
+        seen[0].sender = first.into();
+        finish(&mut seen, 0, group).unwrap();
+        let readings: Vec<&str> = second.split('|').collect();
+        let labels: Vec<_> = readings.iter().map(|_| ("日", "1.", 0.9)).collect();
+        let mut next = frame(&labels, 0., 1.);
+        for (m, reading) in next.iter_mut().zip(&readings) {
+            m.sender = (*reading).into();
+        }
+        finish(&mut next, 8, group).unwrap();
+        assert!(next.iter().all(|m| m.sender == kept), "{first} {second}");
+        let entries = ledger::kv(db, &format!("sender_labels:{other}")).unwrap().unwrap();
+        assert_eq!(entries[0][1], kept);
+        assert!(entries[0].get(2).is_none());
+    }
+
+    // A nickname parser v8 never read is known to its read positions by the
+    // unread identity it got then.
+    let third = Some((path.as_path(), "第三组"));
+    let mut blind = frame(&[("甲", "☁", 0.9)], 0., 1.);
+    blind[0].sender = visual_sender(b"first crop");
+    finish(&mut blind, 0, third).unwrap();
+    let mut read = frame(&[("甲", "1.", 0.9)], 0.18, 1.012);
+    read[0].sender = "🐽.".into();
+    finish(&mut read, 8, third).unwrap();
+    let unread_key = json!(visual_sender(visual_sender(b"first crop").as_bytes()));
+    assert_eq!(read[0].sender, "🐽.");
+    assert_eq!(key(&read[0]), unread_key);
+    // Later screens of the same pass, read or unread, keep that evidence too.
+    let mut again = frame(&[("甲", "1.", 0.9)], 0., 1.);
+    again[0].sender = "🐽.".into();
+    finish(&mut again, 8, third).unwrap();
+    assert_eq!(again[0].sender, "🐽.");
+    assert_eq!(key(&again[0]), unread_key);
+    let mut blind_again = frame(&[("甲", "☁", 0.9)], 0.32, 1.04);
+    blind_again[0].sender = visual_sender(b"another crop");
+    finish(&mut blind_again, 8, third).unwrap();
+    assert_eq!(blind_again[0].sender, "🐽.");
+    assert_eq!(key(&blind_again[0]), unread_key);
+
+    // A line on these pixels read as another known sender keeps the old rule:
+    // two known names, nothing changes.
+    db.execute(
+        "INSERT INTO kv(key,value) VALUES('senders:第四组','[\"1.\",\"乙\"]')",
+        [],
+    )
+    .unwrap();
+    let fourth = Some((path.as_path(), "第四组"));
+    let mut spelled = frame(&[("甲", "1.", 0.9)], 0., 1.);
+    finish(&mut spelled, 0, fourth).unwrap();
+    let mut both = frame(&[("甲", "1.", 0.9), ("甲", "乙", 0.9)], 0., 1.);
+    both[0].sender = "🐽.".into();
+    finish(&mut both, 0, fourth).unwrap();
+    assert_eq!(
+        both.iter().map(|m| m.sender.as_str()).collect::<Vec<_>>(),
+        ["🐽.", "乙"]
+    );
+    let entries = ledger::kv(db, "sender_labels:第四组").unwrap().unwrap();
+    assert_eq!(entries[0][1], "1.");
 }

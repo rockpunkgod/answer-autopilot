@@ -66,43 +66,92 @@ pub fn page_shift(
     {
         return Err(err("转发记录页面位移无法匹配"));
     }
-    let mut match_at = None;
+    let fits =
+        |offset: usize| expected.is_none_or(|e| (offset as f64 - e).abs() <= 2.0f64.max(e.abs() * 0.04));
+    // WeCom can scroll a record by a fraction of a pixel and then redraws photos
+    // and text slightly differently (photos one row off from the text, a frame
+    // edge anti-aliased anew). So a row may also match the old row above or below
+    // it, or the average of two neighbours, and the offsets beside a template
+    // match are tried too.
+    let mut seeds = std::collections::BTreeSet::new();
+    let mut candidates = std::collections::BTreeSet::new();
     for (offset, &score) in scores.iter().enumerate() {
-        if score > ((minimum - 10) * stride * 3) as f32
-            || expected.is_some_and(|e| (offset as f64 - e).abs() > 2.0f64.max(e.abs() * 0.04))
-        {
-            continue;
+        if score <= ((minimum - 10) * stride * 3) as f32 && fits(offset) {
+            seeds.insert(offset);
+            candidates.extend(
+                (offset.saturating_sub(1)..=(offset + 1).min(scores.len() - 1)).filter(|&o| fits(o)),
+            );
         }
+    }
+    let row = |k: usize| &a[k * stride..(k + 1) * stride];
+    let mut passing = vec![];
+    let mut exact_matches = vec![];
+    for offset in candidates {
         let old = &a[(offset + 5) * stride..(h - 5) * stride];
         let newer = &b[5 * stride..5 * stride + old.len()];
         let mut low = old[..stride].to_vec();
         let mut high = low.clone();
-        let mut total = 0u64;
-        let mut largest = 0u64;
-        for (r, s) in old.chunks_exact(stride).zip(newer.chunks_exact(stride)) {
-            let mut sum = 0u64;
+        for r in old.chunks_exact(stride) {
             for k in 0..stride {
                 low[k] = low[k].min(r[k]);
                 high[k] = high[k].max(r[k]);
-                sum += u64::from(r[k].abs_diff(s[k]));
             }
-            largest = largest.max(sum);
-            total += sum;
         }
         let distinctive = (0..w as usize)
             .filter(|x| (0..3).any(|i| high[3 * x + i] - low[3 * x + i] > 12))
             .take(4)
             .count()
             >= 4;
-        if distinctive && (total as f64) <= 0.45 * old.len() as f64 && largest <= 3 * stride as u64
-        {
-            if match_at.is_some() {
-                return Ok(None);
+        // Sums in half levels, so the average of two rows needs no rounding.
+        let (mut total, mut largest, mut moved) = (0u64, 0u64, 0usize);
+        let (mut exact_total, mut exact_largest) = (0u64, 0u64);
+        for (i, s) in newer.chunks_exact(stride).enumerate() {
+            let k = offset + 5 + i;
+            let blend = |lo: usize, hi: usize| -> u64 {
+                let (x, y) = (row(lo), row(hi));
+                (0..stride)
+                    .map(|j| (u64::from(x[j]) + u64::from(y[j])).abs_diff(2 * u64::from(s[j])))
+                    .sum()
+            };
+            let exact = blend(k, k);
+            let mut best = exact;
+            for (lo, hi) in [(k - 1, k - 1), (k + 1, k + 1), (k - 1, k), (k, k + 1)] {
+                if lo >= 5 && hi < h - 5 {
+                    best = best.min(blend(lo, hi));
+                }
             }
-            match_at = Some(offset as i32);
+            moved += usize::from(best < exact);
+            total += best;
+            largest = largest.max(best);
+            exact_total += exact;
+            exact_largest = exact_largest.max(exact);
+        }
+        let passes = |total: u64, largest: u64| {
+            distinctive && (total as f64) <= 0.9 * old.len() as f64 && largest <= 6 * stride as u64
+        };
+        if seeds.contains(&offset) && passes(exact_total, exact_largest) {
+            exact_matches.push(offset);
+        }
+        if passes(total, largest) {
+            passing.push((offset, moved, total));
         }
     }
-    Ok(match_at)
+    // Where every row fits one whole-pixel offset and only one does, keep it.
+    if let [only] = exact_matches[..] {
+        return Ok(Some(only as i32));
+    }
+    // One alignment, give or take a row: the run of neighbouring offsets that pass.
+    // Separate runs (repeated bands) cannot be joined.
+    let (Some(first), Some(last)) = (passing.first(), passing.last()) else {
+        return Ok(None);
+    };
+    if last.0 - first.0 > 2 || passing.len() != last.0 - first.0 + 1 {
+        return Ok(None);
+    }
+    Ok(passing
+        .iter()
+        .min_by_key(|(_, moved, total)| (*moved, *total))
+        .map(|(offset, _, _)| *offset as i32))
 }
 pub struct Page {
     pub offset: i32,

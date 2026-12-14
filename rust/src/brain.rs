@@ -211,15 +211,23 @@ pub fn resend_request(
         .trim_matches(['"', '“', '”'])
         .into())
 }
+/// The model that inventories essay photos: the setting, or the answer model when blank.
+pub fn inventory_model(values: &serde_json::Map<String, Value>) -> &str {
+    let named = |key: &str| values.get(key).and_then(Value::as_str).unwrap_or_default().trim();
+    Some(named("writing_inventory_model"))
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| named("answer_model"))
+}
 pub fn inventory(
     transport: &mut impl Transport,
+    model: &str,
     prompt: &str,
     content: &Value,
     tokens: u64,
 ) -> Result<Value, String> {
     let raw = transport.complete(
         Request {
-            model: "deepseek-reasoner",
+            model,
             json: true,
             timeout: 600,
             attempts: 1,
@@ -229,4 +237,35 @@ pub fn inventory(
         &system_user(prompt, content.clone()),
     )?;
     serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod inventory_model_tests {
+    use super::*;
+
+    struct Seen(Vec<String>);
+    impl Transport for Seen {
+        fn complete(&mut self, request: Request<'_>, _: &[Value]) -> Result<String, String> {
+            self.0.push(request.model.to_owned());
+            Ok("{}".into())
+        }
+    }
+
+    // AA-177: the essay inventory always called deepseek-reasoner, whatever the
+    // settings said. It now uses its own setting, or the answer model when blank.
+    #[test]
+    fn inventory_uses_the_configured_model() {
+        let defaults: serde_json::Map<String, Value> =
+            serde_json::from_str(include_str!("settings_defaults.json")).unwrap();
+        assert_eq!(inventory_model(&defaults), "deepseek-reasoner");
+        let mut values = serde_json::Map::new();
+        values.insert("writing_inventory_model".into(), json!(" 合成清点模型 "));
+        values.insert("answer_model".into(), json!("合成作答模型"));
+        assert_eq!(inventory_model(&values), "合成清点模型");
+        values.insert("writing_inventory_model".into(), json!(""));
+        assert_eq!(inventory_model(&values), "合成作答模型");
+        let mut seen = Seen(vec![]);
+        inventory(&mut seen, inventory_model(&values), "清点", &json!([]), 24000).unwrap();
+        assert_eq!(seen.0, ["合成作答模型"]);
+    }
 }

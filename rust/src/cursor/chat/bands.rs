@@ -108,14 +108,17 @@ fn recheck_wechat_name(
         .then(|| first.to_string())
 }
 
-// Symbol-only OCR guesses ("☁", "①") go through the original unread-name path.
-fn symbol_guess(name: &str) -> bool {
+fn punctuation(c: char) -> bool {
     static PUNCTUATION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[\p{P}\p{Z}\s]$").unwrap());
+    PUNCTUATION.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+// Symbol-only OCR guesses ("☁", "①") go through the original unread-name path.
+fn symbol_guess(name: &str) -> bool {
     // "①" is numeric to Rust; only letters (Han included) and decimal digits (ASCII or
     // full-width) are read text.
     let read = |c: char| c.is_alphabetic() || c.is_ascii_digit() || ('０'..='９').contains(&c);
-    let punctuation = |c: char| PUNCTUATION.is_match(c.encode_utf8(&mut [0; 4]));
     name.chars().any(|c| !(read(c) || punctuation(c))) && !name.chars().any(read)
 }
 
@@ -133,9 +136,12 @@ const LABEL_SPAN: f32 = 3.25;
 // green column near where "@" must start, with a blank gap before it that
 // separates it from the nickname.
 fn green_label_start(region: &RgbImage, background: [u8; 3]) -> Option<u32> {
+    label_near(region, background, estimated_label_start(region, label_green)?)
+}
+
+fn label_near(region: &RgbImage, background: [u8; 3], expected: u32) -> Option<u32> {
     let h = region.height();
     let green_column = |x: u32| (0..h).any(|y| label_green(region.get_pixel(x, y)));
-    let expected = estimated_label_start(region, label_green)?;
     let first = (expected.saturating_sub(3)..=(expected + 3).min(region.width() - 1))
         .find(|&x| green_column(x))?;
     let blank = |x: u32| (0..h).all(|y| super::contrast(region.get_pixel(x, y).0, background) < 18);
@@ -145,6 +151,18 @@ fn green_label_start(region: &RgbImage, background: [u8; 3]) -> Option<u32> {
             .count()
             >= 2)
         .then_some(first)
+}
+
+// For reading the nickname only. ClearType can draw the top and bottom rows of
+// "信" dark instead of green, so its green rows are two short of its height and
+// the label looks seven columns narrower: then measure it by all its strong ink.
+// The nickname's pixel signature and the blank-line check keep the green measure,
+// so the names saved for those pixels still match.
+fn label_start(region: &RgbImage, background: [u8; 3]) -> Option<u32> {
+    green_label_start(region, background).or_else(|| {
+        let strong = |p: &Rgb<u8>| label_green(p) || super::contrast(p.0, background) >= 40;
+        label_near(region, background, estimated_label_start(region, strong)?)
+    })
 }
 
 fn estimated_label_start(region: &RgbImage, ink: impl Fn(&Rgb<u8>) -> bool) -> Option<u32> {
@@ -181,11 +199,10 @@ fn wechat_label_x(
 }
 
 fn green_wechat_x(rows: &[Row], region: &RgbImage, bounds: Box4, background: [u8; 3]) -> Option<u32> {
-    let label_start =
-        label_row_x(rows, bounds).or_else(|| green_label_start(region, background))?;
+    let start = label_row_x(rows, bounds).or_else(|| label_start(region, background))?;
     region
         .enumerate_pixels()
-        .filter(|(x, _, p)| *x >= label_start && label_green(p))
+        .filter(|(x, _, p)| *x >= start && label_green(p))
         .map(|(x, _, _)| x)
         .min()
 }
@@ -376,15 +393,19 @@ fn line_sender<'t>(
             let strip = image::imageops::crop_imm(region, 0, 0, x - 2, region.height()).to_image();
             let candidates = emoji_names::candidates(&strip, background);
             if candidates.any() {
-                let single = name.chars().count() == 1 && name.chars().any(|c| {
+                let letter = |c: char| {
                     c.is_ascii_alphanumeric() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ' | '０'..='９')
-                });
+                };
+                let single = name.chars().count() == 1 && name.chars().any(letter);
+                // "1." for "🐽.": one guessed letter for the emoji, the rest punctuation.
+                let one_guess = name.chars().filter(|&c| letter(c)).count() == 1
+                    && name.chars().all(|c| letter(c) || punctuation(c));
                 let mixed = emoji_names::mixed(&strip, background, templates(), &mut |p| {
                     part_text(p, background, name_ocr)
                 }, Some(&candidates));
                 if let Some(mixed) = mixed {
                     use crate::cursor::reader_roles::{matches_emoji_read, mention_name};
-                    if (single || mention_name(&mixed) != mixed) && matches_emoji_read(&name, &mixed) {
+                    if (one_guess || mention_name(&mixed) != mixed) && matches_emoji_read(&name, &mixed) {
                         return mixed;
                     }
                 } else if single && candidates.single_symbol {
@@ -614,6 +635,84 @@ mod tests {
         assert!(crate::cursor::fingerprint::is_visual_sender(&first));
         assert!(crate::cursor::fingerprint::is_visual_sender(&second));
         assert_ne!(first, second);
+    }
+
+    // AA-174: a nickname of an emoji and a full stop, which OCR reads as "1.", beside
+    // a label whose top and bottom rows ClearType drew dark, not green. The label was
+    // placed seven columns too far right, so the emoji was never read. A synthetic
+    // snout and label on the real line's geometry.
+    #[test]
+    fn fs_read_158_emoji_and_full_stop_beside_a_dark_edged_label() {
+        let bg = [245, 247, 250];
+        let mut snout = image::RgbaImage::from_pixel(36, 36, image::Rgba([0, 0, 0, 0]));
+        for (x, y, p) in snout.enumerate_pixels_mut() {
+            let (dx, dy) = ((x as f32 - 17.5) / 16.0, (y as f32 - 17.5) / 13.0);
+            if dx * dx + dy * dy <= 1.0 {
+                *p = image::Rgba([232, 130, 150, 255]);
+            }
+            let nostril = |cx: f32| {
+                ((x as f32 - cx) / 3.0).powi(2) + ((y as f32 - 17.5) / 6.0).powi(2) <= 1.0
+            };
+            if nostril(11.0) || nostril(24.0) {
+                *p = image::Rgba([90, 30, 40, 255]);
+            }
+        }
+        let templates = [
+            emoji_names::Template::new("🐽".into(), snout.clone(), true).unwrap(),
+            emoji_names::Template::new("🌞".into(), symbol(), true).unwrap(),
+        ];
+        let line = |emoji: bool| {
+            let mut region = RgbImage::from_pixel(72, 15, Rgb(bg));
+            if emoji {
+                // Drawn as WeCom draws an emoji: scaled to the line's height.
+                let big = image::imageops::resize(&snout, 60, 60, image::imageops::FilterType::Triangle);
+                for (x, y) in (0..15).flat_map(|y| (0..15).map(move |x| (x, y))) {
+                    let mut acc = [0f32; 3];
+                    for (sx, sy) in (0..4).flat_map(|sy| (0..4).map(move |sx| (sx, sy))) {
+                        let p = big.get_pixel(x * 4 + sx, y * 4 + sy).0;
+                        let a = f32::from(p[3]) / 255.;
+                        for c in 0..3 {
+                            acc[c] += f32::from(p[c]) * a + f32::from(bg[c]) * (1. - a);
+                        }
+                    }
+                    region.put_pixel(1 + x, y, Rgb(acc.map(|v| (v / 16.).round() as u8)));
+                }
+            }
+            for (x, y) in [(17, 11), (18, 11), (17, 12), (18, 12)] {
+                region.put_pixel(x, y, Rgb([95, 100, 110]));
+            }
+            // "@微信" in green strokes; its outer columns and its top and bottom rows dark.
+            for x in 22..=70 {
+                for y in 1..=14 {
+                    let edge = x == 22 || x == 70 || y == 1 || y == 14;
+                    if edge {
+                        region.put_pixel(x, y, Rgb([60, 90, 70]));
+                    } else if y % 2 == 0 {
+                        region.put_pixel(x, y, Rgb([22, 160, 71]));
+                    }
+                }
+            }
+            region
+        };
+        let read = |region: &RgbImage, ocr: &str| {
+            let text = format!("{ocr}@微信");
+            let bounds = [0, 0, 71, 14];
+            line_sender(&text, &[(bounds, text.clone(), 0.88)], region, region, bounds, bg, false,
+                || &templates, &mut |_| None)
+        };
+        let named = line(true);
+        assert_eq!(label_start(&named, bg), Some(23));
+        // The pixel signature keeps its old split, so saved names still match.
+        assert_eq!(green_label_start(&named, bg), None);
+        // OCR guessed one letter for the emoji; the rest must still agree with OCR.
+        for ocr in ["1.", "I.", "1"] {
+            assert_eq!(read(&named, ocr), if ocr == "1" { "1" } else { "🐽." }, "{ocr}");
+        }
+        for ocr in ["12.", "1。", "A1."] {
+            assert_eq!(read(&named, ocr), ocr);
+        }
+        // Without an emoji the same line keeps OCR's reading.
+        assert_eq!(read(&line(false), "1."), "1.");
     }
 
     #[test]

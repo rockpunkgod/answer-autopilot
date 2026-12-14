@@ -332,6 +332,10 @@ impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
         let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         !visible.is_empty() && compact(&visible) == compact(body)
     }
+    fn draft_present(&self) -> Option<bool> {
+        let (_, rows) = self.draft_rows()?;
+        Some(rows.iter().any(|(_, text, _)| !text.trim().is_empty()))
+    }
     fn focus_draft_end(&mut self, body: &str) -> Result<bool> {
         let Some((area, rows)) = self.draft_rows() else { return Ok(false) };
         let Some(point) = draft_end(area, &rows, body) else { return Ok(false) };
