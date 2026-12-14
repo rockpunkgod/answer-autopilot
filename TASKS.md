@@ -807,7 +807,7 @@
 - **现象** 用户 2026-12-15 要求调用 DeepSeek 的地方不要写死。逐处核对后，只有作文原图清点（`brain::inventory`）固定用 `deepseek-reasoner`，不看任何设置。
 - **修复** 新增设置“作文清点模型”（`writing_inventory_model`，默认 `deepseek-reasoner`，现行行为不变；留空用作答模型），同步 `settings_defaults.json` 与工作台 `app.js`；模型设置由默认表统一读写，`config.rs`、`settings_view.rs` 无需逐项列出。
 - **未改，属有意的安全限制**：余额查询只在 API 地址为官方 DeepSeek 时调用官方余额接口；作文原图只发官方 DeepSeek（AGENTS.md 2.1）；显式代理只对官方主机开启。地址本身已由 `deepseek_base_url` 设置。
-- **验证** `brain::inventory_model_tests::inventory_uses_the_configured_model`：默认值为 `deepseek-reasoner`，设置优先，留空回落作答模型，清点请求用所选模型。L2_177
+- **验证** `brain::inventory_model_tests::inventory_uses_the_configured_model`：默认值为 `deepseek-reasoner`，设置优先，留空回落作答模型，清点请求用所选模型。2026-12-15 与 AA-174 至 AA-176 合并运行 `cargo aa verify --tier L2 --features native-ocr` 通过：主库单测 271 项通过、既有 1 项忽略，视觉单测 72 项、故障回归 271 项、目录覆盖 531 项通过，隐私门禁 0 发现。
 - **状态** 待验证。
 
 ### AA-176 转发的聊天记录翻页无法衔接，读不出
