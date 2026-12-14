@@ -85,6 +85,23 @@ impl reader_data::Material for NativeMaterial<'_> {
         }
     }
     fn unattributed(&mut self, index: usize, mid: i64) {
+        self.evidence_case(index, mid, "unattributed_sender");
+    }
+    fn unread_nickname(&mut self, index: usize, mid: i64) {
+        self.evidence_case(index, mid, "unread_nickname");
+    }
+    fn teacher_ack(&mut self, text: &str) -> Option<bool> {
+        if self.model.is_none() {
+            self.model = Ollama::new(self.st).ok()
+        }
+        self.model
+            .as_ref()
+            .and_then(|model| teacher_ack(model, text).ok())
+    }
+}
+impl NativeMaterial<'_> {
+    // Keep the frame that shows message `mid`, as a reader case of this kind.
+    fn evidence_case(&mut self, index: usize, mid: i64, kind: &str) {
         let row = &self.source[index];
         let Some((latest, older)) = &mut self.evidence else {
             return;
@@ -107,15 +124,7 @@ impl reader_data::Material for NativeMaterial<'_> {
             return;
         }
         let detail = json!({"view":[row.record()], "decision":{"message_id":mid}});
-        let _ = case.record(self.g, "unattributed_sender", &detail);
-    }
-    fn teacher_ack(&mut self, text: &str) -> Option<bool> {
-        if self.model.is_none() {
-            self.model = Ollama::new(self.st).ok()
-        }
-        self.model
-            .as_ref()
-            .and_then(|model| teacher_ack(model, text).ok())
+        let _ = case.record(self.g, kind, &detail);
     }
 }
 fn witness(m: &Bubble, r: &Value) -> bool {

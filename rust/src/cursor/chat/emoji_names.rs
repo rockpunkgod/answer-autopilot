@@ -923,6 +923,38 @@ mod tests {
     }
 
     #[test]
+    fn fs_read_156_bundled_emoji_drawn_by_the_font_is_read() {
+        // WeCom bundles the emoji (a shaded snout) but drew this nickname with the
+        // Windows emoji font (a flat one): a different picture of the same symbol.
+        let bundled = disc([214, 120, 140], [110, 40, 60], (11, 14));
+        let mut font = RgbaImage::from_pixel(36, 36, Rgba([0, 0, 0, 0]));
+        for (x, y, p) in font.enumerate_pixels_mut() {
+            let (dx, dy) = ((x as f32 - 17.5) / 16.0, (y as f32 - 17.5) / 13.0);
+            if dx * dx + dy * dy <= 1.0 {
+                *p = Rgba([250, 128, 128, 255]);
+            }
+            let nostril = |cx: f32| {
+                ((x as f32 - cx) / 3.0).powi(2) + ((y as f32 - 17.5) / 6.0).powi(2) <= 1.0
+            };
+            if nostril(11.0) || nostril(24.0) {
+                *p = Rgba([30, 30, 30, 255]);
+            }
+        }
+        let (mut templates, snow, _) = set();
+        templates.push(template("🐽", bundled.clone()));
+        let drawn = line(&[&font], 22, 0.25);
+        assert_eq!(read(&drawn, BG, &templates), None);
+        templates.push(Template::new("🐽".into(), font.clone(), false).unwrap());
+        for view in [drawn, line(&[&bundled], 22, 0.25), line(&[&font], 18, 0.0)] {
+            assert_eq!(read(&view, BG, &templates).as_deref(), Some("🐽"));
+        }
+        assert_eq!(
+            read(&line(&[&snow], 22, 0.0), BG, &templates).as_deref(),
+            Some("🌨\u{fe0f}")
+        );
+    }
+
+    #[test]
     fn aa_039_unknown_close_cut_or_missing_symbols_fall_back() {
         let (templates, snow, sun) = set();
         // Not in the set at all.

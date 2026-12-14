@@ -4738,6 +4738,26 @@
       "historical_ref": "AA-170 合成标签；第 762、763 单现场帧未留存，以本机保存帧的新旧逐帧比对作补充证据"
     },
     {
+      "case_id": "FS-READ-156",
+      "domain": "reading",
+      "title": "企业微信自带的表情若改用 Windows 表情字体绘制，昵称仍读成该表情；自带与字体两种画法都作模板",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::emoji_names::tests::fs_read_156_bundled_emoji_drawn_by_the_font_is_read",
+      "historical_ref": "AA-172 合成表情；sources::tests::fs_read_156_bundled_emoji_keep_a_font_template 在装有企业微信的本机核对实际模板集，未装时跳过"
+    },
+    {
+      "case_id": "FS-READ-157",
+      "domain": "reading",
+      "title": "读不出的昵称首次出现时按限额留帧供离线核对，同一身份后续消息和读出的名字不留",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_chat",
+      "test_name": "blank_nickname::fs_read_157_unread_nickname_keeps_its_first_frame",
+      "historical_ref": "AA-172 合成昵称行；第 762、763 单的🐽昵称行当时未留帧"
+    },
+    {
       "case_id": "FS-INFRA-079",
       "domain": "infrastructure",
       "title": "按下结束核对后其他终端已重新进入，抬起鼠标或空格不得结束新一轮核对",

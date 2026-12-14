@@ -1,6 +1,7 @@
 //! Emoji images on this machine, read only: the Apple-style set bundled in the
-//! installed WeCom (`WXWorkResources.dll`), and the Windows emoji font for
-//! code points WeCom does not bundle. Nothing is copied or written anywhere.
+//! installed WeCom (`WXWorkResources.dll`), and the Windows emoji font for every
+//! code point it has, since WeCom draws some nicknames with the font even when it
+//! bundles the emoji. Nothing is copied or written anywhere.
 use super::{Template, sequence_text};
 use image::RgbaImage;
 use regex::Regex;
@@ -21,8 +22,9 @@ pub(super) fn load() -> Vec<super::Template> {
         return vec![];
     };
     let bundled = out.len();
-    let skip: HashSet<String> = out.iter().map(|t| t.text.clone()).collect();
-    out.extend(font(&skip).unwrap_or_default());
+    // WeCom also draws some nicknames with the Windows emoji font, even for emoji it
+    // bundles (🐽 in AA-172), so every font glyph is a template of its own.
+    out.extend(font(&HashSet::new()).unwrap_or_default());
     eprintln!(
         "表情昵称：企业微信 {} 自带表情 {bundled} 个，Windows 表情字体 {} 个",
         registry("Version").unwrap_or_default(),
@@ -438,5 +440,22 @@ impl Drop for Painter {
             DeleteObject(self.bitmap);
             DeleteObject(self.font);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // FS-READ-156: an emoji WeCom bundles keeps the font's drawing as a template too.
+    #[test]
+    fn fs_read_156_bundled_emoji_keep_a_font_template() {
+        let all = load();
+        if !all.iter().any(|t| t.cell) {
+            return; // WeCom is not installed on this machine
+        }
+        let pig = sequence_text("1F43D").unwrap();
+        assert!(all.iter().any(|t| t.text == pig && t.cell));
+        assert!(all.iter().any(|t| t.text == pig && !t.cell));
     }
 }

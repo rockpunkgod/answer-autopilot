@@ -88,6 +88,7 @@ pub trait Material {
     fn save_thumb(&mut self, index: usize, id: i64);
     fn teacher_ack(&mut self, text: &str) -> Option<bool>;
     fn unattributed(&mut self, _index: usize, _mid: i64) {}
+    fn unread_nickname(&mut self, _index: usize, _mid: i64) {}
 }
 fn quote(m: &Value) -> Option<String> {
     let q = &m["extra"]["quote"];
@@ -298,6 +299,22 @@ pub fn ingest(
         };
         if picture {
             material.save_thumb(i, mid)
+        }
+        // The first message under a nickname the parser could not read keeps its
+        // frame, so the line can be read offline without anyone sending a picture.
+        if role == "student"
+            && super::fingerprint::is_visual_sender(&sender)
+            && db
+                .query_row(
+                    "SELECT 1 FROM messages WHERE group_name=? AND sender=? AND id<? LIMIT 1",
+                    params![g, sender, mid],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_none()
+            && super::cases::claim_shadow_report(db, g, epoch).unwrap_or(false)
+        {
+            material.unread_nickname(i, mid);
         }
         if role == "unattributed" {
             if super::cases::claim_shadow_report(db, g, epoch).unwrap_or(false) {

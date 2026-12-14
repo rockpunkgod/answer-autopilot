@@ -115,7 +115,7 @@ fn fixture(
 }
 
 #[derive(Default)]
-struct Evidence(Vec<(usize, i64)>);
+struct Evidence(Vec<(usize, i64)>, Vec<(usize, i64)>);
 impl reader_data::Material for Evidence {
     fn photo(&mut self, _: &Connection, _: usize) -> delivery::Result<(String, Option<String>)> {
         unreachable!()
@@ -126,6 +126,9 @@ impl reader_data::Material for Evidence {
     }
     fn unattributed(&mut self, index: usize, mid: i64) {
         self.0.push((index, mid));
+    }
+    fn unread_nickname(&mut self, index: usize, mid: i64) {
+        self.1.push((index, mid));
     }
 }
 
@@ -276,4 +279,46 @@ fn fs_read_052_blank_sender() {
         .unwrap(),
         4
     );
+}
+
+// FS-READ-157 (AA-172): the first message under a nickname the parser could not read
+// keeps its frame for offline reading; later ones and read names do not.
+#[test]
+fn fs_read_157_unread_nickname_keeps_its_first_frame() {
+    let visual = fixture(20, None, "@微信", "", true, false, 0);
+    let id = visual["sender"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("wx-visual-"));
+    let mut second = visual.clone();
+    second["text"] = json!("另外还有一个问题");
+    second["fingerprint"] = second["text"].clone();
+    let named = frame(16, None, "合成甲@微信", "");
+    assert_eq!(named["sender"], "合成甲");
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = Settings::load(home.path());
+    settings.values["local_intent_enabled"] = false.into();
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let mut evidence = Evidence::default();
+    let at = "2026-01-01T10:00:00+09:00";
+    reader_data::ingest(
+        store.connection_mut(),
+        &mut Default::default(),
+        &settings,
+        "合成群",
+        &[visual, second, named],
+        false,
+        at,
+        100.,
+        &mut evidence,
+        &mut Default::default(),
+    )
+    .unwrap();
+    assert!(evidence.0.is_empty());
+    assert_eq!(evidence.1.iter().map(|e| e.0).collect::<Vec<_>>(), [0]);
+    let first: i64 = store
+        .connection()
+        .query_row("SELECT min(id) FROM messages WHERE sender=?", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(evidence.1[0].1, first);
 }
