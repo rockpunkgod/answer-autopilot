@@ -210,9 +210,7 @@ fn finish(
     previous: u8,
     group: Option<(&std::path::Path, &str)>,
 ) -> Result<ParsedChat> {
-    // V6 already used the current sender labels.
-    let previous_labels = if previous == 6 { 0 } else { previous };
-    sender_labels::finish(&mut parsed.messages, previous_labels, group)?;
+    sender_labels::finish(&mut parsed.messages, previous, group)?;
     if matches!(previous, 1..=6) {
         for m in &mut parsed.messages {
             if !m.cut

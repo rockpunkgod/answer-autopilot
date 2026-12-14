@@ -168,21 +168,23 @@ pub(super) fn finish(
     previous: u8,
     group: Option<(&Path, &str)>,
 ) -> Result<()> {
-    let mut reads: Vec<Read> = Vec::new();
+    // Read nicknames and lines OCR could not read are resolved apart: an unread line
+    // can take a read name, never give one.
+    let (mut reads, mut unread): (Vec<Read>, Vec<Read>) = (Vec::new(), Vec::new());
     for (index, m) in messages.iter_mut().enumerate() {
         let Some(label) = m.extra.as_object_mut().and_then(|o| o.remove("_label")) else {
             continue;
         };
-        if m.side != "left"
-            || m.sender_cut
-            || m.sender.is_empty()
-            || is_visual_sender(&m.sender)
-            || is_blank_sender(&m.sender)
-        {
+        if m.side != "left" || m.sender_cut || m.sender.is_empty() || is_blank_sender(&m.sender) {
             continue;
         }
+        let list = if is_visual_sender(&m.sender) {
+            &mut unread
+        } else {
+            &mut reads
+        };
         let Some(y) = label[0].as_i64() else { continue };
-        if let Some(last) = reads.last_mut().filter(|r| r.y == y) {
+        if let Some(last) = list.last_mut().filter(|r| r.y == y) {
             last.bubbles.push(index);
             continue;
         }
@@ -190,7 +192,7 @@ pub(super) fn finish(
             continue;
         };
         if let Some(signature) = Signature::decode(encoded) {
-            reads.push(Read {
+            list.push(Read {
                 y,
                 score: label[1].as_f64().unwrap_or(0.),
                 name: m.sender.clone(),
@@ -200,25 +202,141 @@ pub(super) fn finish(
             });
         }
     }
-    if reads.is_empty() {
+    if reads.is_empty() && unread.is_empty() {
         return Ok(());
     }
+    // V6 and V7 already resolved read names; unread lines are resolved from V8.
+    let read_previous = if matches!(previous, 6 | 7) {
+        0
+    } else {
+        previous
+    };
     if let Some((path, group)) = group {
         // One short transaction after OCR of the title-checked frame. The first
         // boundary capture and a later intake see the same binding, even after restart.
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let key = format!("sender_labels:{group}");
+        let unread_key = format!("sender_visuals:{group}");
         let known = ledger::kv(&tx, &format!("senders:{group}"))?.unwrap_or_default();
         let mut stored = ledger::kv(&tx, &key)?.unwrap_or_else(|| json!([]));
-        if resolve(&reads, messages, previous, &known, &mut stored) {
+        if resolve(&reads, messages, read_previous, &known, &mut stored) {
             ledger::put(&tx, &key, &stored)?;
+        }
+        if !unread.is_empty() {
+            let mut visuals = ledger::kv(&tx, &unread_key)?.unwrap_or_else(|| json!([]));
+            if adopt(&unread, messages, previous, &stored, &mut visuals) {
+                ledger::put(&tx, &unread_key, &visuals)?;
+            }
         }
         tx.commit()?;
     } else {
-        resolve(&reads, messages, previous, &Value::Null, &mut json!([]));
+        let mut stored = json!([]);
+        resolve(&reads, messages, read_previous, &Value::Null, &mut stored);
+        adopt(&unread, messages, previous, &stored, &mut json!([]));
     }
     Ok(())
+}
+
+fn rename(read: &Read, winner: &str, messages: &mut [ChatMessage], previous: u8) {
+    for &index in &read.bubbles {
+        let m = &mut messages[index];
+        let old_key = (previous != 0 && m.extra.get("previous_observations").is_none())
+            .then(|| crate::cursor::fingerprint::visual_sender(m.sender.as_bytes()));
+        m.extra["sender_label_merged"] = json!(m.sender.chars().count());
+        m.extra.as_object_mut().unwrap().remove("sender_alias");
+        m.sender = winner.to_owned();
+        if let Some(key) = old_key {
+            let mut prior = m.record();
+            prior["sender_key"] = json!(key);
+            m.extra["previous_observations"] = json!([prior]);
+        }
+    }
+}
+
+fn clusters(reads: &[Read]) -> Vec<Vec<&Read>> {
+    let mut groups: Vec<Vec<&Read>> = Vec::new();
+    for read in reads {
+        if let Some(cluster) = groups
+            .iter_mut()
+            .find(|c| c.iter().all(|r| r.signature.matches(&read.signature)))
+        {
+            cluster.push(read);
+        } else {
+            groups.push(vec![read]);
+        }
+    }
+    groups
+}
+
+/// A nickname line OCR could not read gets a pixel identity, exact to the crop, so the
+/// same student could come back under several. Match the rendered nickname instead:
+/// first the name the group's read lines saved for it, else the unread identity first
+/// stored for it. An unread identity is never written to the read names' store.
+fn adopt(
+    unread: &[Read],
+    messages: &mut [ChatMessage],
+    previous: u8,
+    named: &Value,
+    visual: &mut Value,
+) -> bool {
+    let Some(entries) = visual.as_array_mut() else {
+        return false;
+    };
+    let decode = |list: &[Value]| -> Vec<(Signature, String)> {
+        list.iter()
+            .filter_map(|v| {
+                Some((
+                    Signature::decode(v[0].as_str()?)?,
+                    v[1].as_str()?.to_owned(),
+                ))
+            })
+            .collect()
+    };
+    let readable = decode(named.as_array().map(Vec::as_slice).unwrap_or_default());
+    let saved = decode(entries);
+    // Some(None): no reference matches; None: the references disagree or only part
+    // of the cluster matches one, so leave the cluster as it is.
+    let lookup = |cluster: &[&Read], refs: &[(Signature, String)]| -> Option<Option<String>> {
+        let mut names = BTreeSet::new();
+        for (sig, name) in refs {
+            let hits = cluster.iter().filter(|r| sig.matches(&r.signature)).count();
+            if hits == 0 {
+                continue;
+            }
+            if hits != cluster.len() {
+                return None;
+            }
+            names.insert(name.as_str());
+        }
+        (names.len() <= 1).then(|| names.pop_first().map(str::to_owned))
+    };
+    let mut additions = Vec::new();
+    for cluster in clusters(unread) {
+        let Some(read_name) = lookup(&cluster, &readable) else {
+            continue;
+        };
+        let winner = match read_name {
+            Some(name) => name,
+            None => match lookup(&cluster, &saved) {
+                None => continue,
+                Some(Some(name)) => name,
+                Some(None) => {
+                    additions.push(json!([cluster[0].encoded, cluster[0].name]));
+                    cluster[0].name.clone()
+                }
+            },
+        };
+        for r in cluster.iter().filter(|r| r.name != winner) {
+            rename(r, &winner, messages, previous);
+        }
+    }
+    if additions.is_empty() {
+        return false;
+    }
+    entries.extend(additions);
+    entries.drain(..entries.len().saturating_sub(CAP));
+    true
 }
 
 fn resolve(
@@ -242,20 +360,9 @@ fn resolve(
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let mut groups: Vec<Vec<&Read>> = Vec::new();
-    for read in reads {
-        if let Some(cluster) = groups
-            .iter_mut()
-            .find(|c| c.iter().all(|r| r.signature.matches(&read.signature)))
-        {
-            cluster.push(read);
-        } else {
-            groups.push(vec![read]);
-        }
-    }
     let mut additions = Vec::new();
     let mut changed = false;
-    'clusters: for cluster in groups {
+    'clusters: for cluster in clusters(reads) {
         let mut saved = None;
         let mut matched = Vec::new();
         for (sig, index) in &references {
@@ -306,19 +413,7 @@ fn resolve(
             &winner.name
         };
         for r in cluster.iter().filter(|r| r.name != winner) {
-            for &index in &r.bubbles {
-                let m = &mut messages[index];
-                let old_key = (previous != 0 && m.extra.get("previous_observations").is_none())
-                    .then(|| crate::cursor::fingerprint::visual_sender(m.sender.as_bytes()));
-                m.extra["sender_label_merged"] = json!(m.sender.chars().count());
-                m.extra.as_object_mut().unwrap().remove("sender_alias");
-                m.sender = winner.to_owned();
-                if let Some(key) = old_key {
-                    let mut prior = m.record();
-                    prior["sender_key"] = json!(key);
-                    m.extra["previous_observations"] = json!([prior]);
-                }
-            }
+            rename(r, winner, messages, previous);
         }
         if let Some(name) = correction {
             let name = json!(name);

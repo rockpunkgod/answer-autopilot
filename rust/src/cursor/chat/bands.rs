@@ -1238,12 +1238,9 @@ pub(super) fn read(
                 m.extra["_ack_dash"] = true.into();
             }
         }
-        if m.kind == "name"
-            && !m.cut
-            && !m.sender.is_empty()
-            && !crate::cursor::fingerprint::is_visual_sender(&m.sender)
-        {
-            // Use pixels here even when OCR omitted the badge on one of the rows.
+        if m.kind == "name" && !m.cut && !m.sender.is_empty() {
+            // Use pixels here even when OCR omitted the badge on one of the rows. An
+            // unread line keeps its pixel identity unless the nickname matches.
             let end = green_label_start(&region, layout.background).or_else(|| {
                 (0..region.width())
                     .find(|&x| (0..region.height()).any(|y| label_green(region.get_pixel(x, y))))

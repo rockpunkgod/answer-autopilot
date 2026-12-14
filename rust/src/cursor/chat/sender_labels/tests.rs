@@ -155,7 +155,7 @@ fn fs_read_051_label_identity_and_old_anchor() {
     );
     let old: Vec<_> = rows[..2].iter().rev().map(ChatMessage::record).collect();
     finish(&mut rows, 5, Some((&path, "练习组"))).unwrap();
-    assert_eq!(state::PARSER_VERSION, 7);
+    assert_eq!(state::PARSER_VERSION, 8);
     assert_eq!(
         rows.iter().map(|m| m.sender.as_str()).collect::<Vec<_>>(),
         ["乙", "乙", "丙"]
@@ -360,6 +360,118 @@ fn fs_read_051_similar_glyphs_and_ties() {
     finish(&mut rows, 0, None).unwrap();
     assert_eq!(rows[0].sender, "一");
     assert_eq!(rows[1].sender, "一");
-    assert_eq!(rows[2].sender, visual);
-    assert!(rows[2].extra.get("sender_label_merged").is_none());
+    // The unread line shows the same nickname, so it takes the read name (AA-170).
+    assert_eq!(rows[2].sender, "一");
+    assert_eq!(rows[2].extra["sender_label_merged"], visual.chars().count());
+}
+
+#[test]
+fn fs_read_155_unread_nickname_lines_keep_one_identity() {
+    use crate::cursor::fingerprint::{is_visual_sender, visual_sender};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("synthetic.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let db = store.connection();
+    let group = Some((path.as_path(), "练习组"));
+    let stored = |key: &str| ledger::kv(db, &format!("{key}:练习组")).unwrap();
+    // OCR missed both nickname lines and each crop gave its own pixel identity:
+    // one student's photo and question became two senders.
+    let unread = |rows: &mut Vec<ChatMessage>, seeds: &[&str]| {
+        for (m, seed) in rows.iter_mut().zip(seeds) {
+            m.sender = visual_sender(seed.as_bytes());
+        }
+    };
+    let mut rows = frame(&[("甲", "☁", 0.9), ("甲", "☁", 0.9)], 0., 1.);
+    assert_eq!(
+        rows.iter().map(|m| m.kind).collect::<Vec<_>>(),
+        ["image", "text"]
+    );
+    assert!(
+        rows.iter()
+            .all(|m| is_visual_sender(&m.sender) && m.extra.get("_label").is_some())
+    );
+    // The second crop came out a pixel different.
+    rows[1].sender = visual_sender(b"second crop");
+    let first = rows[0].sender.clone();
+    let old: Vec<_> = rows.iter().rev().map(ChatMessage::record).collect();
+    finish(&mut rows, 7, group).unwrap();
+    assert!(rows.iter().all(|m| m.sender == first));
+    assert!(rows[0].extra.get("sender_label_merged").is_none());
+    assert_eq!(rows[1].extra["sender_label_merged"], first.chars().count());
+    assert_eq!(
+        stored("sender_visuals").unwrap().as_array().unwrap().len(),
+        1
+    );
+    assert!(stored("sender_labels").is_none());
+    // A read position saved by parser v7 still anchors on the renamed bubble.
+    let visible: Vec<_> = rows.iter().map(ChatMessage::record).collect();
+    let mut without_legacy = visible[1].clone();
+    without_legacy["extra"] = json!({});
+    assert_eq!(
+        read_anchor::anchor(
+            &[without_legacy],
+            &old[..1],
+            "2026-01-01T12:00:00+09:00",
+            "",
+            true,
+            false,
+            &mut Default::default()
+        ),
+        None
+    );
+    assert_eq!(
+        read_anchor::anchor(
+            &visible,
+            &old,
+            "2026-01-01T12:00:00+09:00",
+            "",
+            false,
+            false,
+            &mut Default::default()
+        ),
+        Some(1)
+    );
+
+    // A later screen, shifted and scaled, keeps the stored identity.
+    let mut later = frame(&[("甲", "一", 0.9)], 0.18, 1.012);
+    unread(&mut later, &["third crop"]);
+    finish(&mut later, 0, group).unwrap();
+    assert_eq!(later[0].sender, first);
+    // A different nickname is someone else.
+    let mut other = frame(&[("日", "一", 0.9)], 0., 1.);
+    unread(&mut other, &["other crop"]);
+    finish(&mut other, 0, group).unwrap();
+    assert_eq!(other[0].sender, visual_sender(b"other crop"));
+    assert_eq!(
+        stored("sender_visuals").unwrap().as_array().unwrap().len(),
+        2
+    );
+
+    // Once a line with these pixels is read, unread lines take that name; the
+    // unread identity never names a read line and never enters its store.
+    let mut mixed = frame(&[("甲", "乙", 0.95), ("甲", "一", 0.9)], 0., 1.);
+    mixed[1].sender = visual_sender(b"fourth crop");
+    finish(&mut mixed, 0, group).unwrap();
+    assert!(mixed.iter().all(|m| m.sender == "乙"));
+    let labels = stored("sender_labels").unwrap();
+    assert!(!labels.to_string().contains("wx-visual-"));
+    let mut again = frame(&[("甲", "一", 0.9)], 0.32, 1.04);
+    unread(&mut again, &["fifth crop"]);
+    finish(&mut again, 0, group).unwrap();
+    assert_eq!(again[0].sender, "乙");
+    // Two read names on the same pixels: leave the unread line alone.
+    db.execute(
+        "UPDATE kv SET value=json_insert(value,'$[#]',json_array(json_extract(value,'$[0][0]'),'丙')) WHERE key='sender_labels:练习组'",
+        [],
+    )
+    .unwrap();
+    let mut split = frame(&[("甲", "一", 0.9)], 0., 1.);
+    unread(&mut split, &["sixth crop"]);
+    finish(&mut split, 0, group).unwrap();
+    assert_eq!(split[0].sender, visual_sender(b"sixth crop"));
+    assert!(is_visual_sender(&split[0].sender));
+    assert_eq!(
+        stored("sender_visuals").unwrap().as_array().unwrap().len(),
+        2
+    );
 }

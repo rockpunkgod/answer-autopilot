@@ -1987,7 +1987,7 @@
       "requires_feature": "native-ocr",
       "suite": "lib",
       "test_name": "cursor::chat::sender_labels::tests::fs_read_051_label_identity_and_old_anchor",
-      "historical_ref": "AA-088 合成标签、照片和文字；fs_read_051_similar_glyphs_and_ties 覆盖近形汉字、视觉身份和同分排序"
+      "historical_ref": "AA-088 合成标签、照片和文字；fs_read_051_similar_glyphs_and_ties 覆盖近形汉字、同分排序，以及读不出的同款昵称行沿用读出的名字（AA-170）"
     },
     {
       "case_id": "FS-READ-052",
@@ -4726,6 +4726,16 @@
       "suite": "lib",
       "test_name": "cursor::reader::history::tests::fs_read_154_stale_cursor_needs_a_real_overlap_for_an_incomplete_photo_batch",
       "historical_ref": "AA-162 首次或过期重同步也要确认跨屏重叠，保留独立的屏边残图证据"
+    },
+    {
+      "case_id": "FS-READ-155",
+      "domain": "reading",
+      "title": "读不出的昵称行按像素签名归同一学生：同屏两条不拆单，跨屏沿用，已读出的名字优先，旧读位仍可锚定",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::chat::sender_labels::tests::fs_read_155_unread_nickname_lines_keep_one_identity",
+      "historical_ref": "AA-170 合成标签；第 762、763 单现场帧未留存，以本机保存帧的新旧逐帧比对作补充证据"
     },
     {
       "case_id": "FS-INFRA-079",
