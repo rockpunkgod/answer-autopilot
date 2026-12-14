@@ -1,6 +1,7 @@
 //! Assign physical pen marks before editing any U2 item: a row losing a mark
 //! can simultaneously receive another row's correction.
 use super::*;
+pub(super) mod cloze;
 mod layout;
 #[cfg(test)]
 mod tests;
@@ -63,6 +64,10 @@ pub(super) fn eligible(v: &Value) -> bool {
 }
 
 fn verified(r: &Value) -> bool {
+    truthy(&r["cloze_margin_verified"]) || verified_elsewhere(r)
+}
+
+fn verified_elsewhere(r: &Value) -> bool {
     [
         "paired_mark_verified",
         "margin_letter_verified",

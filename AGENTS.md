@@ -45,7 +45,7 @@ Answer Autopilot 是在 Windows 企业微信桌面端无人值守运行的英语
    - 请学生重拍清晰图**唯一标准是人眼能否看清印刷字**（挡住/涂改/拍糊/漏拍），程序没认出但人眼能看清的必须改识别，不得推给学生；
    - 全天读群收题。自动处理只在作答时段内开始，时段外的新题等到开窗后再回“收到”、讲解；已开始的工单答完、发完。工作台手动重判、重生成照常执行。
 4. **全配置可前端化。** 新增设置项必须同步更新 `rust/src/settings_defaults.json`、`rust/src/config.rs`、`rust/src/settings_view.rs`（及必要路由 `rust/src/workbench_router.rs`）和 `helpdesk/autopilot/ui/app.js`。
-5. **外部课程仓库只读。** `E:\作业帮\.tools\ANSWER-acceptance-90d66fb` 只读不改；群交付规范见 `helpdesk/autopilot/answer_spec.md`。
+5. **外部课程仓库只读。** 默认课程快照 `E:\作业帮\.tools\ANSWER-acceptance-90d66fb-writing-798a1a65` 和回退目录 `E:\作业帮\.tools\ANSWER-acceptance-90d66fb` 均只读不改。群交付规范见 `helpdesk/autopilot/answer_spec.md`。
 6. **授权边界。** 未经用户明确授权，严禁执行 `git commit`、`git push`、正式发布、替换 GitHub Release、重启或修改正在运行的生产实例。
 
 ### 2.1 调度、核验与发送安全关键不变量

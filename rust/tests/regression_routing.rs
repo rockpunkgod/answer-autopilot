@@ -662,3 +662,58 @@ fn fs_ticket_062_reply_to_marking_prompt() {
         }
     }
 }
+
+/// AA-171, ticket 761: the first local pass sees only the words and the photo count. A plain
+/// "explain this passage" about a printed exercise page must not become an essay request,
+/// which would protect the photo from search and grading. Writing words, a writing heading,
+/// a handwritten page or an unread photo all keep the flag.
+#[test]
+fn fs_ticket_109_printed_exercise_page_withdraws_a_guessed_essay_flag() {
+    const PAGE: &str = "Researchers often ask whether a new tool helps people think.\n\
+        Most of them agree that practice matters more than talent.\n\
+        21. What does the underlined word \"knack\" in paragraph 2 mean?\n\
+        A. Habit.\nB. Result.\nC. Ability.\nD. Speed.\n\
+        22. Why does the author mention the study?\n\
+        A. To compare tools.\nB. To support a claim.\nC. To raise doubts.\nD. To give advice.";
+    const DRAFT: &str = "Last weekend I visited my grandparents in the countryside.\n\
+        We picked apples together and I learned how hard farmers work.\n\
+        I hope I can go there again next summer.";
+    let stub = Stub {
+        reading: json!({"writing": true}),
+        category: 1,
+        calls: Cell::new(0),
+    };
+    let ticket = |words: &str, page: &str| {
+        json!({"id":9,"parts":[
+            {"id":1,"kind":"text","role":"student","text":words},
+            {"id":2,"kind":"image","role":"student","text":page}]})
+    };
+    let read = |q: &Value, previous: &Value| {
+        local_intent::reading::read_request(q, &stub, previous, &Default::default(), None).unwrap()
+    };
+
+    let plain = read(&ticket("老师讲一下这篇", PAGE), &Value::Null);
+    assert_eq!(plain["writing"], false);
+    assert_eq!(plain["writing_withdrawn"], true);
+
+    // An unread photo keeps the guessed flag. Once the page text arrives, the cached
+    // reading is reused and the same deterministic check withdraws it.
+    let unread = read(&ticket("老师讲一下这篇", ""), &Value::Null);
+    assert_eq!(unread["writing"], true);
+    let reused = read(&ticket("老师讲一下这篇", PAGE), &unread);
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["writing"], false);
+    assert_eq!(reused["writing_withdrawn"], true);
+
+    let headed = format!("第二节 读后续写\n{PAGE}");
+    for (words, page) in [
+        ("老师这篇作文怎么写", PAGE),
+        ("老师帮我看看这些素材", PAGE),
+        ("老师讲一下这篇", DRAFT),
+        ("老师讲一下这篇", headed.as_str()),
+    ] {
+        let kept = read(&ticket(words, page), &Value::Null);
+        assert_eq!(kept["writing"], true, "{words}");
+        assert!(kept.get("writing_withdrawn").is_none(), "{words}");
+    }
+}

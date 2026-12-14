@@ -128,7 +128,7 @@ pub fn shape(mask: &GrayImage, b: BoxRect) -> Shape {
         Shape::Other
     }
 }
-fn crossing(mask: &GrayImage, h: i32) -> PhotoResult<Option<[i32; 2]>> {
+pub(super) fn crossing(mask: &GrayImage, h: i32) -> PhotoResult<Option<[i32; 2]>> {
     if mask.width() == 0 || mask.height() == 0 {
         return Ok(None);
     }

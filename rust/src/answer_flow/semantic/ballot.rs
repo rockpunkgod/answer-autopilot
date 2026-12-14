@@ -51,7 +51,11 @@ pub fn prepare(items: &Value, model: &str, rotate: bool) -> Result<Ballot> {
             labels[n][k] = v.clone().into();
             options[k] = opts[&v].clone();
         }
-        questions.push(json!({"id":n,"passage":id,"stem":it["stem"],"options":options}));
+        let mut q=json!({"id":n,"passage":id,"stem":it["stem"],"options":options});
+        if let Some(focus) = evidence::change_focus(it) {
+            q["check"] = focus.into();
+        }
+        questions.push(q);
     }
     let first = questions.first().ok_or("本次复核缺少题目")?;
     let bank = &first["options"];
@@ -84,8 +88,15 @@ pub fn prepare(items: &Value, model: &str, rotate: bool) -> Result<Ballot> {
         wire_json(&json!({"passages":indexed,"questions":questions}))
     };
     let rules = &RULES["semantic_review"];
-    let guide = &rules[if single { "GAP_GUIDE" } else { "GUIDE" }];
-    let schema = &rules[if single { "GAP_SCHEMA" } else { "SCHEMA" }];
+    let mut guide = rules[if single { "GAP_GUIDE" } else { "GUIDE" }].clone();
+    let mut schema = rules[if single { "GAP_SCHEMA" } else { "SCHEMA" }].clone();
+    if questions.iter().any(|q|q.get("check").is_some()) {
+        guide = format!("{}\n{}", s(rules, "GUIDE"), s(rules, "CLOZE_CHANGE")).into();
+        let item=&mut schema["properties"]["items"]["items"];
+        if let Some(props)=item["properties"].as_object_mut() && let Some(choice)=props.shift_remove("choice") {
+            props.insert("choice".to_owned(),choice);
+        }
+    }
     Ok(Ballot {
         request: json!({"model":model,"stream":false,"think":false,"format":schema,"options":{"temperature":0,"num_ctx":if single{4096}else{8192},"num_predict":if single{450}else{1500}},"messages":[{"role":"system","content":guide},{"role":"user","content":text}],"keep_alive":"60s"}),
         single,

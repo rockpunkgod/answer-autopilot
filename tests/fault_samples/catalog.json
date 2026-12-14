@@ -4830,6 +4830,15 @@
       "historical_ref": "AA-166，定点句法请求的原句复读和题号歧义"
     },
     {
+      "case_id": "FS-TICKET-109",
+      "domain": "ticket",
+      "title": "印刷题页配“讲一下这篇”不能凭首轮猜测判为作文，有写作词、写作标题、手写稿或未读图时保留",
+      "reproducible_offline": true,
+      "suite": "regression_routing",
+      "test_name": "fs_ticket_109_printed_exercise_page_withdraws_a_guessed_essay_flag",
+      "historical_ref": "AA-171，第 761 单阅读试卷被判成作文，跳过搜题与批改"
+    },
+    {
       "case_id": "FS-VISION-067",
       "domain": "vision_text",
       "title": "重复短语、缩写、残句及谓语分歧不得本机确认",
@@ -4984,6 +4993,91 @@
       "suite": "lib",
       "test_name": "worker::search_native::enrich::local_print::tests::fs_vision_078_never_copy_a_changed_number_from_a_different_line",
       "historical_ref": "AA-167，号码冲突不得把错号拼回题面"
+    },
+    {
+      "case_id": "FS-VERIFY-029",
+      "domain": "verification",
+      "title": "乱序段之外用正文和同卷连续选项行定位目标空，屏蔽邻空与批改信息",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "answer_flow::evidence::completion::spread::tests::fs_verify_029_recover_each_printed_blank_from_the_local_run",
+      "historical_ref": "AA-168，合成完形正文与分离选项表"
+    },
+    {
+      "case_id": "FS-VERIFY-030",
+      "domain": "verification",
+      "title": "拒绝异批、重复目标与互相矛盾的选项列，保留同一印刷题面的盲读",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "answer_flow::evidence::completion::spread::tests::fs_verify_030_reject_cross_paper_or_inconsistent_cells",
+      "historical_ref": "AA-168，合成完形正文与分离选项表"
+    },
+    {
+      "case_id": "FS-VERIFY-031",
+      "domain": "verification",
+      "title": "旧解析同样尊重篇目和批次边界，跨行短语不得拆成两个选项",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "answer_flow::evidence::completion::spread::tests::fs_verify_031_old_parser_and_damaged_labels_obey_paper_boundaries",
+      "historical_ref": "AA-168，合成完形正文与分离选项表"
+    },
+    {
+      "case_id": "FS-VERIFY-032",
+      "domain": "verification",
+      "title": "选项行不得进入空前空后提示，缺失字母键安全回退",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "answer_flow::evidence::completion::spread::tests::fs_verify_032_split_options_are_not_a_second_sentence",
+      "historical_ref": "AA-168，合成完形正文与分离选项表"
+    },
+    {
+      "case_id": "FS-VERIFY-033",
+      "domain": "verification",
+      "title": "状态变化题用原句和后文复核，换序回映并分别核对有无笔迹冲突的重写",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_033_cloze_change_blind_read_reorders_and_rewrites_only_the_dispute",
+      "historical_ref": "AA-168，合成完形正文与分离选项表"
+    },
+    {
+      "case_id": "FS-VISION-079",
+      "domain": "vision_text",
+      "title": "同一完形行的低照度红笔、被划原选分别复核，保护相邻订正",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::row_marks::cloze::tests::fs_vision_079_dim_margin_pair_attaches_to_one_damaged_cloze_row",
+      "historical_ref": "AA-168，合成暗光、明亮边栏和题号损坏表格"
+    },
+    {
+      "case_id": "FS-VISION-080",
+      "domain": "vision_text",
+      "title": "无交叉、读数分歧、重复题号与已有人工核实不可改判",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::row_marks::cloze::tests::fs_vision_080_ambiguous_or_unstruck_marks_are_not_corrections",
+      "historical_ref": "AA-168，合成暗光、明亮边栏和题号损坏表格"
+    },
+    {
+      "case_id": "FS-VISION-081",
+      "domain": "vision_text",
+      "title": "不缓存空白复读，尊重可见题号和核对版本，清除过期不确定标记",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::row_marks::cloze::tests::fs_vision_081_recheck_missing_rows_and_protect_explicit_numbers",
+      "historical_ref": "AA-168，合成暗光、明亮边栏和题号损坏表格"
+    },
+    {
+      "case_id": "FS-VISION-082",
+      "domain": "vision_text",
+      "title": "单凭铅笔交叉和旁侧红字不得认定订正",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::row_marks::cloze::tests::fs_vision_082_dark_cross_without_coloured_arms_does_not_assign_a_grade",
+      "historical_ref": "AA-168，合成暗光、明亮边栏和题号损坏表格"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

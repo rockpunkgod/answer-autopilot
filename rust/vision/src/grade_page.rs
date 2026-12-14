@@ -270,6 +270,10 @@ impl Grader<'_> {
                 (self.warn)(&format!("卷面笔迹复核未完成：{e}"));
             }
         }
+        match mark_geometry::cloze_margin(ocr, record, source) {
+            Ok(value) => changed |= value,
+            Err(e) => (self.warn)(&format!("完形选项行笔迹复核暂未完成，保留原记录：{e}")),
+        }
         match restore_desk(ocr, record, source, digest, self.verified) {
             Ok(value) => changed |= value,
             Err(e) => (self.warn)(&format!("纸外笔杆复核未完成：{e}")),

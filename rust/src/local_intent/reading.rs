@@ -11,6 +11,23 @@ static CONTRAST: LazyLock<Regex> = LazyLock::new(|| Regex::new("但是|不过|�
 static KNOWN: LazyLock<Regex> = LazyLock::new(|| Regex::new("懂|明白|理解|会了|不用讲").unwrap());
 static PASSAGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Da-d]\s*篇|[Pp]assage\s+[A-Da-d]\b").unwrap());
+static ESSAY_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"作文|写作|习作|应用文|续写|范文|素材|语料|好词|好句|词块|句型|批改|润色|评分|打分|我写的|自己写").unwrap()
+});
+/// The first pass sees only the student's words and the photo count, so it may
+/// read "讲一下这篇" as an essay (AA-171, ticket 761). Withdraw that flag only
+/// when the words never mention writing and every photo is a printed exercise
+/// page without a writing heading. An unread photo keeps the flag.
+fn printed_exercises_only(current: &[&Value], words: &str) -> bool {
+    let photos: Vec<_> = current.iter().filter(|p| p["kind"] == "image").collect();
+    !photos.is_empty()
+        && !ESSAY_WORDS.is_match(words)
+        && photos.iter().all(|p| {
+            let text = s(&p["text"]);
+            crate::worker::marking::objective_override(text)
+                && !crate::worker::reading::WRITING.is_match(text)
+        })
+}
 const FLAGS: [&str; 5] = [
     "find_wrong",
     "writing",
@@ -253,6 +270,13 @@ pub fn read_request(
             && !direct_question(words)
             && !corrects_own_words(words))
         .into();
+        if answer["writing"] == true
+            && !truthy(&answer["draft_language_review"])
+            && printed_exercises_only(&current, words)
+        {
+            answer["writing"] = false.into();
+            answer["writing_withdrawn"] = true.into();
+        }
         explain_stated(&mut answer, &keyed);
         return Ok(answer);
     }
@@ -383,6 +407,10 @@ pub fn read_request(
             result["ack_only"] = false.into();
         }
     }
+    let withdrawn = !draft && result["writing"] == true && printed_exercises_only(&current, words);
+    if withdrawn {
+        result["writing"] = false.into();
+    }
     let mut out = json!({"explain":explain,"skip":skip,"find_wrong":result["find_wrong"],"writing":result["writing"],
         "knows_result":result["knows_result"],"resend":!pending.is_empty()&&result["resend"]==true,
         "ack_only":result["ack_only"]==true&&!direct_question(words)&&!corrects_own_words(words),"asks_meaning":result["asks_meaning"],
@@ -391,6 +419,9 @@ pub fn read_request(
         "part_roles":roles,"candidates":candidates,"model":model.model(),"input_sha256":hash,"reused":false});
     if draft {
         out["draft_language_review"] = true.into();
+    }
+    if withdrawn {
+        out["writing_withdrawn"] = true.into();
     }
     if !scoped.is_empty() && PASSAGE.is_match(clause) {
         out["scoped_skip"] = json!({"numbers":scoped,"words":clause});

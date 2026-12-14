@@ -19,6 +19,7 @@ mod pixels;
 pub mod review;
 mod row_marks;
 pub(crate) use pixels::percentile;
+pub(crate) use row_marks::cloze::review_source as cloze_margin;
 pub use pixels::{Shape, shape};
 pub(crate) const CHECK_VERSION: u32 = 10;
 static OPTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]\s*\S").unwrap());

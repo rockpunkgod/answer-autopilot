@@ -20,6 +20,7 @@ pub(crate) fn original_text(path: &std::path::Path) -> Result<String> {
 use paper_ocr::{printed_line_order,reading_blocks};
 pub use reading::{same_stem,inference_paragraph,matches_visible_options,visual as visual_choices};
 pub use completion::{cloze_items,paired_options};
+pub(crate) use completion::{cloze_option_line,change_focus};
 pub use insertion::{gap_items,matched_sheet as matched_gap_sheet,printed as printed_gap_items,checked_gap_reasoning};
 mod grading;
 pub use grading::task_grading;
@@ -105,7 +106,8 @@ pub fn source_text(items:&Value)->String{
     let mut grouped:Vec<(String,Vec<String>)>=vec![];
     for n in number_keys(items){let i=&items[&n];let opts=i["options"].as_object().into_iter().flat_map(|o|o.iter()).map(|(k,v)|format!("{k}. {}",v.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" | ");
         let bank=i["options"].as_object().is_some_and(|o|o.len()==7&&"ABCDEFG".chars().all(|c|o.contains_key(&c.to_string())));let passage=s(i,"passage");let stem=s(i,"stem");
-        let (key,entry)=if bank&&passage.contains("____"){(format!("本卷共用选项 {opts}"),format!("{stem}\n{passage}"))}else{(passage.into(),format!("第{n}题 {stem}\n{opts}"))};
+        let (key,mut entry)=if bank&&passage.contains("____"){(format!("本卷共用选项 {opts}"),format!("{stem}\n{passage}"))}else{(passage.into(),format!("第{n}题 {stem}\n{opts}"))};
+        if let Some(focus)=change_focus(i){entry.push_str(&format!("\n定位提示：{focus}"))}
         if let Some((_,v))=grouped.iter_mut().find(|(k,_)|k==&key){v.push(entry)}else{grouped.push((key,vec![entry]))}
     }
     let mut result=vec![];let mut budget=14000i64;

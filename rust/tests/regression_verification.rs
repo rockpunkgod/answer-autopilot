@@ -424,6 +424,91 @@ fn fs_verify_002_verdict_majority_settles_in_two_votes_and_rewrites_answer() {
 }
 
 #[test]
+fn fs_verify_033_cloze_change_blind_read_reorders_and_rewrites_only_the_dispute() {
+    use answer_autopilot::{
+        answer_flow::{evidence, semantic},
+        local_intent::LocalModel,
+    };
+    use std::{cell::Cell, time::Duration};
+    struct Blind(Cell<usize>);
+    impl LocalModel for Blind {
+        fn model(&self) -> &str {
+            "synthetic-cloze-change"
+        }
+        fn chat(
+            &self,
+            body: &Value,
+            _: Option<Duration>,
+            _: Option<Duration>,
+        ) -> Result<Value, String> {
+            let prompt = body["messages"][1]["content"].as_str().unwrap();
+            for secret in [
+                "previous_guess",
+                "model_answer",
+                "marked_answer",
+                "reference_answer",
+                "outside_text",
+            ] {
+                assert!(!prompt.contains(secret));
+            }
+            let data: Value = serde_json::from_str(prompt).unwrap();
+            let row = &data["questions"][0];
+            let focus = row["check"].as_str().unwrap();
+            assert!(focus.contains("变化前") && focus.contains("silence returned"));
+            let letter = if self.0.get() == 0 { "D" } else { "C" };
+            assert_eq!(row["options"][letter], "quiet");
+            self.0.set(self.0.get() + 1);
+            let answer = json!({"items":[{"id":"12","choice":letter,"line":3,"quote":"the earlier silence returned to the valley","reason":"后来恢复宁静，表明之前安静。"}]});
+            Ok(json!({"done":true,"message":{"content":answer.to_string()}}))
+        }
+    }
+    with_review(|ctx| {
+        let mut q = json!({"image_catalog":[
+          {"id":8,"question_id":6,"image_number":1,"text":"We ___11___ the hill just as the ____12____ valley became noisy. A bus sped past us. At last the earlier silence returned to the valley and the birds 13 again."},
+          {"id":9,"question_id":6,"image_number":2,"text":"11. A. left B. saw C. crossed D. climbed\n12.. narrow B. busy C. wide . quiet\n13. A. sang B. played C. heard D. spoke"},
+          {"id":10,"question_id":19,"image_number":3,"text":"outside_text"}],
+           "answer":"model_answer","summary":"previous_guess","search_result":{"answer":"reference_answer"}});
+        let mut t = json!({"type":"完形填空","targets":"12","images":[1,2]});
+        let source = evidence::material_items(&q, &t, &["12".into()].into()).unwrap();
+        assert_eq!(source["12"]["options"]["D"], "quiet");
+        assert!(evidence::source_text(&source).contains("变化前"));
+        t["_semantic_items"] = source;
+        let local = Blind(Cell::new(0));
+        let result = semantic::check(&local, ctx.cfg, &q, &mut t, "12 B busy").unwrap();
+        assert_eq!(local.0.get(), 2);
+        assert_eq!(result.disputes["12"]["letter"], "D");
+        assert_eq!(result.disputes["12"]["confirmed"], true);
+        assert!(result.unchecked.is_empty());
+        let vote = json!({"12":["D","后来恢复宁静，说明此前很安静。","the earlier silence returned to the valley"]});
+        for marked in [false, true] {
+            if marked {
+                q["grading"] = json!({"images":[{"message_id":9,"image":2,"status":"GRADED","materials":[{"type":"完形填空","items":[{"number":"12","mark":"错","student":"C","correction":"D","cloze_margin_verified":true,"evidence":"marked_answer"}]}]}]});
+                assert_eq!(verdict::corrections(&q, &t, false)["12"], "D");
+            }
+            let mut service = MockModels::new(
+                vec![Ok(vote.clone()), Ok(vote.clone())],
+                vec![Ok("第12题原本安静，选 D quiet。\n【汇总】12 D quiet".into())],
+            );
+            let changed = verdict::check(
+                ctx,
+                &mut service,
+                &q,
+                &mut t,
+                "第12题选 B。",
+                "12 B busy",
+                &result.disputes,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(changed.ends_with("【汇总】12 D quiet"));
+            assert_eq!(service.verdict_calls, if marked { 2 } else { 1 });
+            assert_eq!(service.answer_calls, 1);
+            assert_eq!(service.last_fixed["12"][0], "D");
+        }
+    });
+}
+
+#[test]
 fn fs_verify_003_split_verdict_and_failed_rewrite_preserve_original_with_warn() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("autopilot.db")).unwrap();

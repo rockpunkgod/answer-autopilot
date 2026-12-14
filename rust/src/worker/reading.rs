@@ -8,7 +8,7 @@ use regex::Regex;
 use std::{collections::BTreeSet, sync::LazyLock};
 static RESEND: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("清楚|清晰|看得清|重拍|重发|补发|再发|补全|这张|完整").unwrap());
-pub(super) static WRITING: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static WRITING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)作文|写作|应用文|续写|批改.{0,3}(信|文章)|Para(?:graph)?\s*[12]\s*[:：]|Dear\b[\s\S]*\bYours\b").unwrap()
 });
 fn merge(store: &mut Store, row: &Value, earlier: i64, time: f64) -> WorkResult<bool> {

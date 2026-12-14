@@ -83,7 +83,7 @@ fn table_rows(readings: &[Row]) -> Vec<TableRow> {
 pub(super) struct Line {
     pub number: i32,
     pub kind: Kind,
-    rect: BoxRect,
+    pub(super) rect: BoxRect,
     first_option_x: Option<i32>,
 }
 

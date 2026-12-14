@@ -274,7 +274,7 @@ fn grammar_blanks(rows: &[Row]) -> BTreeMap<u32, (i32, i32, i32)> {
     best
 }
 
-fn isolated(mask: &GrayImage, e: BoxRect, pads: [u32; 2]) -> [RgbImage; 2] {
+pub(super) fn isolated(mask: &GrayImage, e: BoxRect, pads: [u32; 2]) -> [RgbImage; 2] {
     let tile = pixels::tile(mask, e);
     pads.map(|pad| {
         let mut im = RgbImage::from_pixel(

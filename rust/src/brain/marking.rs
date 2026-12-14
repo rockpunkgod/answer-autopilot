@@ -39,6 +39,9 @@ pub fn blank_map(q:&Value,t:&Value,kind:&str)->String{
             for i in items(&m["items"]){
                 let n=spelling(&i["number"]);let before=s(&i["before"]);let after=s(&i["after"]);let hint=s(&i["hint"]);
                 let requested=n.parse::<u32>().is_ok_and(|number|wanted.contains(&number));
+                // Some readers split an option row into "before" and "after".
+                // The printed-row reader checks its labels. It is never a sentence.
+                if kind=="完形填空" && crate::answer_flow::evidence::cloze_option_line(before,after){continue}
                 let extended=(kind=="完形填空"&&requested).then(||raws.first().and_then(|page|super::cloze_context::continuation(&n,before,after,page))).flatten();
                 let corrected_options=truthy(&i["options"])&&i["mark"]=="错";
                 if corrected_options{
