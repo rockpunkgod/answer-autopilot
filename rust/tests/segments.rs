@@ -54,8 +54,10 @@ fn first_message_drops_the_address_the_model_already_wrote() {
         ("＠学生甲，这篇想拿高分。", "＠学生甲 这篇想拿高分。"),
         ("＠学生甲：先看骨架。", "＠学生甲 先看骨架。"),
         ("＠学生甲，", "＠学生甲 ＠学生甲，"),
-        // Not an address: other names, the name inside the sentence, a bare mention.
-        ("学生乙，这篇想拿高分。", "＠学生甲 学生乙，这篇想拿高分。"),
+        // AA-173: a name made up from the nickname is not theirs to use.
+        ("学生乙，这篇想拿高分。", "＠学生甲 这篇想拿高分。"),
+        // Not an address: an unrelated word, the name inside the sentence, a bare mention.
+        ("合成词，这篇想拿高分。", "＠学生甲 合成词，这篇想拿高分。"),
         ("＠学生甲乙 你好。", "＠学生甲 ＠学生甲乙 你好。"),
         ("这篇学生甲，写得不错。", "＠学生甲 这篇学生甲，写得不错。"),
         ("学生甲说得对。", "＠学生甲 学生甲说得对。"),

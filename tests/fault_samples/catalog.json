@@ -4869,6 +4869,15 @@
       "historical_ref": "AA-171，第 761 单阅读试卷被判成作文，跳过搜题与批改"
     },
     {
+      "case_id": "FS-TICKET-110",
+      "domain": "ticket",
+      "title": "首条讲解在＠昵称后不再用卷面姓名或由昵称自拟的名字称呼学生，只留“同学”",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_110_first_message_uses_no_other_name",
+      "historical_ref": "AA-173 合成名字；对应第 681、691、765（卷面姓名）与 767（自拟名字）"
+    },
+    {
       "case_id": "FS-VISION-067",
       "domain": "vision_text",
       "title": "重复短语、缩写、残句及谓语分歧不得本机确认",

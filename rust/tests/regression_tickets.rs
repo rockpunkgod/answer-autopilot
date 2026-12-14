@@ -3003,6 +3003,49 @@ fn fs_ticket_038_method_question_is_answered_from_the_module_that_defines_the_me
 }
 
 #[test]
+fn fs_ticket_110_first_message_uses_no_other_name() {
+    use answer_autopilot::segments::freeze_messages;
+    // AA-173, tickets 681, 691 and 767: after "＠nickname " the answer model greeted the
+    // student by the real name on the paper ("<name>同学，") or by a name it made up from
+    // the nickname ("乙丙，" for 丙丙). Only "同学" and the nickname may address them.
+    let one = |text: &str, prefix: &str| {
+        freeze_messages(&[(false, text.to_owned())], prefix, 500).unwrap()[0].clone()
+    };
+    assert_eq!(
+        one("合成名同学，这篇应用文先看格式。", "＠学生丙 "),
+        "＠学生丙 同学，这篇应用文先看格式。"
+    );
+    assert_eq!(
+        one("乙丙，这篇我先给结论，约13分。", "＠丙丙 "),
+        "＠丙丙 这篇我先给结论，约13分。"
+    );
+    // A pixel identity has no nickname to keep; a copied name still goes.
+    assert_eq!(one("合成名同学，先看第一段。", ""), "同学，先看第一段。");
+    // Unchanged: the nickname itself, ordinary openings, and single-character nicknames.
+    assert_eq!(
+        one("学生丙同学，这篇七选五先扫选项。", "＠学生丙 "),
+        "＠学生丙 同学，这篇七选五先扫选项。"
+    );
+    for (text, prefix) in [
+        ("你说得对，这里该选B。", "＠丙丙 "),
+        ("说得对，这里该选B。", "＠说说 "),
+        ("高考，这类题先找主语。", "＠高 "),
+        ("同学，这篇先看结构。", "＠丙丙 "),
+    ] {
+        assert_eq!(one(text, prefix), format!("{prefix}{text}"));
+    }
+    // A model essay that opens with a name keeps it.
+    let essay = [(
+        true,
+        "合成名同学，你好！\nI am writing to ask...".to_owned(),
+    )];
+    assert_eq!(
+        freeze_messages(&essay, "＠丙丙 ", 500).unwrap()[0],
+        "＠丙丙 合成名同学，你好！\nI am writing to ask..."
+    );
+}
+
+#[test]
 fn fs_ticket_039_first_message_does_not_repeat_the_student_address() {
     use answer_autopilot::segments::freeze_messages;
     // AA-065, ticket 550: the answer model opened with "＠Name " itself, and the reply prefix

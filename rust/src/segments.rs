@@ -321,7 +321,12 @@ fn without_own_address<'a>(block: &'a str, prefix: &str) -> &'a str {
         .strip_prefix(['@', '＠'])
         .filter(|s| !s.is_empty())
     else {
-        return block;
+        let text = without_other_name(trim(block), "");
+        return if text.len() == trim(block).len() {
+            block
+        } else {
+            text
+        };
     };
     let short = name.chars().count() == 1
         || name
@@ -368,11 +373,41 @@ fn without_own_address<'a>(block: &'a str, prefix: &str) -> &'a str {
             text = after.trim_start_matches(whitespace);
         }
     }
+    let text = without_other_name(text, name);
     if text.len() == original.len() {
         block
     } else {
         text
     }
+}
+
+/// Any other name at the start is not the student's to use (AA-173): the model copied
+/// the real name from the paper ("某某同学，…") or made one up from the nickname ("乙丙，…"
+/// for 丙丙). Keep "同学" and drop the name; a bare made-up name goes with its comma.
+fn without_other_name<'a>(text: &'a str, name: &str) -> &'a str {
+    static CLASSMATE: LazyLock<Regex> =
+        LazyLock::new(|| compile(r"^([\p{Han}A-Za-z·]{1,6}?)同学[，,：:！!？?。\s]"));
+    static BARE: LazyLock<Regex> = LazyLock::new(|| compile(r"^(\p{Han}{2,3})[，,][ \t]*"));
+    // Words that begin ordinary sentences ("你说得对，", "可以，") rather than names.
+    const PLAIN: &str = "的了是在有不没这那你我他她它们题选对错可会能要就都也还很吧呢吗啊和与或及但先再说看讲篇段句词空第每";
+    if let Some(c) = CLASSMATE.captures(text)
+        && &c[1] != name
+    {
+        return &text[c.get(1).unwrap().end()..];
+    }
+    if name.chars().count() >= 2
+        && let Some(c) = BARE.captures(text)
+        && &c[1] != name
+        && !c[1].contains("同学")
+        && c[1].chars().any(|ch| name.contains(ch))
+        && !c[1].chars().any(|ch| PLAIN.contains(ch))
+    {
+        let rest = &text[c.get(0).unwrap().end()..];
+        if rest.chars().any(char::is_alphanumeric) {
+            return rest;
+        }
+    }
+    text
 }
 
 pub fn freeze_messages(
