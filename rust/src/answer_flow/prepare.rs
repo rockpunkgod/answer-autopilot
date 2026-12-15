@@ -56,10 +56,16 @@ pub fn bind(ctx:&Review<'_>,q:&mut Value)->Result<Plan>{
         missing=binding::missing_draft_request(list(&context["writing_units"]),&writing::words(q));
     }
     if tasks.is_empty()&&!missing.is_empty(){
-        let Some(task)=typed_essay_for_passage(db,row,q,&context)? else{return Ok(Plan::Reply(missing))};
+        let (task,note)=match typed_essay_for_passage(db,row,q,&context)?{
+            Some(task)=>(task,"补发的原题已配上该生先前发来的文字习作，按原题批改"),
+            None=>match own_work_on_page(row,q,&context){
+                Some(task)=>(task,"学生请改写在这页上的内容，按整页辨认学生手写部分批改，不再请学生补发"),
+                None=>return Ok(Plan::Reply(missing)),
+            },
+        };
         tasks=vec![task];missing.clear();
         if !stored(db,row,"UPDATE questions SET plan=? WHERE id=? AND status='ANSWERING' AND updated_at IS ?",params![json!(tasks).to_string(),id,revision])?{return Ok(Plan::Changed)}
-        ctx.event("INFO","补发的原题已配上该生先前发来的文字习作，按原题批改")?;
+        ctx.event("INFO",note)?;
     }
     if tasks.len()<=1&&!tasks.iter().any(|t|truthy(&t["unit"])){
         let mut t=tasks.pop().unwrap_or_else(||json!({"type":kind,"targets":targets,"images":[],"focus":""}));t["type"]=kind.as_str().into();tasks=vec![t];
@@ -131,6 +137,27 @@ fn typed_text(q:&Value,b:&Value)->Option<String>{
     let to=b["span"][1].as_u64().map_or(usize::MAX,|v|v as usize);
     Some(s(part,"text").chars().skip(from).take(to.saturating_sub(from)).collect())
 }
+/// Only a question page was found, but the student asks to correct what they wrote on it
+/// (ticket 805: "给我改一下句子" with a worksheet carrying their handwritten sentences, which the
+/// inventory did not count as an essay). Review the page itself instead of asking for the
+/// writing again (AA-179).
+fn own_work_on_page(row:&Value,q:&Value,context:&Value)->Option<Value>{
+    if !writing::draft_review_requested(&writing::words(q)){return None}
+    let id=row["id"].as_i64();
+    let units=list(&context["writing_units"]).iter().filter(|u|u["origin"].as_i64()==id).collect::<Vec<_>>();
+    let [unit]=units.as_slice() else{return None};
+    if truthy(&unit["source_draft"])||!truthy(&unit["source_prompt"]){return None}
+    let photos=writing::current_photos(q);
+    if photos.is_empty(){return None}
+    let mut sources=photos.iter().filter_map(|p|Some(json!({"role":"material","id":p["id"].as_i64()?,"span":[0,s(p,"text").chars().count()]}))).collect::<Vec<_>>();
+    for p in writing::request_parts(q).into_iter().filter(|p|p["kind"]=="text"){
+        sources.push(json!({"role":"request","id":p["id"],"span":[0,s(p,"text").chars().count()]}));
+    }
+    let images=list(&unit["prompt"]).iter().filter_map(|r|r[0].as_i64()).collect::<Vec<_>>();
+    Some(json!({"type":s(unit,"kind"),"material":unit["label"],"targets":"全部","images":images,
+        "focus":"学生请老师改自己写在这页上的内容。先分清印刷题面和学生手写的部分，只批改学生手写的句子或段落，逐句指出问题并给出改法；印刷的题干、提示词和例句不当作学生写的。看不清或找不到学生手写时，说明是哪几处。",
+        "writing_sources":sources}))
+}
 /// Only a passage came, for an essay the student typed out earlier and that was reviewed without
 /// it (ticket 811): review that essay against this passage instead of asking for it again (AA-178).
 fn typed_essay_for_passage(db:&Connection,row:&Value,q:&Value,context:&Value)->Result<Option<Value>>{
@@ -151,4 +178,35 @@ fn typed_essay_for_passage(db:&Connection,row:&Value,q:&Value,context:&Value)->R
     let images=list(&unit["prompt"]).iter().filter_map(|r|r[0].as_i64()).collect::<Vec<_>>();
     let focus=if kind=="读后续写"{"学生补发了上一单那篇文字习作的原题。对照原题批改那篇习作：先核对情节、人物与原文和两段开头语是否接得上，再给评价和分数；上一单已改过的语言问题不再重复。"}else{"学生补发了上一单那篇文字习作的题目。对照题目要求批改那篇习作：先核对要点是否齐全、格式和语气是否得当，再给评价和分数；上一单已改过的语言问题不再重复。"};
     Ok(Some(json!({"type":kind,"material":unit["label"],"targets":"全部","images":images,"focus":focus,"writing_sources":sources})))
+}
+
+#[cfg(test)]
+mod own_work_tests {
+    use super::*;
+
+    // AA-179: a worksheet with the student's handwritten sentences was counted as a question page
+    // only, and the student was asked to send the writing they had asked to have corrected.
+    #[test]
+    fn fs_ticket_112_asked_to_correct_the_page_reviews_it_instead_of_asking_again() {
+        let row = json!({"id":5});
+        let ask = |words: &str| json!({"parts":[
+            {"id":40,"kind":"text","role":"student","text":words},
+            {"id":41,"kind":"image","role":"student"}],
+            "image_catalog":[{"id":41,"image_number":1,"text":"合成练习页：话题微写作 1. 先，你们应该下定决心。To start with, you should make up your mind."}]});
+        let unit = |draft: Value| json!({"writing_units":[{"kind":"应用文","label":"应用文·合成主题","origin":5,
+            "status":"仅题面","prompt":[[1,"整页"]],"source_prompt":[[41,"整页"]],"draft":draft,"source_draft":draft}]});
+        let task = own_work_on_page(&row, &ask("老师给我改一下句子"), &unit(json!([]))).unwrap();
+        assert_eq!(task["type"], "应用文");
+        assert_eq!(task["images"], json!([1]));
+        let roles = list(&task["writing_sources"]).iter().map(|b| (s(b, "role").to_owned(), b["id"].as_i64())).collect::<Vec<_>>();
+        assert_eq!(roles, [("material".to_owned(), Some(41)), ("request".to_owned(), Some(40))]);
+        // Only when asked to correct; not when the page is sent as the question, or review is declined.
+        for words in ["老师，就是这篇文章。", "这篇怎么写", "不用批改，讲讲思路"] {
+            assert!(own_work_on_page(&row, &ask(words), &unit(json!([]))).is_none(), "{words}");
+        }
+        // A unit that has the writing already is reviewed the usual way.
+        assert!(own_work_on_page(&row, &ask("改一下"), &unit(json!([[41, "下半"]]))).is_none());
+        // Someone else's unit is not this ticket's.
+        assert!(own_work_on_page(&json!({"id":6}), &ask("改一下"), &unit(json!([]))).is_none());
+    }
 }

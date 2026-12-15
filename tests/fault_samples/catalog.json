@@ -4898,6 +4898,16 @@
       "historical_ref": "AA-174 合成字形；第 762 单所在群的昵称库已把该学生存成“1.”，只修读取仍会被改回"
     },
     {
+      "case_id": "FS-TICKET-112",
+      "domain": "ticket",
+      "title": "只认出题面但学生明确请改自己写的内容时，按整页辨认学生手写部分批改，不再回“你写的那部分也发我一下”",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "answer_flow::prepare::own_work_tests::fs_ticket_112_asked_to_correct_the_page_reviews_it_instead_of_asking_again",
+      "historical_ref": "AA-179 合成练习页；第 805 单话题微写作页上有学生手写译句，学生说“给我改一下句子”，程序却请学生补发；第 817 单学生答“整合在一起的没有带到”被当作致谢不回复"
+    },
+    {
       "case_id": "FS-TICKET-111",
       "domain": "ticket",
       "title": "打字发来的作文与该生近一日的原题照片互相配上：先发文字时配上已有原题，后补原题时批改那篇文字习作，不再要学生重发",

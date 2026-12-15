@@ -73,7 +73,7 @@ pub fn words(q: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-pub(super) fn draft_review_requested(words: &str) -> bool {
+pub(crate) fn draft_review_requested(words: &str) -> bool {
     DRAFT_REVIEW
         .find_iter(words)
         .any(|m| !NEGATED_REVIEW.is_match(&words[..m.start()]))
