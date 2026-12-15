@@ -269,6 +269,103 @@ fn reviewed_against_part<'a, F: FnMut(&str, &str, &str) -> bool>(
         _ => None,
     })
 }
+/// The same essay: the shared check where it can tell, otherwise the passage names one of the
+/// essay's characters.
+fn same_story(kind: &str, passage: &str, essay: &str) -> bool {
+    same::same_essay(kind, passage, essay).unwrap_or_else(|| names_character(passage, essay))
+}
+/// The passage photo for an essay the student typed out as text (ticket 806: the essay came as
+/// text, its passage was the student's own photo from a ticket earlier that evening): this
+/// student's own passage photo of that kind from the last day, when exactly one is the same
+/// story (AA-178).
+pub fn prompt_for_typed_draft<'a>(
+    db: &Connection,
+    row: &Value,
+    question: &'a Value,
+    kind: &str,
+    essay: &str,
+) -> WorkResult<Option<&'a Value>> {
+    let owners: HashSet<_> = recent_questions(db, row)?
+        .iter()
+        .chain([row])
+        .filter_map(|r| r["id"].as_i64())
+        .collect();
+    let catalog = items(&question["image_catalog"])
+        .iter()
+        .filter(|p| {
+            p["question_id"]
+                .as_i64()
+                .is_some_and(|id| owners.contains(&id))
+        })
+        .collect::<Vec<_>>();
+    let unit = json!({ "kind": kind });
+    Ok(prompt_in_catalog(&unit, &catalog, essay, &mut |kind, passage, essay| {
+        same_story(kind, passage, essay)
+    }))
+}
+/// The essay a passage photo belongs to when the student typed the essay out earlier and it was
+/// reviewed without its passage (ticket 811: the passage came after, and the student was asked to
+/// send the essay again). Only the newest answered ticket of this student in the last day that
+/// has a typed essay of this kind counts; it must hold exactly one, reviewed without a passage,
+/// and be the same story. Returns the message id and its length in characters (AA-178).
+pub fn typed_draft_for_prompt(
+    db: &Connection,
+    row: &Value,
+    kind: &str,
+    passage: &str,
+) -> WorkResult<Option<(i64, usize)>> {
+    if passage.trim().is_empty() {
+        return Ok(None);
+    }
+    for earlier in recent_questions(db, row)? {
+        if !matches!(s(&earlier["status"]), "SENT" | "HUMAN") {
+            continue;
+        }
+        let Some(id) = earlier["id"].as_i64() else {
+            continue;
+        };
+        let plan = rows(db, "SELECT plan FROM questions WHERE id=?", [id])?
+            .pop()
+            .and_then(|r| r["plan"].as_str().and_then(|p| serde_json::from_str::<Value>(p).ok()))
+            .unwrap_or_default();
+        let tasks = items(plan.get("tasks").unwrap_or(&plan))
+            .iter()
+            .filter(|t| t["type"] == kind)
+            .collect::<Vec<_>>();
+        let drafts = tasks
+            .iter()
+            .flat_map(|t| items(&t["writing_sources"]))
+            .filter(|b| b["role"] == "draft")
+            .filter_map(|b| b["id"].as_i64())
+            .collect::<HashSet<_>>();
+        if drafts.is_empty() {
+            continue;
+        }
+        let prompted = tasks
+            .iter()
+            .flat_map(|t| items(&t["writing_sources"]))
+            .any(|b| b["role"] == "prompt");
+        let typed = rows(
+            db,
+            "SELECT id,text FROM messages WHERE question_id=? AND role='student' AND kind='text' ORDER BY id",
+            [id],
+        )?
+        .into_iter()
+        .filter(|m| m["id"].as_i64().is_some_and(|n| drafts.contains(&n)))
+        .collect::<Vec<_>>();
+        let [essay] = typed.as_slice() else {
+            return Ok(None);
+        };
+        if prompted || drafts.len() != 1 {
+            return Ok(None);
+        }
+        let text = s(&essay["text"]);
+        return Ok(same_story(kind, passage, text)
+            .then(|| essay["id"].as_i64().map(|n| (n, text.chars().count())))
+            .flatten());
+    }
+    Ok(None)
+}
 pub fn pair_across<F>(
     db: &Connection,
     row: &Value,
@@ -586,5 +683,73 @@ mod tests {
         assert_eq!(pair(&other, &["老师这是原文"])["status"], "仅题面");
         let two = stored(&[(10, "读后续写·育儿"), (12, "读后续写·开门")], json!([]));
         assert_eq!(pair(&two, &["老师这是原文"])["status"], "仅题面");
+    }
+
+    const SIMON: &str = "阅读下面材料，根据其内容和所给段落开头语续写两段。\n\
+        When the family reached the park, the boy shrugged. Mum smiled at Simon and handed him the glasses.\n\
+        Paragraph 1: \"Surprise!\" said Mum.";
+    const TYPED: &str = "\"Surprise!\" said Mum with a grin. Simon put on the glasses and looked up. \
+        The sky turned dark and Simon held his breath.";
+    const GRACE: &str = "阅读下面材料，根据其内容和所给段落开头语续写两段。\n\
+        The old man waved at Grace. Later that day the door opened for Grace.";
+
+    fn typed_store(plan: Value) -> Store {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = store.connection();
+        db.execute("INSERT INTO questions(id,group_name,student,kind,created_at,status,plan) VALUES(1,'Example group','Learner','读后续写','2026-01-15T09:00:00+09:00','SENT',?)", [plan.to_string()]).unwrap();
+        db.execute("INSERT INTO questions(id,group_name,student,kind,created_at,status) VALUES(2,'Example group','Learner','读后续写','2026-01-15T09:35:00+09:00','ANSWERING')", []).unwrap();
+        for (id, text) in [(10, TYPED), (11, "老师，这是我刚写的续写")] {
+            db.execute("INSERT INTO messages(id,question_id,group_name,sender,side,role,kind,text,seen_at) VALUES(?,1,'Example group','Learner','left','student','text',?,'2026-01-15T09:00:00+09:00')", params![id, text]).unwrap();
+        }
+        store
+    }
+
+    // AA-178: the essay was typed out as text. Ticket 806 had the student's own passage photo from
+    // an earlier ticket but reviewed without it; ticket 811 then brought the passage alone and the
+    // student was asked to send the essay again.
+    #[test]
+    fn fs_ticket_111_typed_essay_and_its_passage_photo_find_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("page.png");
+        std::fs::write(&photo, b"synthetic").unwrap();
+        let path = photo.to_str().unwrap();
+        let row = json!({"id":2,"group_name":"Example group","student":"Learner",
+            "created_at":"2026-01-15T09:35:00+09:00"});
+        let page = |id: i64, q: i64, text: &str| {
+            json!({"id":id,"question_id":q,"image_number":id - 19,"text":text,"image_path":path})
+        };
+        let found = |store: &Store, pages: Vec<Value>| {
+            let question = json!({ "image_catalog": pages });
+            prompt_for_typed_draft(store.connection(), &row, &question, "读后续写", TYPED)
+                .unwrap()
+                .and_then(|p| p["id"].as_i64())
+        };
+
+        // Typed essay first: the student's own passage photo of the same story.
+        let store = typed_store(json!([]));
+        assert_eq!(found(&store, vec![page(20, 1, SIMON)]), Some(20));
+        // Not another story, not someone else's photo, not one of two candidates.
+        assert_eq!(found(&store, vec![page(21, 1, GRACE)]), None);
+        assert_eq!(found(&store, vec![page(22, 9, SIMON)]), None);
+        assert_eq!(found(&store, vec![page(20, 1, SIMON), page(23, 1, SIMON)]), None);
+
+        // Passage second: the typed essay reviewed without its passage.
+        let draft = json!({"role":"draft","id":10,"span":[0,999]});
+        let request = json!({"role":"request","id":11,"span":[0,12]});
+        let store = typed_store(json!([{"type":"读后续写","writing_sources":[draft, request]}]));
+        let db = store.connection();
+        assert_eq!(
+            typed_draft_for_prompt(db, &row, "读后续写", SIMON).unwrap(),
+            Some((10, TYPED.chars().count()))
+        );
+        assert_eq!(typed_draft_for_prompt(db, &row, "读后续写", GRACE).unwrap(), None);
+        assert_eq!(typed_draft_for_prompt(db, &row, "应用文", SIMON).unwrap(), None);
+        // An essay already reviewed against its passage is not reviewed again.
+        let prompt = json!({"role":"prompt","id":30,"span":[0,99]});
+        let store = typed_store(json!([{"type":"读后续写","writing_sources":[draft, prompt]}]));
+        assert_eq!(
+            typed_draft_for_prompt(store.connection(), &row, "读后续写", SIMON).unwrap(),
+            None
+        );
     }
 }

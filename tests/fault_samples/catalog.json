@@ -4898,6 +4898,16 @@
       "historical_ref": "AA-174 合成字形；第 762 单所在群的昵称库已把该学生存成“1.”，只修读取仍会被改回"
     },
     {
+      "case_id": "FS-TICKET-111",
+      "domain": "ticket",
+      "title": "打字发来的作文与该生近一日的原题照片互相配上：先发文字时配上已有原题，后补原题时批改那篇文字习作，不再要学生重发",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::essay_history::tests::fs_ticket_111_typed_essay_and_its_passage_photo_find_each_other",
+      "historical_ref": "AA-178 合成故事；第 806 单有原题照片却说“手头没有原文”，第 811 单补原题后又请学生重发已发的文字习作"
+    },
+    {
       "case_id": "FS-READ-160",
       "domain": "reading",
       "title": "转发聊天记录按非整像素滚动、照片与文字错开一行或边框重新抗锯齿时，翻页仍能唯一衔接；不同对齐仍不衔接",

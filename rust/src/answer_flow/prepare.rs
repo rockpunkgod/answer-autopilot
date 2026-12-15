@@ -55,7 +55,12 @@ pub fn bind(ctx:&Review<'_>,q:&mut Value)->Result<Plan>{
     if truthy(&context["writing_missing"])&&!spelling(&context["writing_missing"]).starts_with("请补发图片")&&writing::current_photos(q).iter().all(|p|same::source_photo(p)){
         missing=binding::missing_draft_request(list(&context["writing_units"]),&writing::words(q));
     }
-    if tasks.is_empty()&&!missing.is_empty(){return Ok(Plan::Reply(missing))}
+    if tasks.is_empty()&&!missing.is_empty(){
+        let Some(task)=typed_essay_for_passage(db,row,q,&context)? else{return Ok(Plan::Reply(missing))};
+        tasks=vec![task];missing.clear();
+        if !stored(db,row,"UPDATE questions SET plan=? WHERE id=? AND status='ANSWERING' AND updated_at IS ?",params![json!(tasks).to_string(),id,revision])?{return Ok(Plan::Changed)}
+        ctx.event("INFO","补发的原题已配上该生先前发来的文字习作，按原题批改")?;
+    }
     if tasks.len()<=1&&!tasks.iter().any(|t|truthy(&t["unit"])){
         let mut t=tasks.pop().unwrap_or_else(||json!({"type":kind,"targets":targets,"images":[],"focus":""}));t["type"]=kind.as_str().into();tasks=vec![t];
     }
@@ -95,5 +100,55 @@ pub fn bind(ctx:&Review<'_>,q:&mut Value)->Result<Plan>{
         }
         q["context_plan"] = context;
     }
+    // An essay typed as text gets the student's own passage photo from an earlier ticket (AA-178).
+    let mut joined=false;
+    for t in tasks.iter_mut().filter(|t|is_writing(s(t,"type"))&&!truthy(&t["unit"])){
+        let sources=list(&t["writing_sources"]).to_vec();
+        let drafts=sources.iter().filter(|b|b["role"]=="draft").collect::<Vec<_>>();
+        if drafts.is_empty()||sources.iter().any(|b|b["role"]=="prompt"){continue}
+        let Some(essay)=drafts.iter().map(|b|typed_text(q,b)).collect::<Option<Vec<_>>>().map(|v|v.join("\n"))else{continue};
+        let kind=s(t,"type").to_owned();
+        let Some(page)=crate::worker::essay_history::prompt_for_typed_draft(db,row,q,&kind,&essay).map_err(|e|e.to_string())? else{continue};
+        let Some(pid)=page["id"].as_i64()else{continue};
+        let mut sources=sources;sources.push(json!({"role":"prompt","id":pid,"span":[0,s(page,"text").chars().count()]}));
+        t["writing_sources"]=json!(sources);
+        if let Some(n)=page["image_number"].as_i64()&&!list(&t["images"]).iter().any(|v|v.as_i64()==Some(n)){
+            let mut images=list(&t["images"]).to_vec();images.push(n.into());t["images"]=json!(images);
+        }
+        joined=true;
+    }
+    if joined{
+        if !stored(db,row,"UPDATE questions SET plan=? WHERE id=? AND status='ANSWERING' AND updated_at IS ?",params![json!(tasks).to_string(),id,revision])?{return Ok(Plan::Changed)}
+        ctx.event("INFO","文字习作已配上该生先前发的原题照片")?;
+    }
     Ok(Plan::Tasks{tasks,missing})
+}
+/// A writing source that is text the student typed in this ticket or an earlier one.
+fn typed_text(q:&Value,b:&Value)->Option<String>{
+    let id=b["id"].as_i64()?;
+    let part=list(&q["parts"]).iter().chain(list(&q["history"]).iter().flat_map(|h|list(&h["parts"]))).find(|p|p["id"].as_i64()==Some(id)&&p["kind"]=="text")?;
+    let from=b["span"][0].as_u64().unwrap_or(0) as usize;
+    let to=b["span"][1].as_u64().map_or(usize::MAX,|v|v as usize);
+    Some(s(part,"text").chars().skip(from).take(to.saturating_sub(from)).collect())
+}
+/// Only a passage came, for an essay the student typed out earlier and that was reviewed without
+/// it (ticket 811): review that essay against this passage instead of asking for it again (AA-178).
+fn typed_essay_for_passage(db:&Connection,row:&Value,q:&Value,context:&Value)->Result<Option<Value>>{
+    let id=row["id"].as_i64();
+    let units=list(&context["writing_units"]).iter().filter(|u|u["origin"].as_i64()==id).collect::<Vec<_>>();
+    let [unit]=units.as_slice() else{return Ok(None)};
+    if truthy(&unit["source_draft"])||!truthy(&unit["source_prompt"]){return Ok(None)}
+    let kind=s(unit,"kind").to_owned();
+    let pages=list(&unit["source_prompt"]).iter().filter_map(|r|r[0].as_i64()).collect::<Vec<_>>();
+    let texts=pages.iter().map(|n|list(&q["parts"]).iter().find(|p|p["id"].as_i64()==Some(*n)).map(|p|s(p,"text").to_owned())).collect::<Option<Vec<_>>>();
+    let Some(texts)=texts else{return Ok(None)};
+    let Some((essay,length))=crate::worker::essay_history::typed_draft_for_prompt(db,row,&kind,&texts.join("\n")).map_err(|e|e.to_string())? else{return Ok(None)};
+    let mut sources=pages.iter().zip(&texts).map(|(n,t)|json!({"role":"prompt","id":n,"span":[0,t.chars().count()]})).collect::<Vec<_>>();
+    sources.push(json!({"role":"draft","id":essay,"span":[0,length]}));
+    for p in writing::request_parts(q).into_iter().filter(|p|p["kind"]=="text"){
+        sources.push(json!({"role":"request","id":p["id"],"span":[0,s(p,"text").chars().count()]}));
+    }
+    let images=list(&unit["prompt"]).iter().filter_map(|r|r[0].as_i64()).collect::<Vec<_>>();
+    let focus=if kind=="读后续写"{"学生补发了上一单那篇文字习作的原题。对照原题批改那篇习作：先核对情节、人物与原文和两段开头语是否接得上，再给评价和分数；上一单已改过的语言问题不再重复。"}else{"学生补发了上一单那篇文字习作的题目。对照题目要求批改那篇习作：先核对要点是否齐全、格式和语气是否得当，再给评价和分数；上一单已改过的语言问题不再重复。"};
+    Ok(Some(json!({"type":kind,"material":unit["label"],"targets":"全部","images":images,"focus":focus,"writing_sources":sources})))
 }
