@@ -4898,6 +4898,16 @@
       "historical_ref": "AA-174 合成字形；第 762 单所在群的昵称库已把该学生存成“1.”，只修读取仍会被改回"
     },
     {
+      "case_id": "FS-TICKET-113",
+      "domain": "ticket",
+      "title": "追问随手带的表情图（无原图、几乎无文字）不算新照片：不把追问判成新题，也不单独补整篇讲解任务",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::photo_pointer::tests::fs_ticket_113_a_sticker_is_not_a_photo_to_plan",
+      "historical_ref": "AA-180 合成消息；第 835 单“老师是倒数第一个空”带“福”表情被判新题并多补一个任务；意图部分见 regression_followup_correction 的 FS-TICKET-017 用例"
+    },
+    {
       "case_id": "FS-TICKET-112",
       "domain": "ticket",
       "title": "只认出题面但学生明确请改自己写的内容时，按整页辨认学生手写部分批改，不再回“你写的那部分也发我一下”",

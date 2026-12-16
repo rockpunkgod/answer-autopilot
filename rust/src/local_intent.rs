@@ -505,7 +505,12 @@ pub fn classify(q: &Value, model: &impl LocalModel, previous: &Value) -> Result<
             limit,
         )
     };
-    let n_images = |parts: &[&Value]| parts.iter().filter(|p| p["kind"] == "image").count();
+    let n_images = |parts: &[&Value]| {
+        parts
+            .iter()
+            .filter(|p| p["kind"] == "image" && !crate::intake_text::sticker_image(p))
+            .count()
+    };
     let n = n_images(&current);
     let mut data = json!({"numbers_asked_now":numbers(&own_words)?,"numbers_already_covered":covered,
        "student_messages":current.iter().map(|p|json!({"kind":p["kind"],"text":if p["kind"]=="image"{String::new()}else{brief(own(p),limit)}})).collect::<Vec<_>>(),

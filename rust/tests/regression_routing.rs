@@ -686,7 +686,7 @@ fn fs_ticket_109_printed_exercise_page_withdraws_a_guessed_essay_flag() {
     let ticket = |words: &str, page: &str| {
         json!({"id":9,"parts":[
             {"id":1,"kind":"text","role":"student","text":words},
-            {"id":2,"kind":"image","role":"student","text":page}]})
+            {"id":2,"kind":"image","role":"student","image_path":"synthetic-page.png","text":page}]})
     };
     let read = |q: &Value, previous: &Value| {
         local_intent::reading::read_request(q, &stub, previous, &Default::default(), None).unwrap()

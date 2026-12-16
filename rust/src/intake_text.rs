@@ -107,6 +107,21 @@ pub(crate) fn declines_explanation(words: &str) -> bool {
     DECLINE.is_match(words)
 }
 
+/// A sticker or emoji image rather than a photo of work: no saved original and at most three
+/// letters or digits read from it (a "福" sticker). It neither turns a follow-up into a new
+/// question nor needs a task of its own (AA-180; the same test as the worker's sticker check).
+pub fn sticker_image(p: &serde_json::Value) -> bool {
+    p["kind"] == "image"
+        && p["image_path"].as_str().unwrap_or_default().is_empty()
+        && p["text"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .nth(3)
+            .is_none()
+}
+
 pub(crate) fn explicit_request(words: &str, previous: Option<&serde_json::Value>) -> bool {
     static POINT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:老师[，,\s]*)?(?:还有|也看看|再看看)?这(?:一)?(?:道|个)?题[。！!呀呢\s]*$")

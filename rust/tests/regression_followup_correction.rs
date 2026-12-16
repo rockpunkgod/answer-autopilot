@@ -180,10 +180,9 @@ fn fs_ticket_017_typo_correction_after_a_delivered_answer_is_a_follow_up() {
     assert_eq!(intent["action"], "PLAN");
 
     let mut with_photo = q.clone();
-    with_photo["parts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"id":3,"kind":"image","role":"student"}));
+    with_photo["parts"].as_array_mut().unwrap().push(
+        json!({"id":3,"kind":"image","role":"student","image_path":"synthetic-page.png","text":"Reading page 3"}),
+    );
     let intent =
         answer_autopilot::local_intent::classify(&with_photo, &RecordedThanks, &Value::Null)
             .unwrap();
@@ -191,6 +190,17 @@ fn fs_ticket_017_typo_correction_after_a_delivered_answer_is_a_follow_up() {
         intent["category"], 1,
         "new photo must not be treated as an old follow-up"
     );
+
+    // AA-180: a sticker sent with the follow-up (ticket 835: "福") is not a new photo.
+    let mut with_sticker = q.clone();
+    with_sticker["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":3,"kind":"image","role":"student","text":"福"}));
+    let intent =
+        answer_autopilot::local_intent::classify(&with_sticker, &RecordedThanks, &Value::Null)
+            .unwrap();
+    assert_eq!(intent["category"], 2, "a sticker keeps the follow-up a follow-up");
 }
 
 /// The local model reads "47这题正确答案是A" as an answer the student already has, as it did

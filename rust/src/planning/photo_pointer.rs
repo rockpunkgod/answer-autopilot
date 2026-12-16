@@ -60,6 +60,9 @@ fn photo_groups(q: &Value) -> Vec<Group<'_>> {
             complete = true;
             continue;
         }
+        if crate::intake_text::sticker_image(p) {
+            continue;
+        }
         if p["kind"] == "image" {
             if let Some(page) = catalog.iter().find(|v| {
                 !p["id"].is_null()
@@ -593,6 +596,31 @@ mod tests {
     }
     fn task(numbers: &str, pages: &[i64]) -> Value {
         json!({"type":"阅读理解","targets":numbers,"images":pages,"focus":""})
+    }
+
+    // AA-180: ticket 835 sent "老师是倒数第一个空", a "福" sticker and "09的". The sticker made
+    // a photo group of its own, and planning added a whole-page task for it.
+    #[test]
+    fn fs_ticket_113_a_sticker_is_not_a_photo_to_plan() {
+        let sticker = json!({"id":2,"question_id":1,"kind":"image","role":"student","image_number":1,"text":"福"});
+        let q = json!({"id":1,"parts":[
+            {"id":1,"question_id":1,"kind":"text","role":"student","text":"老师是倒数第一个空"},
+            sticker,
+            {"id":3,"question_id":1,"kind":"text","role":"student","text":"09的"}],
+            "image_catalog":[sticker]});
+        assert!(photo_groups(&q).is_empty());
+        assert!(crate::intake_text::sticker_image(&sticker));
+        // A photo of work, saved or carrying text, is still a photo.
+        let mut photo = sticker.clone();
+        photo["image_path"] = "synthetic-page.png".into();
+        assert!(!crate::intake_text::sticker_image(&photo));
+        photo["image_path"] = json!(null);
+        photo["text"] = "Reading page 3".into();
+        assert!(!crate::intake_text::sticker_image(&photo));
+        let mut with_photo = q.clone();
+        with_photo["parts"][1] = photo.clone();
+        with_photo["image_catalog"] = json!([photo]);
+        assert_eq!(photo_groups(&with_photo).len(), 1);
     }
     #[test]
     fn fs_vision_008_bind_circled_request_and_scope_model_material() {

@@ -222,7 +222,10 @@ pub fn read_request(
             json!({"n":n,"said":slice(&phrases,240)})
         })
         .collect::<Vec<_>>();
-    let photos = current.iter().filter(|p| p["kind"] == "image").count();
+    let photos = current
+        .iter()
+        .filter(|p| p["kind"] == "image" && !crate::intake_text::sticker_image(p))
+        .count();
     let mut data = json!({"student_words":slice(words,1500),"numbers":said,"image_count":photos});
     let samples = excerpts(&current, words, &candidates);
     let (settled, clause) = understood(&word_parts)?;
