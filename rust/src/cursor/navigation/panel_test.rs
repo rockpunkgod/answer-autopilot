@@ -23,6 +23,45 @@ fn fs_read_134_only_slow_initial_intake_can_give_delivery_a_turn() {
     }
 }
 
+#[test]
+fn fs_delivery_064_recall_notice_under_the_last_bubble_is_the_bottom_row() {
+    // AA-181: a recall notice under the last bubble is the bottom row. Measured
+    // from the bubble above it, the gap was over 60 and every send waited.
+    let row = |side, kind, text: &str, y| ChatMessage {
+        side,
+        kind,
+        sender: if side == "left" { "乙".into() } else { String::new() },
+        sender_cut: false,
+        cut: false,
+        bounds: [35, y, 360, y + 30],
+        text: text.into(),
+        fingerprint: text_key(text),
+        extra: json!({}),
+        thumb: None,
+    };
+    let mut chat = ParsedChat {
+        chat: Rect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 270,
+        },
+        messages: vec![
+            row("left", "text", "请问这个选项的原因", 100),
+            row("right", "text", "＠乙 收到", 160),
+            row("center", "text", "你撤回了一条消息", 200),
+        ],
+        jump: false,
+        unread_above: None,
+    };
+    assert_eq!(chat.bottom_gap(270, 1.), Some(40));
+    chat.messages.pop();
+    assert_eq!(chat.bottom_gap(270, 1.), Some(80));
+    // A name row alone never stands for the bottom.
+    chat.messages.push(row("left", "name", "乙", 230));
+    assert_eq!(chat.bottom_gap(270, 1.), Some(80));
+}
+
 struct Replay(ParsedChat);
 
 impl Pages for Replay {

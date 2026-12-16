@@ -864,11 +864,14 @@ impl BottomEvidence {
 }
 
 impl ParsedChat {
+    /// Measured from the lowest drawn row. A grey notice such as a recall
+    /// line can be the last row of the chat; skipping it measured from the
+    /// bubble above and never confirmed the bottom (AA-181).
     fn bottom_gap(&self, composer: i32, unit: f64) -> Option<i32> {
         self.messages
             .iter()
             .rev()
-            .find(|m| (m.side != "center" && m.kind != "name") || m.empty_code_panel())
+            .find(|m| m.kind != "name")
             .map(|m| ((composer - m.bounds[3]) as f64 / unit).round_ties_even() as i32)
     }
 
