@@ -82,7 +82,7 @@
   {
     "task": "AA-182",
     "title": "订正理由断在半句",
-    "since": null,
+    "since": "2026-12-17T15:45:19+09:00",
     "source": "check_notes",
     "fault": "(?:表示|说明|因为|而|和|是)）；投票",
     "scene": null
@@ -90,7 +90,7 @@
   {
     "task": "AA-184",
     "title": "讲解有结论却报没有对应结论",
-    "since": null,
+    "since": "2026-12-17T15:45:19+09:00",
     "source": "check_notes",
     "fault": "没有对应结论",
     "scene": "讲解与汇总相符"
