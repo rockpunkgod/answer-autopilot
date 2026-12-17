@@ -3,6 +3,8 @@
 use super::*;
 pub(super) mod cloze;
 mod layout;
+pub(super) mod omitted;
+pub(super) mod spans;
 #[cfg(test)]
 mod tests;
 

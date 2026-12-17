@@ -501,3 +501,144 @@ fn fs_vision_036_repeated_passages_and_a_displaced_option_mark() {
     check(&mut v, &lines, &boxes, &[Shape::Other]);
     assert_eq!(v, before);
 }
+
+#[test]
+fn fs_vision_083_joined_marks_belong_to_the_rows_they_cross() {
+    // Rows 22 to 26, 40 px apart; the number of row 21 was not read.
+    let lines: Vec<_> = (22..27)
+        .flat_map(|n| {
+            let y = 100 + 40 * (n - 22);
+            [
+                row([70, y, 270, y + 36], &format!("{n}. A. alpha")),
+                row([350, y, 480, y + 36], "B. beta"),
+                row([580, y, 710, y + 36], "C. gamma"),
+            ]
+        })
+        .collect();
+    let page = |strokes: &[BoxRect]| {
+        let mut mask = GrayImage::new(800, 400);
+        for &[x, y, r, b] in strokes {
+            for (x, y) in (y..b).flat_map(|y| (x..r).map(move |x| (x, y))) {
+                mask[(x as u32, y as u32)][0] = 255;
+            }
+        }
+        mask
+    };
+    let record = |claim: i32| {
+        let items: Vec<_> = (21..27)
+            .map(|n| {
+                if n == claim {
+                    json!({"number":n.to_string(),"student":"P","mark":"错","correction":"D","ids":[1]})
+                } else {
+                    json!({"number":n.to_string(),"student":"C","mark":"未批改","correction":"","ids":[]})
+                }
+            })
+            .collect();
+        json!({"materials":[{"type":"完形填空","items":items}],"red_marks":1,"cloze_margin_checked":1})
+    };
+    let run = |v: &mut Value, b: BoxRect, mask: &GrayImage| {
+        spans::apply(v, &lines, &[b], &[Shape::Other], mask)
+    };
+    // A letter beside 22 touches the strike and letter beside 23.
+    let joined = [60, 106, 140, 170];
+    let mask = page(&[[60, 106, 80, 138], [80, 136, 140, 170]]);
+    let mut v = record(21);
+    run(&mut v, joined, &mask);
+    let stray = item(&v, 0, 21);
+    assert_eq!(stray["mark"], "未批改");
+    assert_eq!(stray["correction"], "");
+    assert_eq!(stray["ids"], json!([]));
+    for n in [22, 23] {
+        let r = item(&v, 0, n);
+        assert_eq!(r["mark"], "错");
+        assert_eq!(r["correction"], "");
+        assert_eq!(r["correction_unclear"], true);
+        assert_eq!(r["ids"], json!([1]));
+    }
+    assert_eq!(item(&v, 0, 24)["mark"], "未批改");
+    assert!(v.get("cloze_margin_checked").is_none());
+    let once = v.clone();
+    run(&mut v, joined, &mask);
+    assert_eq!(v, once);
+
+    // A grade already on a crossed row is not contradicted by the ink.
+    let mut v = record(23);
+    let before = v.clone();
+    run(&mut v, joined, &mask);
+    assert_eq!(v, before);
+    // Independently verified grades and ticks stay.
+    for (key, value) in [("paired_mark_verified", json!(true)), ("mark", json!("对"))] {
+        let mut v = record(21);
+        v["materials"][0]["items"][0][key] = value;
+        let before = v.clone();
+        run(&mut v, joined, &mask);
+        assert_eq!(v, before);
+    }
+    // A mark that only just enters the next row does not cross both.
+    let single = [60, 106, 140, 150];
+    let mut v = record(21);
+    let before = v.clone();
+    run(&mut v, single, &page(&[[60, 106, 140, 150]]));
+    assert_eq!(v, before);
+}
+
+#[test]
+fn fs_vision_084_a_corrected_question_the_reader_left_out_is_listed() {
+    let lines = [
+        row([100, 100, 520, 130], "28. How has the tool changed the rules?"),
+        row([130, 140, 460, 170], "A. It creates more value easily."),
+        row([100, 300, 540, 330], "29. What influence does it have on hunting?"),
+        row([130, 340, 460, 370], "A. It reduces basic tasks."),
+        row([130, 380, 460, 410], "B. It makes skills a must."),
+        row([100, 600, 540, 630], "3. He ____ (go) home. What a day!"),
+    ];
+    let beside = |y: i32| [560, y, 585, y + 28];
+    let run = |v: &mut Value, b: BoxRect, shape: Shape| omitted::apply(v, &lines, &[b], &[shape]);
+    let page = json!({"red_marks":1,"margin_ink_checked":1,"materials":[
+        {"type":"七选五","items":[{"number":"38","student":"B","mark":"未批改","correction":"","ids":[]}]}]});
+
+    let mut v = page.clone();
+    run(&mut v, beside(300), Shape::Other);
+    let added = &v["materials"][1];
+    assert_eq!(added["type"], "阅读理解");
+    let r = item(&v, 1, 29);
+    assert_eq!((&r["mark"], &r["correction"], &r["ids"]), (&json!("错"), &json!(""), &json!([1])));
+    assert_eq!(r["correction_unclear"], true);
+    assert!(v.get("margin_ink_checked").is_none());
+    let once = v.clone();
+    run(&mut v, beside(300), Shape::Other);
+    assert_eq!(v, once);
+
+    // A tick, a mark between two questions, and a question already listed stay as read.
+    let mut listed = page.clone();
+    listed["materials"][0]["items"][0]["number"] = "29".into();
+    for (mut v, mark, shape) in [
+        (page.clone(), beside(300), Shape::Tick(0., 0.)),
+        (page.clone(), beside(220), Shape::Other),
+        (listed, beside(300), Shape::Other),
+        // A fill-in line has no printed options under it.
+        (page.clone(), beside(600), Shape::Other),
+    ] {
+        let before = v.clone();
+        run(&mut v, mark, shape);
+        assert_eq!(v, before);
+    }
+
+    // A row missing from the page's only cloze table joins that table.
+    let table: Vec<_> = (30..35)
+        .flat_map(|n| {
+            let y = 100 + 40 * (n - 30);
+            [
+                row([70, y, 270, y + 36], &format!("{n}. A. alpha")),
+                row([350, y, 480, y + 36], "B. beta"),
+                row([580, y, 710, y + 36], "C. gamma"),
+            ]
+        })
+        .collect();
+    let mut v = json!({"red_marks":1,"cloze_margin_checked":1,"materials":[{"type":"完形填空","items":[
+        {"number":"30","student":"B","mark":"未批改","correction":"","ids":[]}]}]});
+    omitted::apply(&mut v, &table, &[[60, 224, 90, 252]], &[Shape::Other]);
+    assert_eq!(rows(&v["materials"]).len(), 1);
+    assert_eq!(item(&v, 0, 33)["mark"], "错");
+    assert!(v.get("cloze_margin_checked").is_none());
+}

@@ -21,7 +21,7 @@ mod row_marks;
 pub(crate) use pixels::percentile;
 pub(crate) use row_marks::cloze::review_source as cloze_margin;
 pub use pixels::{Shape, shape};
-pub(crate) const CHECK_VERSION: u32 = 10;
+pub(crate) const CHECK_VERSION: u32 = 11;
 static OPTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]\s*\S").unwrap());
 static OPTION_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-D][.．、]").unwrap());
 static SCORE: LazyLock<Regex> =
@@ -642,19 +642,35 @@ pub fn verify(
         grammar_rows::verify(ocr, v, image, boxes)
     } else { Ok(()) };
     if !row_marks::eligible(v) {
+        // No listed choice question to check; a failed reading here must not
+        // undo the grammar check above.
+        if let Ok(readings) = ocr.rows(image, true, false) {
+            let shapes: Vec<_> = boxes.iter().map(|&b| shape(mask, b)).collect();
+            row_marks::omitted::apply(v, &readings, boxes, &shapes);
+        }
         return grammar;
     }
     let readings = ocr.rows(image, true, false)?;
     if v["mark_geometry_checked"].as_u64() == Some(9) {
+        let shapes: Vec<_> = boxes.iter().map(|&b| shape(mask, b)).collect();
+        row_marks::spans::apply(v, &readings, boxes, &shapes, mask);
+        row_marks::omitted::apply(v, &readings, boxes, &shapes);
         correction_marks::apply(v, image, mask, boxes, &readings);
         return grammar;
     }
     let shapes: Vec<_> = boxes.iter().map(|&b| shape(mask, b)).collect();
+    if v["mark_geometry_checked"].as_u64() == Some(10) {
+        row_marks::spans::apply(v, &readings, boxes, &shapes, mask);
+        row_marks::omitted::apply(v, &readings, boxes, &shapes);
+        return grammar;
+    }
     let assignments = row_marks::assignments(v, &readings, boxes, &shapes);
     if v["mark_geometry_checked"].as_u64().unwrap_or(0) < 8 {
         verify_reading(ocr, v, image, mask, boxes, &readings, &shapes)?;
     }
     row_marks::apply(v, assignments);
+    row_marks::spans::apply(v, &readings, boxes, &shapes, mask);
+    row_marks::omitted::apply(v, &readings, boxes, &shapes);
     correction_marks::apply(v, image, mask, boxes, &readings);
     grammar
 }
