@@ -142,7 +142,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let g = s(&v["group"]);
                 let mut d = DesktopWindow::new(Window::fixed(id as isize), o, vec![g.clone()]);
                 let mut nav = NativeNavigation::new(
-                    s(&st.values["read_cursor_mode"]),
                     root.join("empty-cache"),
                     72,
                     Some(root.join("autopilot.db")),

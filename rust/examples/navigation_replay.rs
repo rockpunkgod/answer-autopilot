@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let g = req["name"].as_str().ok_or("group")?;
             let mut d = DesktopWindow::new(Window::fixed(handle as isize), ocr.clone(), groups);
             let mut nav =
-                NativeNavigation::new("shadow".into(), std::path::PathBuf::new(), 72, None);
+                NativeNavigation::new(std::path::PathBuf::new(), 72, None);
             nav.select_group(&mut d, g)?;
             let (_, ev) = nav.latest(&mut d, g, true)?;
             json!({"stable":ev.stable,"confirmed":ev.confirmed,"gap":ev.gap,"jump":ev.jump,"rounds":ev.rounds})

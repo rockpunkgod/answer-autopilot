@@ -200,9 +200,6 @@ pub(crate) fn coerce(name: &str, value: &Value) -> Result<Value, String> {
         "paper_bank_mode" => {
             return enum_value(value, &["off", "shadow", "supplement"], "原卷库模式无效");
         }
-        "read_cursor_mode" => {
-            return enum_value(value, &["legacy", "shadow", "active"], "已读位置模式无效");
-        }
         "u2_reasoning_effort" => {
             return enum_value(
                 &json!(spelling(value).trim().to_lowercase()),

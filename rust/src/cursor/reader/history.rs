@@ -433,10 +433,6 @@ fn select_view(
     } else {
         None
     };
-    let configured = r.st.values["read_cursor_mode"].as_str().unwrap_or("shadow");
-    if configured == "active" && !r.bottom.confirmed {
-        return Err(Error::Viewport("最新位置未确认，保留已读位置".into()));
-    }
     // A transient old viewport must not turn a previously identified mixed
     // batch into an ordinary timeout. Its identity survives client restarts,
     // while only recent reads on a monotone timeline count toward the budget.
@@ -444,7 +440,7 @@ fn select_view(
     let batch = &prior["mixed"];
     // Unread counts for an opened batch never shrink (see note_unread).
     // A smaller count or a new durable tail belongs to a different batch.
-    let pending = configured == "shadow" && last > 0 && batch["last_id"] == last
+    let pending = last > 0 && batch["last_id"] == last
         && batch["expected"].as_u64().is_some_and(|n| n > 0 && n <= r.expected as u64);
     let waiting = if (batch.is_null() || pending) && prior["last"].as_f64().is_some_and(|t| {
         (0.0..=LAPSED).contains(&(r.epoch - t))
@@ -472,16 +468,14 @@ fn select_view(
             return Ok((rows, true));
         }
     }
-    let reactions = h.reactions().filter(|_| configured == "shadow" && r.bottom.confirmed);
+    let reactions = h.reactions().filter(|_| r.bottom.confirmed);
     let same_screen = screen_tail.is_some() && !r.signature.is_empty()
         && saved["signature"] == r.signature;
     if same_screen && !pending {
         if r.expected == 0 {
             return Ok((vec![], false));
         }
-        // Legacy reads provide stable scroll evidence but never measure gap.
-        // This matches a saved screen, without claiming a confirmed bottom.
-        if (r.bottom.confirmed || configured == "legacy" && r.bottom.stable && !r.bottom.jump)
+        if r.bottom.confirmed
             && let Some(start) = checked_reread(db, r, saved)?
         {
             return Ok((r.latest[start..].to_vec(), false));
@@ -495,12 +489,6 @@ fn select_view(
     let sent_screen = screen_tail.map(|t| read_anchor::with_sent_text(t, &ledger));
     let unconfirmed_reads = waiting["reads"].as_u64().unwrap_or(0);
     let searched = waiting["searched"] == true;
-    let mode = if configured == "active" && r.previous != 0 && (truthy(saved) || !tail.is_empty()) {
-        "shadow"
-    } else {
-        configured
-    };
-    let active = mode == "active";
     let ack = r.st.values["ack_text"].as_str().unwrap_or_default();
     let hours = r.st.values["resync_after_hours"]
         .as_f64()
@@ -511,14 +499,9 @@ fn select_view(
             && ledger::event_timestamp(seen).is_some_and(|t| r.epoch - t > hours * 3600.)
     };
     let stale = tail.first().is_some_and(|m| expired(s(m, "seen_at")));
-    let boundary_expired = if active {
-        expired(s(&state, "saved_at"))
-    } else {
-        stale
-    };
     // A selected chat can receive a whole series of photos after the first
     // badge or without one. Check page continuity independently of the count.
-    let check_path = initialized && last > 0 && !boundary_expired;
+    let check_path = initialized && last > 0 && !stale;
     let photos = &waiting["short_photos"];
     let photo_retries = if photos["last_id"] == last && photos["expected"] == r.expected {
         photos["reads"].as_u64().unwrap_or(0)
@@ -536,7 +519,7 @@ fn select_view(
     // The first screen is known to be at or past the stored messages: the bottom was confirmed,
     // or it shows a time label later than the newest stored one. Without that it may be old
     // history, so the search stays short and the read position is never rebuilt from it.
-    let evidence = active || r.bottom.confirmed || sequence::newer_label(r.latest, &tail, r.at);
+    let evidence = r.bottom.confirmed || sequence::newer_label(r.latest, &tail, r.at);
     // Reserve time for settling the question and sending the acknowledgement.
     let budget = unconfirmed_budget(r.st);
     let overdue = !evidence
@@ -556,7 +539,7 @@ fn select_view(
             ),
         )
     };
-    let limit = if active || fail == 0 || !evidence {
+    let limit = if fail == 0 || !evidence {
         15
     } else if fail == 1 {
         30
@@ -571,14 +554,11 @@ fn select_view(
     let mut last_page = all.clone();
     let mut unread_pool = all.clone();
     let mut gap = false;
-    let mut veto = false;
-    let mut reported = false;
-    let mut decision = Value::Null;
     let mut replay =
         vec![json!({"rows":state::observations(&sequence::records(&all),r.at,0),"overlap":0})];
     let mut anchor = None;
     macro_rules! record{($kind:expr,$outcome:expr,$done:expr)=>{if let Some(rec)=h.cases(){let skip=reader_data::first_boundary(&sequence::records(r.latest),&tail_all,r.st,r.at,&mut read_anchor::Changes::default());let fallback=all.len()as i64-r.latest.len()as i64+skip as i64-1;
- let detail=json!({"view":observations(&all,&times,r.at),"pages":replay,"saved":saved,"tail":tail,"state":state,"ledger":ledger,"decision":{"outcome":$outcome,"anchor":anchor,"pages":pages,"bottom":{"confirmed":r.bottom.confirmed,"stable":r.bottom.stable,"jump_button":r.bottom.jump,"gap_px":r.bottom.gap,"rounds":r.bottom.rounds},"stale_hours":hours,"ack_text":ack,"exhausted":$done,"observed_at":r.at,"fallback_boundary":fallback,"candidate":decision}});let _=rec.record(g,$kind,&detail);}}}
+ let detail=json!({"view":observations(&all,&times,r.at),"pages":replay,"saved":saved,"tail":tail,"state":state,"ledger":ledger,"decision":{"outcome":$outcome,"anchor":anchor,"pages":pages,"bottom":{"confirmed":r.bottom.confirmed,"stable":r.bottom.stable,"jump_button":r.bottom.jump,"gap_px":r.bottom.gap,"rounds":r.bottom.rounds},"stale_hours":hours,"ack_text":ack,"exhausted":$done,"observed_at":r.at,"fallback_boundary":fallback}});let _=rec.record(g,$kind,&detail);}}}
     if screen_tail.is_none() && !tail.iter().any(|m| m["side"] != "center") {
         if initialized && (truthy(saved) || !tail.is_empty()) {
             record!("first_read", "no_usable_tail", false)
@@ -644,7 +624,7 @@ fn select_view(
         if pages == 0 && screen_tail.is_some() && let Some(pair) = reactions {
             anchor = crate::cursor::navigation::reactions::anchor(pair, saved, &visible, r.at, r.expected);
         }
-        if !active && anchor.is_none() {
+        if anchor.is_none() {
             (anchor, candidate_changes) = read_anchor::history_anchor(
                 &visible,
                 sent_screen.as_deref(),
@@ -692,109 +672,22 @@ fn select_view(
             h.restore()?;
             return unconfirmed(db, g, waiting, r.epoch, searched);
         }
-        if anchor.is_none() && !initialized && !active {
+        if anchor.is_none() && !initialized {
             h.restore()?;
             return Ok((fresh(db, r, h, false, &[], None)?, true));
         }
-        let old_first = !active && (date || anchor.is_none() && pages == 0 && stale);
-        if mode != "legacy" && !reported && pages <= 15 {
-            decision = locator::locate(
-                &observations(&all, &times, r.at),
-                &state,
-                &ledger,
-                ack,
-                r.bottom.confirmed,
-                r.at,
-                hours,
-            );
-            let k = s(&decision, "kind");
-            let boundary = decision["boundary"].as_u64().map(|i| i as usize);
-            if active {
-                anchor = boundary.filter(|&i| {
-                    !same_screen || sequence::counted(&all[i + 1..]) >= r.expected
-                });
-                veto |= decision["vetoes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|v| matches!(s(v, "why"), "候选位于过早日期" | "边界之后出现更早的日期"));
-                match k {
-                    "stale" => {
-                        record!("stale", "first_read_latest_view", false);
-                        notice(
-                            db,
-                            g,
-                            None,
-                            r.at,
-                            "INFO",
-                            "已读位置超过重同步时限，按当前画面继续",
-                        )?;
-                        h.restore()?;
-                        if gap {
-                            return Err(Error::Viewport(GAP.into()));
-                        }
-                        let rows = fresh(
-                            db,
-                            r,
-                            h,
-                            true,
-                            &[],
-                            (pages > 0).then_some(if r.expected > 0 { unread_pool } else { all }),
-                        )?;
-                        if initialized && r.bottom.confirmed {
-                            changes.confirmed_unread = sequence::unread_start(&rows, r.expected)
-                                .map(|i| i..rows.len());
-                        }
-                        return Ok((rows, true));
-                    }
-                    "first_read" => break,
-                    "abort" => {
-                        return Err(Error::Viewport("最新位置未确认，保留已读位置".into()));
-                    }
-                    _ => (),
-                }
-            } else {
-                let old_kind = if old_first {
-                    "first_read"
-                } else if anchor.is_some() {
-                    "matched"
-                } else {
-                    "page_more"
-                };
-                let new_kind = if matches!(k, "first_read" | "stale") {
-                    "first_read"
-                } else if boundary.is_some() {
-                    "matched"
-                } else {
-                    k
-                };
-                if old_kind != new_kind || new_kind == "matched" && anchor != boundary {
-                    if cases::claim_shadow_report(db, g, r.epoch)? {
-                        record!("shadow_disagrees", old_kind, false);
-                        notice(
-                            db,
-                            g,
-                            None,
-                            r.at,
-                            "INFO",
-                            &format!("已读位置并跑分歧：原 {old_kind}，新 {k}，第 {pages} 屏"),
-                        )?
-                    }
-                    reported = true
-                }
-            }
-        }
+        let first_read = date || anchor.is_none() && pages == 0 && stale;
         // With a small or missing badge, photos seen only *before* a
         // confirmed boundary must not stall the existing text-only matcher.
         if photo_gap && anchor.is_none_or(|i| all[i + 1..].iter().any(incoming_photo)) {
             h.restore()?;
             return Err(Error::Viewport(GAP.into()));
         }
-        if old_first && !evidence && !overdue {
+        if first_read && !evidence && !overdue {
             h.restore()?;
             return unconfirmed(db, g, waiting, r.epoch, searched);
         }
-        if old_first {
+        if first_read {
             record!(
                 if date { "false_match" } else { "stale" },
                 "first_read_latest_view",
@@ -832,11 +725,9 @@ fn select_view(
             {
                 if r.bottom.confirmed {
                     changes.confirmed_unread = Some(start..rows.len());
-                } else if configured == "shadow"
-                    && reader_data::needs_reply_boundary(
-                        db, r.st, g, &sequence::records(&rows), &tail_all, start, r.at,
-                    )?
-                {
+                } else if reader_data::needs_reply_boundary(
+                    db, r.st, g, &sequence::records(&rows), &tail_all, start, r.at,
+                )? {
                     // Batch::finish may have trimmed the preceding divider.
                     // Recover it only at the same observed page and slot.
                     let prefix = if start == 0 && let Some(i) = r.latest.iter()
@@ -865,13 +756,12 @@ fn select_view(
                 && sequence::counted(&all[i + 1..]) < r.expected
                 && !overdue
             {
-                let legacy_stable = mode == "legacy" && r.bottom.stable && !r.bottom.jump;
-                if !evidence && !legacy_stable {
+                if !evidence {
                     return unconfirmed(db, g, waiting, r.epoch, searched);
                 }
                 retry_short_photos(db, r, last, photo_retries)?;
             }
-            if pages > 0 || active {
+            if pages > 0 {
                 notice(
                     db,
                     g,
@@ -879,12 +769,7 @@ fn select_view(
                     r.at,
                     "INFO",
                     &format!(
-                        "已读位置：{}，回查 {pages} 屏，其后 {} 条",
-                        if active {
-                            s(&decision, "kind")
-                        } else {
-                            "原序列"
-                        },
+                        "已读位置：原序列，回查 {pages} 屏，其后 {} 条",
                         all.len() - i - 1
                     ),
                 )?
@@ -903,7 +788,7 @@ fn select_view(
     h.restore()?;
     // A changed frame can lose the teacher's last bubble. Keep the prior
     // on-screen boundary through the exhaustion fallback as well.
-    if !gap && !veto && r.bottom.confirmed && truthy(&saved["resynced"])
+    if !gap && r.bottom.confirmed && truthy(&saved["resynced"])
         && let (Some(screen), Some(last)) = (screen_tail, tail.first())
         && let Some(i) = read_anchor::restored_pair(
             &sequence::records(&all), screen, last, r.at, ack, |name| roles::is_staff(r.st,name),
@@ -912,47 +797,21 @@ fn select_view(
     {
         return Ok((all.split_off(i+1),false));
     }
-    if mode == "shadow" && !reported && fail < 2 && cases::claim_shadow_report(db, g, r.epoch)? {
-        record!("shadow_disagrees", "retry", true);
-        notice(
-            db,
-            g,
-            None,
-            r.at,
-            "INFO",
-            "已读位置并跑分歧：原算法稍后重试，新算法按首次读取继续",
-        )?
-    }
     // Without evidence a search that found nothing is one more unconfirmed read, whatever the
     // group's error count, and is not made again before the read is overdue.
     if !evidence && !overdue {
         record!("anchor_not_found", "retry", true);
         return unconfirmed(db, g, waiting, r.epoch, true);
     }
-    if active || fail >= 2 || overdue {
-        record!(
-            if veto {
-                "false_match"
-            } else {
-                "anchor_not_found"
-            },
-            "first_read_latest_view",
-            true
-        );
+    if fail >= 2 || overdue {
+        record!("anchor_not_found", "first_read_latest_view", true);
         notice(
             db,
             g,
             None,
             r.at,
             "WARN",
-            &format!(
-                "{}，按首次读取规则继续（回查 {pages} 屏）",
-                if veto {
-                    "已读位置候选日期倒退"
-                } else {
-                    "已读位置无法确认"
-                }
-            ),
+            &format!("已读位置无法确认，按首次读取规则继续（回查 {pages} 屏）"),
         )?;
         if gap {
             return Err(Error::Viewport(GAP.into()));
@@ -977,7 +836,6 @@ mod tests {
     const GROUP: &str = "合成读位群";
     const AT: &str = "2026-01-15T12:00:00+09:00";
     const SEEN: &str = "2026-01-15T11:59:00+09:00";
-    const MODES: [&str; 3] = ["shadow", "active", "legacy"];
 
     #[derive(Default)]
     struct Pages {
@@ -1055,12 +913,11 @@ mod tests {
     }
 
     impl ReaderCase {
-        fn new(mode: &str, seen: &str) -> Self {
+        fn new(seen: &str) -> Self {
             let mut st = Settings {
                 home: Default::default(),
                 values: serde_json::from_str(include_str!("../../settings_defaults.json")).unwrap(),
             };
-            st.values.insert("read_cursor_mode".into(), json!(mode));
             st.values.insert("resync_after_hours".into(), json!(3));
             let mut store = Store::open(Path::new(":memory:")).unwrap();
             let db = store.connection_mut();
@@ -1141,132 +998,122 @@ mod tests {
 
     #[test]
     fn fs_read_138_photo_suffix() {
-        for mode in MODES {
-            let mut case = ReaderCase::new(mode, SEEN);
-            case.retry(&page(through(2), 0), 8, SHORT_PHOTOS);
-            let step = unread_step(case.store.connection(), GROUP, &json!(SHORT_PHOTOS)).unwrap();
-            assert_eq!(step, 1);
-            // A transient repaint can omit every new photo.
-            case.retry(&page(through(0), 0), 8, SHORT_PHOTOS);
-            let recovered = case.read(&page(through(8), 0), 8).unwrap();
-            assert_photos(&recovered, 8);
-            assert_eq!(case.history.calls, 0);
-            let pending = ledger::kv(case.store.connection(), &unconfirmed_key(GROUP)).unwrap();
-            assert!(pending.is_none());
+        let mut case = ReaderCase::new(SEEN);
+        case.retry(&page(through(2), 0), 8, SHORT_PHOTOS);
+        let step = unread_step(case.store.connection(), GROUP, &json!(SHORT_PHOTOS)).unwrap();
+        assert_eq!(step, 1);
+        // A transient repaint can omit every new photo.
+        case.retry(&page(through(0), 0), 8, SHORT_PHOTOS);
+        let recovered = case.read(&page(through(8), 0), 8).unwrap();
+        assert_photos(&recovered, 8);
+        assert_eq!(case.history.calls, 0);
+        let pending = ledger::kv(case.store.connection(), &unconfirmed_key(GROUP)).unwrap();
+        assert!(pending.is_none());
 
-            // An open chat may gain photos without another badge. Exercise
-            // the durable matcher without a cached on-screen boundary.
-            let mut appended = ReaderCase::new(mode, SEEN);
-            appended.saved = Value::Null;
-            appended.store.connection().execute(
-                "DELETE FROM kv WHERE key=?", [format!("read_boundary:{GROUP}")],
-            ).unwrap();
-            assert_photos(&appended.read(&page(through(8), 0), 2).unwrap(), 8);
-        }
+        // An open chat may gain photos without another badge. Exercise
+        // the durable matcher without a cached on-screen boundary.
+        let mut appended = ReaderCase::new(SEEN);
+        appended.saved = Value::Null;
+        appended.store.connection().execute(
+            "DELETE FROM kv WHERE key=?", [format!("read_boundary:{GROUP}")],
+        ).unwrap();
+        assert_photos(&appended.read(&page(through(8), 0), 2).unwrap(), 8);
     }
 
     #[test]
     fn fs_read_139_photo_gap() {
-        for mode in MODES {
-            let mut case = ReaderCase::new(mode, SEEN);
-            let latest = page(vec![photo(7), photo(8)], 0);
-            for expected in [8, 2] {
-                case.history.older = Some(Older {
-                    rows: page(through(6), 1),
-                    shift: None,
-                    at: AT.into(),
-                });
-                case.retry(&latest, expected, GAP);
-            }
-            // The same photo at two disjoint measured slots is not an overlap.
-            let older = page(through(7), 1);
-            let delta = older.last().unwrap().bounds[1] - latest[0].bounds[1];
-            for shift in [delta + 40, delta] {
-                case.history.older = Some(Older {
-                    rows: older.clone(),
-                    shift: Some(shift),
-                    at: AT.into(),
-                });
-                if shift == delta {
-                    assert_photos(&case.read(&latest, 8).unwrap(), 8);
-                } else {
-                    case.retry(&latest, 8, GAP);
-                }
-            }
-            assert_eq!((case.history.calls, case.history.restores), (4, 4));
+        let mut case = ReaderCase::new(SEEN);
+        let latest = page(vec![photo(7), photo(8)], 0);
+        for expected in [8, 2] {
+            case.history.older = Some(Older {
+                rows: page(through(6), 1),
+                shift: None,
+                at: AT.into(),
+            });
+            case.retry(&latest, expected, GAP);
         }
+        // The same photo at two disjoint measured slots is not an overlap.
+        let older = page(through(7), 1);
+        let delta = older.last().unwrap().bounds[1] - latest[0].bounds[1];
+        for shift in [delta + 40, delta] {
+            case.history.older = Some(Older {
+                rows: older.clone(),
+                shift: Some(shift),
+                at: AT.into(),
+            });
+            if shift == delta {
+                assert_photos(&case.read(&latest, 8).unwrap(), 8);
+            } else {
+                case.retry(&latest, 8, GAP);
+            }
+        }
+        assert_eq!((case.history.calls, case.history.restores), (4, 4));
     }
 
     #[test]
     fn fs_read_147_disconnected_photos_with_a_small_or_missing_badge() {
-        for mode in MODES {
-            for expected in [1, 0] {
-                let mut case = ReaderCase::new(mode, SEEN);
-                let latest = page(vec![photo(7), photo(8)], 0);
-                // The first read saw the anchor and only photos 1..=5.
-                // An open chat need not display a badge for the rest.
-                for shift in [None, Some(520)] {
-                    case.history.older = Some(Older {
-                        rows: page(through(5), 1),
-                        shift,
-                        at: AT.into(),
-                    });
-                    case.retry(&latest, expected, GAP);
-                }
-
-                let older = page(through(7), 1);
-                let delta = older.last().unwrap().bounds[1] - latest[0].bounds[1];
+        for expected in [1, 0] {
+            let mut case = ReaderCase::new(SEEN);
+            let latest = page(vec![photo(7), photo(8)], 0);
+            // The first read saw the anchor and only photos 1..=5.
+            // An open chat need not display a badge for the rest.
+            for shift in [None, Some(520)] {
                 case.history.older = Some(Older {
-                    rows: older,
-                    shift: Some(delta),
+                    rows: page(through(5), 1),
+                    shift,
                     at: AT.into(),
                 });
-                assert_photos(&case.read(&latest, expected).unwrap(), 8);
-                assert_eq!((case.history.calls, case.history.restores), (3, 3));
+                case.retry(&latest, expected, GAP);
             }
+
+            let older = page(through(7), 1);
+            let delta = older.last().unwrap().bounds[1] - latest[0].bounds[1];
+            case.history.older = Some(Older {
+                rows: older,
+                shift: Some(delta),
+                at: AT.into(),
+            });
+            assert_photos(&case.read(&latest, expected).unwrap(), 8);
+            assert_eq!((case.history.calls, case.history.restores), (3, 3));
         }
     }
 
     #[test]
     fn fs_read_154_stale_cursor_needs_a_real_overlap_for_an_incomplete_photo_batch() {
-        for mode in MODES {
-            let mut case = ReaderCase::new(mode, "2026-01-15T08:59:59+09:00");
-            let latest = page(vec![photo(7), photo(8)], 0);
-            case.history.older = Some(Older {
-                rows: page(through(5), 1),
-                shift: Some(520),
-                at: AT.into(),
-            });
-            case.retry(&latest, 8, GAP);
-            assert_eq!(case.history.calls, 1);
-        }
+        let mut case = ReaderCase::new("2026-01-15T08:59:59+09:00");
+        let latest = page(vec![photo(7), photo(8)], 0);
+        case.history.older = Some(Older {
+            rows: page(through(5), 1),
+            shift: Some(520),
+            at: AT.into(),
+        });
+        case.retry(&latest, 8, GAP);
+        assert_eq!(case.history.calls, 1);
     }
 
     #[test]
     fn fs_read_150_old_photos_do_not_block_a_new_single_text() {
-        for mode in MODES {
-            for expected in [0, 1] {
-                let mut case = ReaderCase::new(mode, SEEN);
-                let text = "A long unique synthetic question about an English sentence.";
-                let latest = page(vec![message("left", text)], 0);
-                let mut older = through(0);
-                older.push(message("left", text));
-                case.history.older = Some(Older {
-                    rows: page(older, 1),
-                    shift: Some(-1),
-                    at: AT.into(),
-                });
-                let rows = case.read(&latest, expected).unwrap();
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].text, text);
-                assert_eq!((case.history.calls, case.history.restores), (1, 1));
-            }
+        for expected in [0, 1] {
+            let mut case = ReaderCase::new(SEEN);
+            let text = "A long unique synthetic question about an English sentence.";
+            let latest = page(vec![message("left", text)], 0);
+            let mut older = through(0);
+            older.push(message("left", text));
+            case.history.older = Some(Older {
+                rows: page(older, 1),
+                shift: Some(-1),
+                at: AT.into(),
+            });
+            let rows = case.read(&latest, expected).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].text, text);
+            assert_eq!((case.history.calls, case.history.restores), (1, 1));
         }
     }
 
     #[test]
     fn fs_read_140_badge_surplus() {
-        let mut case = ReaderCase::new("shadow", SEEN);
+        let mut case = ReaderCase::new(SEEN);
         let mut shown = through(2);
         shown.extend([
             message("center", "11:59"),
@@ -1288,27 +1135,25 @@ mod tests {
         assert_eq!(sequence::counted(&new), 3);
         assert_photos(&new[..2], 2);
         assert_eq!(case.history.calls, 0);
-        let mut exact = ReaderCase::new("shadow", SEEN);
+        let mut exact = ReaderCase::new(SEEN);
         assert_eq!(exact.read(&latest, 3).unwrap().len(), 5);
     }
 
     #[test]
     fn fs_read_141_expiry_and_same_screen() {
         let latest = page(through(2), 0);
-        for mode in MODES {
-            let mut at_limit = ReaderCase::new(mode, "2026-01-15T09:00:00+09:00");
-            at_limit.retry(&latest, 8, SHORT_PHOTOS);
-            let mut expired = ReaderCase::new(mode, "2026-01-15T08:59:59+09:00");
-            assert_photos(&expired.read(&latest, 8).unwrap(), 2);
-            assert_eq!(expired.history.calls, 0);
-            let mut same = ReaderCase::new(mode, SEEN);
-            same.signature = "old";
-            let old = page(through(0), 0);
-            same.retry(&old, 8, SAME_BADGE);
-            assert!(same.read(&old, 8).unwrap().is_empty());
-            assert_eq!(same.history.calls, 0);
-        }
-        let mut unconfirmed = ReaderCase::new("shadow", SEEN);
+        let mut at_limit = ReaderCase::new("2026-01-15T09:00:00+09:00");
+        at_limit.retry(&latest, 8, SHORT_PHOTOS);
+        let mut expired = ReaderCase::new("2026-01-15T08:59:59+09:00");
+        assert_photos(&expired.read(&latest, 8).unwrap(), 2);
+        assert_eq!(expired.history.calls, 0);
+        let mut same = ReaderCase::new(SEEN);
+        same.signature = "old";
+        let old = page(through(0), 0);
+        same.retry(&old, 8, SAME_BADGE);
+        assert!(same.read(&old, 8).unwrap().is_empty());
+        assert_eq!(same.history.calls, 0);
+        let mut unconfirmed = ReaderCase::new(SEEN);
         unconfirmed.bottom.confirmed = false;
         unconfirmed.bottom.gap = Some(392);
         for _ in 0..3 {

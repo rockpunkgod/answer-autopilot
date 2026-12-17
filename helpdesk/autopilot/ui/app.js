@@ -621,8 +621,7 @@ const FIELDS = [
     ['staff_names', '老师名字关键词', 'list', '名字包含这些词的人视为老师，不当作学生提问；用逗号分隔'],
     ['wecom_cache_root', '企业微信文件目录', 'text', '题图原图从这里的 Cache\\Image 里找，例如 C:\\Users\\你\\Documents\\WXWork'],
     ['image_lookback_hours', '原图查找范围（小时）', 'number', ''],
-    ['read_cursor_mode', '已读位置', 'cursor', '默认并跑，仍按原算法读取。完成真实案例回放和测试群验收后再切换。'],
-    ['history_recovery_pages', '原算法最多回查（屏）', 'number', '先查 15、30 屏，仍未找到时按此上限回查。多证据模式最多回查 15 屏。'],
+    ['history_recovery_pages', '最多回查（屏）', 'number', '先查 15、30 屏，仍未找到时按此上限回查。'],
     ['min_chat_width', '聊天区最小宽度（像素）', 'number', '低于此宽度时提醒将企业微信窗口最大化，默认 1000。'],
     ['min_chat_height', '聊天区最小高度（像素）', 'number', '低于此高度时提醒将企业微信窗口最大化，默认 700。'],
     ['resync_after_hours', '超过多久不再往回翻（小时）', 'number', '上次读到的消息早于这么久（比如群关过一阵），就不往回翻，按当前画面重新同步：只处理最后一次老师回复之后的学生消息。默认 3；填 0 则总是往回翻。'],
@@ -639,8 +638,7 @@ pages.settings = {
     const field = ([key, label, type, hint]) => {
       if (key === 'min_chat_width' || key === 'min_chat_height') hint += s.chat_size_hint || '';
       let control;
-      if (type === 'cursor') control = `<select class="select" data-key="${key}">${[['legacy','原算法'],['shadow','原算法＋并跑报告'],['active','多证据定位']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
-      else if (type === 'printreader') control = `<select class="select" data-key="${key}">${[['local','仅在本机复读'],['joint','允许用清洗图补搜原卷']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
+      if (type === 'printreader') control = `<select class="select" data-key="${key}">${[['local','仅在本机复读'],['joint','允许用清洗图补搜原卷']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'bank') control = `<select class="select" data-key="${key}">${[['off','关闭'],['shadow','并跑记录'],['supplement','补充原卷']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'level') control = `<select class="select" data-key="${key}">${[['WARN','警告和报错'],['ERROR','只发报错']].map(([v,n]) => `<option value="${v}" ${s[key] === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
       else if (type === 'boolean') control = `<label class="switch"><input type="checkbox" data-key="${key}" ${s[key] ? 'checked' : ''}><span></span></label>`;

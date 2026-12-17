@@ -275,12 +275,8 @@ fn wait(stop: &AtomicBool, seconds: f64) {
 fn heartbeat(home: &Path) {
     let _ = fs::write(home.join("heartbeat"), iso());
 }
-fn read_config(cfg: &Settings) -> (String, PathBuf, i64, Vec<String>) {
+fn read_config(cfg: &Settings) -> (PathBuf, i64, Vec<String>) {
     (
-        cfg.values["read_cursor_mode"]
-            .as_str()
-            .unwrap_or("shadow")
-            .into(),
         cfg.values["wecom_cache_root"].as_str().unwrap_or("").into(),
         cfg.values["image_lookback_hours"].as_i64().unwrap_or(72),
         cfg.values["groups"]
@@ -297,9 +293,9 @@ pub mod routed;
 fn open_window(st: &Settings, stop: &Arc<AtomicBool>) -> Result<WindowService> {
     let (dll, models) = ocr_files(&std::env::current_exe().map_err(error)?);
     let ocr = PageOcr::open(&dll, &models).map_err(error)?;
-    let (mode, cache, hours, groups) = read_config(st);
+    let (cache, hours, groups) = read_config(st);
     let d = DesktopWindow::new(Window::new(), Arc::new(Mutex::new(ocr)), groups);
-    let mut nav = NativeNavigation::new(mode, cache, hours, Some(st.home.join("autopilot.db")));
+    let mut nav = NativeNavigation::new(cache, hours, Some(st.home.join("autopilot.db")));
     nav.ack_text = st.values["ack_text"].as_str().unwrap_or("收到").to_owned();
     let home = st.home.clone();
     nav.heartbeat = Some(Box::new(move || heartbeat(&home)));
@@ -887,9 +883,8 @@ pub fn run_with_idle(
                     )?;
                 }
                 if let Some(ui) = &mut window {
-                    let (mode, cache, hours, groups) = read_config(&st);
+                    let (cache, hours, groups) = read_config(&st);
                     ui.desktop.groups = groups;
-                    ui.navigation.read_cursor_mode = mode;
                     ui.navigation.cache_root = cache;
                     ui.navigation.lookback_hours = hours;
                     ui.navigation.ack_text =

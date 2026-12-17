@@ -1,7 +1,7 @@
 use super::*;
 use answer_autopilot::{
     config::Settings,
-    cursor::{delivery, fingerprint, locator, read_anchor, reader_data, reader_roles, state},
+    cursor::{delivery, fingerprint, read_anchor, reader_data, reader_roles},
     store::Store,
 };
 use rusqlite::Connection;
@@ -230,9 +230,6 @@ fn fs_read_052_blank_sender() {
         read_anchor::history_anchor(&with_photo, None, &photo_tail, at, "", false);
     assert_eq!(index, Some(1));
     assert_eq!(changes.reloaded[0].0, 2);
-    let saved = state::captured(&old_tail, at, &[]);
-    let obs = state::observations(&view, at, 0);
-    assert_eq!(locator::match_sequence(&obs, &saved, "")[0]["boundary"], 0);
 
     let home = tempfile::tempdir().unwrap();
     let mut settings = Settings::load(home.path());

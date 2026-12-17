@@ -179,7 +179,6 @@ mod not_found_tests {
         // leaving any screen to examine.
         let data = tempfile::tempdir().unwrap();
         let mut nav = NativeNavigation::new(
-            "default".into(),
             data.path().join("originals"),
             72,
             Some(data.path().join("autopilot.db")),
@@ -220,7 +219,6 @@ mod not_found_tests {
         // AA-064: sends that could not be confirmed in their own turn left nothing to examine.
         let data = tempfile::tempdir().unwrap();
         let mut nav = NativeNavigation::new(
-            "default".into(),
             data.path().join("originals"),
             72,
             Some(data.path().join("autopilot.db")),

@@ -558,8 +558,7 @@ impl Reader {
             self.scan_view(
                 &f,
                 l,
-                sidebar_checked
-                    && st.values["read_cursor_mode"].as_str().unwrap_or("shadow") == "shadow",
+                sidebar_checked,
                 backing_off.contains(g.as_str()),
                 previous_scan,
                 when,

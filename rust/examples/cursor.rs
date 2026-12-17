@@ -114,15 +114,6 @@ fn run(db: &mut Connection, v: &Value) -> Result<Value, Box<dyn std::error::Erro
             f::receipt_match(&v["first"], b),
             f::ledger_covers(&v["first"], &v["entry"])
         ]),
-        "locate" => locator::locate(
-            v["view"].as_array().ok_or("view")?,
-            &v["state"],
-            v["ledger"].as_array().ok_or("ledger")?,
-            s("ack"),
-            v["bottom"].as_bool().unwrap_or(true),
-            s("now"),
-            v["hours"].as_f64().unwrap_or(3.0),
-        ),
         "clocks" => {
             let mut rows = v["view"].as_array().ok_or("view")?.clone();
             locator::annotate_clocks(&mut rows, s("now"));

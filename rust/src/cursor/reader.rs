@@ -118,9 +118,7 @@ impl history::History for WindowHistory<'_> {
         let Some(mut p) = self.nav.older_for_read(self.d, self.g, last, self.step)? else {
             return Ok(None);
         };
-        if self.nav.read_cursor_mode == "shadow" {
-            p.restore_history_crop(last);
-        }
+        p.restore_history_crop(last);
         self.index += 1;
         let at = now();
         let parsed = self.nav.messages(self.d, &p, self.previous)?;
@@ -278,7 +276,7 @@ impl Reader {
                 0
             };
             let observed = nav.messages(d, &frame, previous)?;
-            let bottom = bottom.with_intake_photo(&nav.read_cursor_mode, &observed, &frame.layout);
+            let bottom = bottom.with_intake_photo(&observed, &frame.layout);
             let y = observed.chat;
             let edge = observed
                 .messages
@@ -349,7 +347,7 @@ impl Reader {
                 let (mut new, first) = got?;
                 let archive = history.archive.take();
                 drop(history);
-                nav.verify_view(d, g, &mut frame)?;
+                nav.verify_view(d, g)?;
                 if expected > 0 && !first && sequence::counted(&new) < expected {
                     notice(
                         db,
@@ -460,7 +458,7 @@ impl Reader {
         records::intake::open_records(db, d, nav, g, &st.home, &thumbs, stop)?;
         if !scrolled {
             self.set_read_view(g, Some(sig));
-            if confirmed_pair && nav.read_cursor_mode == "shadow" {
+            if confirmed_pair {
                 self.scheduling.animation =
                     super::navigation::reactions::ReactionView::from_read(g, &frame);
             }

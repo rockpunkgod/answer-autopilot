@@ -81,12 +81,9 @@ fn fs_read_136_same_stable_frame_only_confirms_a_complete_last_photo() {
         gap: Some(392),
         rounds: 1,
     };
-    let result = initial.with_intake_photo("shadow", &p, &layout);
+    let result = initial.with_intake_photo(&p, &layout);
     assert!(result.confirmed);
     assert_eq!(result.gap, Some(34));
-    for mode in ["active", "legacy"] {
-        assert!(!initial.with_intake_photo(mode, &p, &layout).confirmed);
-    }
     for state in [
         BottomEvidence {
             stable: false,
@@ -101,18 +98,18 @@ fn fs_read_136_same_stable_frame_only_confirms_a_complete_last_photo() {
             ..initial
         },
     ] {
-        assert!(!state.with_intake_photo("shadow", &p, &layout).confirmed);
+        assert!(!state.with_intake_photo(&p, &layout).confirmed);
     }
     for gap in [9, 10, 60, 61] {
         layout.composer.top = 459 + gap;
         assert_eq!(
-            initial.with_intake_photo("shadow", &p, &layout).confirmed,
+            initial.with_intake_photo(&p, &layout).confirmed,
             (10..=60).contains(&gap)
         );
     }
     layout.composer.top = 493;
     p.jump = true;
-    assert!(!initial.with_intake_photo("shadow", &p, &layout).confirmed);
+    assert!(!initial.with_intake_photo(&p, &layout).confirmed);
     p.jump = false;
     let original = p.messages[0].clone();
     for problem in 0..6 {
@@ -126,7 +123,7 @@ fn fs_read_136_same_stable_frame_only_confirms_a_complete_last_photo() {
             4 => item.extra = json!({}),
             _ => item.kind = "text",
         }
-        assert!(!initial.with_intake_photo("shadow", &p, &layout).confirmed);
+        assert!(!initial.with_intake_photo(&p, &layout).confirmed);
     }
 }
 #[test]

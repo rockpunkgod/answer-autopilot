@@ -132,7 +132,6 @@ impl Screen {
     }
 }
 pub struct NativeNavigation {
-    pub read_cursor_mode: String,
     pub cache_root: PathBuf,
     pub lookback_hours: i64,
     pub matcher: Arc<OriginalMatcher>,
@@ -148,9 +147,8 @@ pub struct NativeNavigation {
     after_send: Option<(String, Arc<RgbImage>)>,
 }
 impl NativeNavigation {
-    pub fn new(mode: String, root: PathBuf, hours: i64, db: Option<PathBuf>) -> Self {
+    pub fn new(root: PathBuf, hours: i64, db: Option<PathBuf>) -> Self {
         Self {
-            read_cursor_mode: mode,
             cache_root: root,
             lookback_hours: hours,
             matcher: Arc::new(OriginalMatcher::default()),
@@ -511,23 +509,8 @@ impl NativeNavigation {
         &mut self,
         d: &mut DesktopWindow,
         g: &str,
-        old: &mut Screen,
     ) -> Result<Screen> {
-        self.verify_page(d, g, old, None)
-    }
-    fn verify_page(
-        &mut self,
-        d: &mut DesktopWindow,
-        g: &str,
-        old: &mut Screen,
-        repaint: Option<&mut bool>,
-    ) -> Result<Screen> {
-        let mut new = self.capture_page(d, g, repaint)?;
-        if self.read_cursor_mode == "active" && !self.continuous(d, old, &mut new, true)? {
-            self.record_failure(d, g, "viewport_changed", None);
-            return Err(viewport("CHAT_MOVED_WHILE_READING"));
-        }
-        Ok(new)
+        self.capture_page(d, g, None)
     }
     pub fn latest(
         &mut self,
@@ -565,76 +548,66 @@ impl NativeNavigation {
         mut due: Option<&mut dyn FnMut() -> Result<bool>>,
     ) -> Result<Option<(Screen, BottomEvidence)>> {
         let mut f = self.capture(d, g)?;
-        let inspect_reactions = intake && self.read_cursor_mode == "shadow";
         let mut repainted = intake.then_some(false);
-        let active = self.read_cursor_mode == "active";
         let mut rounds = 0;
         let mut timeouts = 0;
-        let mut last_evidence = None;
-        for _ in 0..if active { 3 } else { 1 } {
-            let (mut same, mut stable, mut sent) = (false, false, false);
-            for _ in 0..25 {
-                self.beat();
-                sent = self.scroll_batch(d, &f, -60, intake)?;
-                timeouts = if sent { 0 } else { timeouts + 1 };
-                rounds += 1;
-                wait(350);
-                let mut next = self.capture_page(d, g, repainted.as_mut())?;
-                let same_window = f.frame.window == next.frame.window;
-                same = same_window && f.same(&next);
-                stable = same
-                    || same_window
-                        && (active || delivery)
-                        && self.continuous(d, &mut f, &mut next, false)?;
-                if !stable && inspect_reactions && sent && same_window
-                    && f.layout.chat == next.layout.chat && f.layout.composer == next.layout.composer
-                    && let Some(changes) = reactions::candidate(&f.bitmap, &next.bitmap, f.layout.chat)
-                    && f.parse_plain(d).is_ok() && next.parse_plain(d).is_ok()
-                    && let (Some(a), Some(b)) = (&f.plain, &next.plain)
-                    && let Some(pair) = reactions::verified_motion(changes, &f.bitmap, &next.bitmap, a, b)
-                {
-                    next.reactions = Some(pair);
-                    stable = true;
-                }
-                f = next;
-                if timeouts >= 2 {
-                    require_wheel(active || intake, sent)?;
-                }
-                if stable && sent || timeouts >= 2 {
-                    break;
-                }
-                if yield_initial_read(stable, sent, rounds, &mut due)? {
-                    return Ok(None);
-                }
+        let (mut same, mut stable, mut sent) = (false, false, false);
+        for _ in 0..25 {
+            self.beat();
+            sent = self.scroll_batch(d, &f, -60, intake)?;
+            timeouts = if sent { 0 } else { timeouts + 1 };
+            rounds += 1;
+            wait(350);
+            let mut next = self.capture_page(d, g, repainted.as_mut())?;
+            let same_window = f.frame.window == next.frame.window;
+            same = same_window && f.same(&next);
+            stable = same
+                || same_window
+                    && delivery
+                    && self.continuous(d, &mut f, &mut next, false)?;
+            if !stable && intake && sent && same_window
+                && f.layout.chat == next.layout.chat && f.layout.composer == next.layout.composer
+                && let Some(changes) = reactions::candidate(&f.bitmap, &next.bitmap, f.layout.chat)
+                && f.parse_plain(d).is_ok() && next.parse_plain(d).is_ok()
+                && let (Some(a), Some(b)) = (&f.plain, &next.plain)
+                && let Some(pair) = reactions::verified_motion(changes, &f.bitmap, &next.bitmap, a, b)
+            {
+                next.reactions = Some(pair);
+                stable = true;
             }
-            let (mut jump, mut gap) = (false, None);
-            if stable && (self.read_cursor_mode != "legacy" || delivery && !same) {
-                let (composer, unit) = (f.layout.composer.top, scale(&f.layout));
-                if let Ok(chat) = f.parse_plain(d) {
-                    jump = chat.jump;
-                    gap = chat.bottom_gap(composer, unit);
-                }
+            f = next;
+            if timeouts >= 2 {
+                require_wheel(intake, sent)?;
             }
-            let ev = BottomEvidence {
-                confirmed: sent && stable && !jump && gap.is_some_and(|n| (10..=60).contains(&n)),
-                stable: stable && sent,
-                jump,
-                gap,
-                rounds,
-            };
-            if inspect_reactions && same && ev.confirmed && let Some(parsed) = &f.plain {
-                f.reactions = reactions::still(&f.bitmap, f.layout.chat, parsed);
+            if stable && sent || timeouts >= 2 {
+                break;
             }
-            if delivery && !same && !ev.confirmed {
-                return Err(viewport("发送回读未确认最新位置，稍后重查"));
+            if yield_initial_read(stable, sent, rounds, &mut due)? {
+                return Ok(None);
             }
-            if ev.confirmed || !active {
-                return Ok(Some((f, ev)));
-            }
-            last_evidence = Some(ev);
         }
-        self.record_failure(d, g, "bottom_unconfirmed", last_evidence);
-        Err(viewport("最新位置未确认，保留已读位置等待重试"))
+        let (mut jump, mut gap) = (false, None);
+        if stable {
+            let (composer, unit) = (f.layout.composer.top, scale(&f.layout));
+            if let Ok(chat) = f.parse_plain(d) {
+                jump = chat.jump;
+                gap = chat.bottom_gap(composer, unit);
+            }
+        }
+        let ev = BottomEvidence {
+            confirmed: sent && stable && !jump && gap.is_some_and(|n| (10..=60).contains(&n)),
+            stable: stable && sent,
+            jump,
+            gap,
+            rounds,
+        };
+        if intake && same && ev.confirmed && let Some(parsed) = &f.plain {
+            f.reactions = reactions::still(&f.bitmap, f.layout.chat, parsed);
+        }
+        if delivery && !same && !ev.confirmed {
+            return Err(viewport("发送回读未确认最新位置，稍后重查"));
+        }
+        Ok(Some((f, ev)))
     }
     fn per_notch(&self, g: &str, l: &Layout) -> f64 {
         self.notch.get(g).map(|k| k.0).unwrap_or(108. * scale(l))
@@ -701,8 +674,7 @@ impl NativeNavigation {
         mut repainted: Option<bool>,
     ) -> Result<Option<Screen>> {
         let page_notches = page_notches.max(1);
-        let active = self.read_cursor_mode == "active";
-        let base = self.verify_page(d, g, old, repainted.as_mut())?;
+        let base = self.capture_page(d, g, repainted.as_mut())?;
         let height = base.layout.chat.bottom - base.layout.chat.top;
         let known = self.notch.get(g).map(|n| n.0);
         let mut notches = if known.is_none_or(|p| p * page_notches as f64 <= height as f64 * 0.8) {
@@ -725,7 +697,6 @@ impl NativeNavigation {
             }
         }
         let sent = self.scroll(d, &base, notches)?;
-        let mut unsettled = None;
         for ms in [0, 800, 1500] {
             wait(ms);
             let mut page = self.capture_page(d, g, repainted.as_mut())?;
@@ -737,56 +708,32 @@ impl NativeNavigation {
                 // movement is measurable, or retry with the same read position.
                 continue;
             }
-            if !active {
-                let shift = self.observe_shift(g, &base, &page, notches);
-                let back = if shift == Some(-1) && notches > 1 {
-                    notches - (notches / 2).max(1)
-                } else if let (Some(s), Some(r)) = (shift, room) {
-                    if s > r + 4 {
-                        (notches - 1).min(
-                            ((s - r) as f64
-                                / (self.per_notch(g, &page.layout) as i32).max(1) as f64)
-                                .ceil() as i32,
-                        )
-                    } else {
-                        0
-                    }
+            let shift = self.observe_shift(g, &base, &page, notches);
+            let back = if shift == Some(-1) && notches > 1 {
+                notches - (notches / 2).max(1)
+            } else if let (Some(s), Some(r)) = (shift, room) {
+                if s > r + 4 {
+                    (notches - 1).min(
+                        ((s - r) as f64
+                            / (self.per_notch(g, &page.layout) as i32).max(1) as f64)
+                            .ceil() as i32,
+                    )
                 } else {
                     0
-                };
-                if back > 0 {
-                    let corrected = self.scroll(d, &page, -back)?;
-                    require_wheel(repainted.is_some(), corrected)?;
-                    wait(400);
-                    page = self.capture_page(d, g, repainted.as_mut())?;
-                    self.observe_shift(g, &base, &page, notches - back);
                 }
-                return Ok(Some(page));
+            } else {
+                0
+            };
+            if back > 0 {
+                let corrected = self.scroll(d, &page, -back)?;
+                require_wheel(repainted.is_some(), corrected)?;
+                wait(400);
+                page = self.capture_page(d, g, repainted.as_mut())?;
+                self.observe_shift(g, &base, &page, notches - back);
             }
-            if self.continuous(d, old, &mut page, false)? {
-                continue;
-            }
-            if self.continuous(d, old, &mut page, true)? {
-                unsettled = Some("CHAT_PAGE_NOT_SETTLED");
-                continue;
-            }
-            let (older, newer) = (page.complete(d)?, old.complete(d)?);
-            let n = receipts::overlap(&older, &newer, false, false);
-            if n > 0
-                && (older.len() > n
-                    || older[older.len() - n]["box"][1].as_i64().unwrap_or(0)
-                        > newer[0]["box"][1].as_i64().unwrap_or(0) + 4)
-            {
-                return Ok(Some(page));
-            }
-            self.observe_shift(g, &base, &page, notches);
-            unsettled = Some(PAGE_GAP);
+            return Ok(Some(page));
         }
-        if let Some(s) = unsettled {
-            self.record_failure(d, g, "viewport_changed", None);
-            return Err(viewport(s));
-        }
-        require_wheel(active || repainted.is_some(), sent)?;
+        require_wheel(repainted.is_some(), sent)?;
         Ok(None)
     }
 }
@@ -831,12 +778,10 @@ impl BottomEvidence {
     /// same stable frame again if the parser recovered its last full photo.
     pub(super) fn with_intake_photo(
         mut self,
-        mode: &str,
         parsed: &ParsedChat,
         layout: &Layout,
     ) -> Self {
-        if mode != "shadow"
-            || self.confirmed
+        if self.confirmed
             || !self.stable
             || self.jump
             || parsed.jump
@@ -987,7 +932,7 @@ impl Navigation for NativeNavigation {
 #[test]
 fn fs_read_076_history_progress_drives_the_existing_heartbeat() {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-    let mut nav = NativeNavigation::new("shadow".into(), PathBuf::new(), 3, None);
+    let mut nav = NativeNavigation::new(PathBuf::new(), 3, None);
     let time = Arc::new(AtomicUsize::new(0));
     let observed = Arc::new(AtomicUsize::new(0));
     let (clock, last) = (time.clone(), observed.clone());
@@ -1015,7 +960,7 @@ fn fs_read_146_only_completed_photo_materials_advance_the_heartbeat() {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    let mut nav = NativeNavigation::new("shadow".into(), PathBuf::new(), 3, None);
+    let mut nav = NativeNavigation::new(PathBuf::new(), 3, None);
     let ticks = Arc::new(AtomicUsize::new(0));
     let observed = ticks.clone();
     nav.heartbeat = Some(Box::new(move || {

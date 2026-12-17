@@ -60,9 +60,8 @@ impl WindowJobs {
             self.window = Some(open(st, &self.stop)?);
         }
         let ui = self.window.as_mut().unwrap();
-        let (mode, cache, hours, known) = read_config(st);
+        let (cache, hours, known) = read_config(st);
         ui.desktop.groups = known;
-        ui.navigation.read_cursor_mode = mode;
         ui.navigation.cache_root = cache;
         ui.navigation.lookback_hours = hours;
         ui.navigation.ack_text = st.values["ack_text"].as_str().unwrap_or("收到").into();
