@@ -11,6 +11,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 pub mod ballot;
+pub mod picture;
 pub struct Report {
     pub checked: Value,
     pub disputes: Value,
@@ -242,11 +243,14 @@ pub fn check(
         .collect();
     Ok(report)
 }
+/// What was confirmed or could not be checked, and separately the disagreements
+/// a teacher should look at. A question nobody re-read is not a disagreement.
 pub fn assessment(summary: &str, report: &Report, source: &Value) -> (Vec<String>, Vec<String>) {
     let final_answers = keys::summary_answers(summary, false);
     let mut notes = vec![];
     let mut warnings = vec![];
     let mut agree = vec![];
+    let mut pictured = vec![];
     for (n, it) in entries(&report.checked).chain(entries(&report.disputes)) {
         let collision = s(it, "collision");
         if !collision.is_empty() {
@@ -259,10 +263,16 @@ pub fn assessment(summary: &str, report: &Report, source: &Value) -> (Vec<String
         let letter = s(it, "letter");
         let answer = final_answers[n].as_str().unwrap_or("待定");
         if answer == letter {
-            agree.push(n.clone());
+            if truthy(&it["picture"]) { &mut pictured } else { &mut agree }.push(n.clone());
             continue;
         }
-        let strength = if truthy(&it["confirmed"]) {
+        if truthy(&it["upheld"]) {
+            notes.push(format!("第{n}题看原图独立作答选 {letter}，判决维持 {answer}"));
+            continue;
+        }
+        let strength = if truthy(&it["picture"]) {
+            "看原图独立作答选"
+        } else if truthy(&it["confirmed"]) {
             "两次原文复核均倾向"
         } else {
             "本地复核有分歧，待核对"
@@ -273,11 +283,10 @@ pub fn assessment(summary: &str, report: &Report, source: &Value) -> (Vec<String
             s(it, "reason")
         ));
     }
-    if !agree.is_empty() {
-        notes.push(format!(
-            "本地按原文复核相符：第{}题",
-            numbers(agree).join("、")
-        ));
+    for (way, agreed) in [("本地按原文", agree), ("看原图独立", pictured)] {
+        if !agreed.is_empty() {
+            notes.push(format!("{way}复核相符：第{}题", numbers(agreed).join("、")));
+        }
     }
     for (reason, present) in [("缺本卷完整定位", false), ("未得到可核实的引文", true)]
     {
@@ -288,7 +297,7 @@ pub fn assessment(summary: &str, report: &Report, source: &Value) -> (Vec<String
             .cloned()
             .collect::<Vec<_>>();
         if !ns.is_empty() {
-            warnings.push(format!("第{}题原文语义未核对（{reason}）", ns.join("、")));
+            notes.push(format!("第{}题原文语义未核对（{reason}）", ns.join("、")));
         }
     }
     (notes, warnings)

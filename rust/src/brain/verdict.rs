@@ -121,6 +121,18 @@ pub fn messages(
     user.push_str("\nreason 用对学生说话的口吻，一句话说清原文依据和另一个选项错在哪。需逐字引用时把引文放在 quote。不要提资料、作业帮、复核、投票、判定、模型、系统或程序。");
     (system_user(system, user.into()), quoted)
 }
+/// The reason is sent to the student: an overlong one ends at its last complete
+/// clause, never in the middle of a word or comparison (AA-182).
+fn whole_clauses(reason: &str, count: usize) -> &str {
+    let head = front(reason, count);
+    if head.len() == reason.len() {
+        return reason;
+    }
+    let end = head
+        .rfind(['。', '！', '？', '；'])
+        .or_else(|| head.rfind('，'));
+    end.map_or(head, |i| &head[..i])
+}
 pub fn parse(
     reply: &str,
     t: &Value,
@@ -189,7 +201,7 @@ pub fn parse(
         } else {
             front(answer, 60)
         };
-        let reason = front(reason, 120);
+        let reason = whole_clauses(reason, 240);
         out[n.to_string()] = if quote.is_empty() { json!([a, reason]) } else {
             json!([a, format!("“{quote}” {reason}"), quote])
         };

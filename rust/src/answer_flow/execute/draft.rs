@@ -24,6 +24,21 @@ fn cloze_source(ctx: &Review, q: &Value, t: &Value, body: &mut String) -> Result
     Ok(())
 }
 
+/// Original exercise pages may be attached to a DeepSeek request.
+fn originals(ctx: &Review) -> Result<bool> {
+    let probe = ledger::kv(ctx.db, "writing_vision_status")
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    Ok(choice_visual::original_pages_available(
+        truthy(&ctx.cfg.values["writing_vision"]),
+        ctx.cfg.values["deepseek_base_url"]
+            .as_str()
+            .unwrap_or_default(),
+        probes::vision_model(ctx.cfg),
+        &probe,
+    ))
+}
+
 fn prepare<T: Transport>(
     ctx: &Review,
     teacher: &mut Teacher<T>,
@@ -65,17 +80,7 @@ fn prepare<T: Transport>(
         }
         t["_semantic_tried"] = json!(wanted);
     }
-    let probe = ledger::kv(ctx.db, "writing_vision_status")
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    let direct = choice_visual::original_pages_available(
-        truthy(&ctx.cfg.values["writing_vision"]),
-        ctx.cfg.values["deepseek_base_url"]
-            .as_str()
-            .unwrap_or_default(),
-        probes::vision_model(ctx.cfg),
-        &probe,
-    );
+    let direct = originals(ctx)?;
     let mut pages = choice_visual::Pages::new();
     t["_choice_visual"] = choice_visual::notes(
         teacher.ocr,
@@ -136,6 +141,7 @@ pub(super) fn one<T: Transport>(
     let targets = s(t, "targets").split(['（', '(']).next().unwrap_or("");
     let numbers = question_numbers(targets).map_err(|e| e.to_string())?;
     let (facts, entire) = prepare(ctx, teacher, q, t, &numbers)?;
+    teacher.concluded.clear();
     let raw = teacher.answer(q, t, ctx.index, ctx.total)?;
     if raw.trim().is_empty() {
         return Err("EMPTY_COMPLETION".into());
@@ -151,6 +157,8 @@ pub(super) fn one<T: Transport>(
     };
     let (mut body, mut summary) = split(&answer);
     let mut details = Vec::new();
+    let mut remarks = Vec::new();
+    let mut supported = json!({});
     let mut reviewed = false;
     let mut deferred_mark = None;
     if is_writing(&kind) {
@@ -184,7 +192,16 @@ pub(super) fn one<T: Transport>(
                 && matches!(review_kind(t), "阅读理解" | "完形填空" | "七选五")
             {
                 match semantic::check(local, ctx.cfg, q, t, &target_summary) {
-                    Ok(result) => {
+                    Ok(mut result) => {
+                        if !result.unchecked.is_empty() && crate::planning::is_objective(&kind) && originals(ctx)? {
+                            let chosen = keys::summary_answers(&target_summary, false);
+                            let read = semantic::picture::review(&kind, &chosen, &mut result, |ns| {
+                                teacher.blind(q, t, ns)
+                            });
+                            if let Err(e) = read {
+                                ctx.event("INFO", &format!("看原图独立复核未完成：{e}"))?;
+                            }
+                        }
                         for (n, v) in result
                             .disputes
                             .as_object()
@@ -202,6 +219,7 @@ pub(super) fn one<T: Transport>(
                                 .into_iter()
                                 .flatten()
                                 .chain(disputes.as_object().into_iter().flatten())
+                                .filter(|(_, v)| !truthy(&v["picture"]))
                             {
                                 independent[n] = v["letter"].clone();
                             }
@@ -219,8 +237,17 @@ pub(super) fn one<T: Transport>(
                 (body, summary) = split(&again);
             }
             reviewed = true;
-            if let Some(result) = report {
-                details.extend(semantic::assessment(&summary, &result, &t["_semantic_items"]).1);
+            if let Some(mut result) = report {
+                for n in number_keys(&t["_picture_upheld"]) {
+                    if result.disputes.get(&n).is_some() {
+                        result.disputes[&n]["upheld"] = true.into();
+                    }
+                }
+                let (notes, warnings) =
+                    semantic::assessment(&summary, &result, &t["_semantic_items"]);
+                details.extend(warnings);
+                remarks.extend(notes);
+                supported = result.checked;
             }
         }
         if kind == "语法填空" && !checked_batch {
@@ -267,11 +294,16 @@ pub(super) fn one<T: Transport>(
         if !missing.is_empty() {
             details.push(format!("汇总缺少指定题号 {}", missing.join("、")));
         }
-        details.extend(
-            options::issues(q, t, &summary, &body)?
-                .iter()
-                .map(|v| v.reason()),
-        );
+        // The photo text may miss an option that a second reading of the page
+        // chose as well; that gap is noted without asking for a check.
+        let last = keys::summary_answers(&summary, false);
+        for issue in options::issues(q, t, &summary, &body)? {
+            let confirmed = issue.3 == "absent"
+                && supported[&issue.0]["letter"]
+                    .as_str()
+                    .is_some_and(|l| last[&issue.0] == l);
+            if confirmed { &mut remarks } else { &mut details }.push(issue.reason());
+        }
     }
     if truthy(&q["image_catalog"]) {
         let cleaned = segments::without_retake_requests(&body);
@@ -286,7 +318,8 @@ pub(super) fn one<T: Transport>(
         body = corrected;
         ctx.event("INFO", "已将语法讲解中的概括限定在适用条件内")?;
     }
-    let mut note = question_review::check_summary(&body, &summary, is_writing(&kind));
+    let mut note =
+        question_review::check_concluded(&body, &summary, is_writing(&kind), &teacher.concluded);
     let keyed = verdict::key_note(q, t, &summary);
     let review = (!note.starts_with("讲解与汇总相符") && !note.starts_with("无题号答案"))
         || !details.is_empty()
@@ -295,7 +328,7 @@ pub(super) fn one<T: Transport>(
     if !keyed.is_empty() {
         details.push(keyed);
     }
-    for d in &details {
+    for d in details.iter().chain(&remarks) {
         note.push('；');
         note.push_str(d);
     }

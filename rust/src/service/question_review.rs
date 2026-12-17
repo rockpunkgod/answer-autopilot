@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, LazyLock, Mutex},
 };
-pub use summary::check_summary;
+pub use summary::{check_concluded, check_summary};
 pub(crate) fn paper_marks(digest:&str)->&'static [Value]{parts(&SPEC["paper_marks"][digest])}
 pub use supplements::{disclose_pending_reference, queue_missing_photos, source_disclosure_parts};
 

@@ -225,7 +225,8 @@ pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prom
         } else {
             crate::materials::cache_makeup_note(q)
         };
-        for context in crate::worker::requested_material::guidance(q).as_deref().into_iter().chain(missing).chain(makeup.as_deref()) {
+        let marks = super::conclusions::wanted(s(&t["type"])).then_some(super::conclusions::GUIDANCE);
+        for context in crate::worker::requested_material::guidance(q).as_deref().into_iter().chain(missing).chain(makeup.as_deref()).chain(marks) {
             if let Some(content)=last["content"].as_array_mut() { content.push(json!({"type":"text","text":context})); }
             else {last["content"]=format!("{}\n\n{context}",s(&last["content"])).into();}
         }

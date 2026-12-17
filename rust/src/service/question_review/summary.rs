@@ -1,4 +1,5 @@
 use super::{re, rx};
+use crate::brain::conclusions::Conclusion;
 use std::collections::{HashMap, HashSet};
 fn prefix(s: &str, end: usize, n: usize) -> (usize, &str) {
     let idx = s[..end]
@@ -607,6 +608,17 @@ fn sentence_fills(body: &str, subtotal: &str) -> HashMap<String, [(String, bool)
 }
 
 pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
+    check_concluded(body, summary, writing, &[])
+}
+/// Compare the summary with the conclusion marked after each question. Only a
+/// question without a usable mark is judged from the wording (AA-184).
+pub fn check_concluded(
+    body: &str,
+    summary: &str,
+    writing: bool,
+    marks: &[Conclusion],
+) -> String {
+    let marks: Vec<_> = marks.iter().filter(|m| m.still_in(body)).collect();
     let sum = summary.trim();
     if sum.is_empty() {
         return "缺少汇总，无法核对".into();
@@ -688,6 +700,40 @@ pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
                 pending.push(n.clone());
                 continue;
             }
+            if unique
+                && let Some(mark) = marks
+                    .iter()
+                    .rev()
+                    .find(|m| m.number == *n && m.still_in(&exp))
+            {
+                let same = if l.is_empty() {
+                    // "2=had been moved, had been sealed" closes two blanks of one
+                    // sentence; the summary may list them one by one.
+                    std::iter::once(mark.answer.as_str())
+                        .chain(mark.answer.split([',', '，', '、', ';', '；']))
+                        .any(|a| crate::answer_flow::keys::answer_fits(w, a.trim(), true))
+                } else {
+                    mark.answer.starts_with(l.as_str())
+                        && !mark.answer[l.len()..].starts_with(|c: char| c.is_ascii_alphabetic())
+                };
+                // The mark must also agree with a plain "选 X" or "X最合适" in
+                // its own part.
+                let part = [mark.section.clone()];
+                let written = ["PICK", "ACCEPTED"]
+                    .iter()
+                    .filter(|_| !l.is_empty())
+                    .map(|k| conclusions_for(&part, &[k], Some(n)))
+                    .find(|v| !v.is_empty())
+                    .unwrap_or_default();
+                if !same {
+                    problems.push(format!("第{n}题讲成 {}，汇总是 {}", mark.answer, format!("{l} {w}").trim()));
+                } else if !written.is_empty() && !written.contains(l) {
+                    problems.push(format!("第{n}题正文选{}，汇总选{l}", written.join("、")));
+                } else {
+                    done.push(if l.is_empty() { format!("{n} {w}") } else { format!("{n}{l}") });
+                }
+                continue;
+            }
             let mut explicit = if l.is_empty() {
                 vec![]
             } else {
@@ -751,5 +797,51 @@ pub fn check_summary(body: &str, summary: &str, writing: bool) -> String {
         format!("讲解与汇总相符：{}", done.join("，"))
     } else {
         notes.join("；")
+    }
+}
+
+#[cfg(test)]
+mod conclusion_tests {
+    use super::*;
+    use crate::brain::conclusions::take;
+
+    fn note(reply: &str, summary: &str) -> String {
+        let (body, marks) = take(reply);
+        check_concluded(&body, summary, false, &marks)
+    }
+
+    #[test]
+    fn fs_verify_035_marks_settle_wordings_the_text_rules_cannot_read() {
+        let reply = "43这里看空后的 angry looks，感受是尴尬，选D embarrassed。frightened是害怕，confused是困惑，都不符合。〔43=D〕\n\n最后做29的词义题，A的Encouraged最贴。B的Forced程度过了，D的Allowed又太轻。〔29=A〕\n\n第5句第一空 leave 发生在前，用完成式，不用 to leave。〔56=to have left〕";
+        let summary = "43 D embarrassed，29 A Encouraged，56 to have left";
+        let (body, _) = take(reply);
+        assert!(check_summary(&body, summary, false).contains("没有对应结论"));
+        assert_eq!(note(reply, summary), "讲解与汇总相符：43D，29A，56 to have left");
+        // One mark can close both blanks of a sentence.
+        let two = "第2句两空都看过去时间点，动作先完成，又是被动，用过去完成时的被动。〔2=had been moved, had been sealed〕";
+        assert!(note(two, "2 had been moved").starts_with("讲解与汇总相符"));
+        assert!(note(two, "2 was moved").contains("汇总是 was moved"));
+    }
+
+    #[test]
+    fn fs_verify_035_marks_still_expose_a_real_mismatch() {
+        let reply = "第12题回到第二段，末句说的是结果，所以选 C。〔12=C〕\n\n第13题看转折后的句子，所以选 B。〔13=D〕";
+        let found = note(reply, "12 A early，13 D late");
+        assert!(found.contains("第12题讲成 C，汇总是 A early"), "{found}");
+        assert!(found.contains("第13题正文选B，汇总选D"), "{found}");
+        let accepted = "第14题比较四个选项，B最合适，其余都说过头。〔14=D〕";
+        assert!(note(accepted, "14 D late").contains("第14题正文选B，汇总选D"));
+        // Without marks the wording rules decide as before.
+        assert_eq!(
+            check_concluded("第12题选 C。", "12 A early", false, &[]),
+            check_summary("第12题选 C。", "12 A early", false)
+        );
+    }
+
+    #[test]
+    fn fs_verify_035_a_mark_from_a_replaced_draft_is_ignored() {
+        let (_, marks) = take("第12题看第二段的转折词，所以选 A。〔12=A〕");
+        let body = "第12题回到第三段，末句说的是结果，所以选 C。";
+        assert_eq!(check_concluded(body, "12 C late", false, &marks), "讲解与汇总相符：12C");
     }
 }

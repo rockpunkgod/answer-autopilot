@@ -199,6 +199,7 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
             transport: &mut requests,
             figure_reader: allow_figures.then_some(&ask),
             log: self.log,
+            concluded: Vec::new(),
         };
         Ok(answer_flow::execute::run(
             &context,

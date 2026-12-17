@@ -87,6 +87,7 @@ fn array_s(v:&Value,i:usize)->&str{v.get(i).and_then(Value::as_str).unwrap_or_de
 pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&str,summary:&str,disputes:&Value)->Result<Option<String>>{
     let method=t["type"]=="客观题方法"&&truthy(disputes)&&is_objective(review_kind(t));let grammar=t["type"]=="语法填空";
     t.as_object_mut().unwrap().shift_remove("_paper_conflicts");
+    t.as_object_mut().unwrap().shift_remove("_picture_upheld");
     if !(is_objective(s(t,"type"))||method)||summary.is_empty(){return Ok(None)}
     let original=summary_answers(summary,grammar);let mut ours=original.clone();let mut disputed=disputes.clone();let mut sum=summary.to_owned();
     let events=super::repairs::reading_events(q,t);if truthy(&events){let (b,sm,settled)=super::repairs::repair_reading_events(body,summary,&events,crate::intake_text::question_numbers(s(t,"targets")).unwrap_or_default().len()==1);
@@ -120,13 +121,17 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     if lines.is_empty()&&red_lines.is_empty()&&!truthy(&disputed){return Ok(None)}
     let semantic_only=truthy(&disputed)&&lines.is_empty()&&red_lines.is_empty();let mut evidence=red_lines;if analysis.is_empty()||checks.iter().any(|(_,f)|truthy(&f["wrong"])){evidence.extend(lines)}
     if truthy(&print){evidence.push(super::cloze::verified_notes(q,t))}if list(&verified_keys).iter().any(|k|k["image"].as_i64().is_some_and(|i|number_keys(&k["student_key"]).iter().any(|n|differing.contains(&(i,n.clone()))))){evidence.push(super::cloze::verified_notes(q,t))}
-    let mut semantic_numbers=BTreeSet::new();if let Some(m)=disputed.as_object(){let mut named=vec![];for(n,v)in m{if !sourced.contains(n){semantic_numbers.insert(n.clone());}evidence.push(format!("第{n}题另一种原文解读选 {}。所引原文：“{}”。理由：{}。独立核实原句所指、题干要求与两个选项；该解读也可能有误。",s(v,"letter"),s(v,"quote"),s(v,"reason")));named.push(format!("{n}{}",s(v,"letter")));}if !named.is_empty(){said.push(format!("原文语义复核 {}",named.join("、")));}}
+    let mut semantic_numbers=BTreeSet::new();if let Some(m)=disputed.as_object(){let mut named=vec![];for(n,v)in m{if !sourced.contains(n){semantic_numbers.insert(n.clone());}else if truthy(&v["picture"]){continue}evidence.push(format!("第{n}题另一种原文解读选 {}。所引原文：“{}”。理由：{}。独立核实原句所指、题干要求与两个选项；该解读也可能有误。",s(v,"letter"),s(v,"quote"),s(v,"reason")));named.push(format!("{n}{}",s(v,"letter")));}if !named.is_empty(){said.push(format!("原文语义复核 {}",named.join("、")));}}
     ours.as_object_mut().unwrap().retain(|n,_|sourced.contains(n)||semantic_numbers.contains(n));
     let head=format!("答案核对：讲解 {}，和{}不一致",before(&ours),said.join("；"));let name=ctx.cfg.values["verdict_model"].as_str().filter(|s|!s.trim().is_empty()).unwrap_or_else(||ctx.cfg.values["answer_model"].as_str().unwrap_or("")).trim();
     ctx.activity(&format!("答案和{}不一致，{name} 复核判定",said.iter().map(|v|v.split(' ').next().unwrap_or("")).collect::<Vec<_>>().join("、")))?;
-    let mut ballot_task=t.clone();if method{ballot_task["type"]=json!(review_kind(t))}ballot_task["semantic_numbers"]=json!(semantic_numbers.iter().filter_map(|n|n.parse::<i64>().ok()).collect::<Vec<_>>());
-    let evidence=json!(evidence);let votes=if semantic_only{1}else{3};let mut ballots=vec![];let mut errors=vec![];let mut all=vec![];
-    for i in 0..votes{if i==2&&settled_by_two(&all[0],&all[1],&ours){break}match model.verdict(q,&ballot_task,&ours,&evidence,&analysis,name){Ok(mut v)=>{
+    let mut ballot_task=t.clone();if method{ballot_task["type"]=json!(review_kind(t))}ballot_task["semantic_numbers"]=json!(semantic_numbers.iter().filter(|n|!truthy(&disputed[n.as_str()]["picture"])).filter_map(|n|n.parse::<i64>().ok()).collect::<Vec<_>>());
+    // A reading of the photo has no located sentence behind it. It changes the
+    // answer only when every vote of the judge agrees (AA-183).
+    let pictured=|n:&str|semantic_numbers.contains(n)&&truthy(&disputed[n]["picture"]);let any_picture=semantic_numbers.iter().any(|n|pictured(n));
+    let evidence=json!(evidence);let votes=if semantic_only&&!any_picture{1}else{3};let mut ballots=vec![];let mut errors=vec![];let mut all=vec![];
+    let upheld=|ballots:&[Value],n:&str|ballots.iter().filter(|b|b[n][0]==ours[n]).count()>=2;
+    for i in 0..votes{if i==2&&if any_picture{number_keys(&ours).iter().all(|n|pictured(n)&&upheld(&ballots,n))}else{settled_by_two(&all[0],&all[1],&ours)}{break}match model.verdict(q,&ballot_task,&ours,&evidence,&analysis,name){Ok(mut v)=>{
         if let Some(m) = v.as_object_mut() {
             if let Some(dropped) = m.shift_remove("_dropped") {
                 errors.extend(list(&dropped).iter().filter_map(Value::as_str).map(str::to_owned));
@@ -139,7 +144,13 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     let mut verdict=json!({});let mut tally=vec![];
     for n in number_keys(&ours){let answers:Vec<_>=ballots.iter().filter_map(|v|v.get(&n)).collect();let mut best=None;let mut count=0;
         for p in &answers{let similarity=answers.iter().filter(|v|answer_same(array_s(p,0),array_s(v,0))).count();if similarity>count{best=Some(*p);count=similarity}}
-        if let Some(v)=best&&count*2>votes&&(!semantic_numbers.contains(&n)||!array_s(v,1).trim().is_empty()&&(v[0]==ours[&n]||v[0]==disputed[&n]["letter"]&&!supporting_quote(&t["_semantic_items"][&n],array_s(v,2)).is_empty())){verdict[&n]=v.clone();}
+        // Local disputes alone take one vote; sharing the call with a photo
+        // reading must not raise their bar above the ballots that came back.
+        let quorum=if semantic_only{ballots.len()}else{votes};
+        if pictured(&n){
+            if let Some(v)=best&&count==votes&&v[0]==disputed[&n]["letter"]&&!array_s(v,1).trim().is_empty(){verdict[&n]=v.clone();}
+            else if upheld(&ballots,&n){verdict[&n]=ballots.iter().find(|b|b[&n][0]==ours[&n]).unwrap()[&n].clone();t["_picture_upheld"][&n]=json!(true);}
+        }else if let Some(v)=best&&count*2>quorum&&(!semantic_numbers.contains(&n)||!array_s(v,1).trim().is_empty()&&(v[0]==ours[&n]||v[0]==disputed[&n]["letter"]&&!supporting_quote(&t["_semantic_items"][&n],array_s(v,2)).is_empty())){verdict[&n]=v.clone();}
         tally.push(format!("第{n}题 {}",answers.iter().map(|v|array_s(v,0)).collect::<Vec<_>>().join("/")));
     }
     let tally=tally.join("；");
@@ -177,7 +188,7 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     }
     if paper.is_empty() {
         if !truthy(&verdict) { ctx.event("WARN",&format!("{head}；{decision}，按原来的发出"))?;return Ok(None) }
-        if number_keys(&verdict).iter().all(|n|answer_fits(s(&ours,n),array_s(&verdict[n],0),grammar)){ctx.event("WARN",&format!("{head}；{name} 复核维持原答案：{ruled}"))?;return Ok(None)}
+        if number_keys(&verdict).iter().all(|n|answer_fits(s(&ours,n),array_s(&verdict[n],0),grammar)){let settled=number_keys(&ours).iter().all(|n|truthy(&t["_picture_upheld"][n]));ctx.event(if settled{"INFO"}else{"WARN"},&format!("{head}；{name} 复核维持原答案：{ruled}"))?;return Ok(None)}
     }
     let mut fixed=json!({});for(n,a)in original.as_object().unwrap(){fixed[n]=verdict.get(n).cloned().unwrap_or_else(||json!([a,""]));}
     for &n in &paper { fixed[n] = json!([red[n], "按卷面红笔订正，结合原文讲清理由。"]); }

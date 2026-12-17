@@ -12,6 +12,8 @@ pub struct Teacher<'a,T:Transport>{
     pub transport:&'a mut T,
     pub figure_reader:Option<&'a Ask<'a>>,
     pub log:&'a Log,
+    /// Conclusion marks taken out of every draft of the current task.
+    pub concluded:Vec<super::conclusions::Conclusion>,
 }
 pub fn u2_reader<'a>(st:&'a Settings,usage:crate::usage::Usage,purpose:&'a str)->impl Fn(&Value,Option<&str>,Option<Duration>,u32)->PhotoResult<String> + Sync + 'a{
     move |m,effort,timeout,n|{
@@ -26,6 +28,20 @@ pub fn pages(v:&Value)->Pages{v.as_object().into_iter().flatten().filter_map(|(k
 pub fn pages_value(pages:&Pages)->Value{let mut out=json!({});for(n,qs)in pages{out[n.to_string()]=json!(qs);}out}
 fn ask_answer(tx:&mut impl Transport,model:&str,messages:&[Value],limit:Option<u64>)->Result<String,String>{
     tx.complete(Request{model,json:false,timeout:600,attempts:4,max_tokens:limit,purpose:"answer"},messages)
+}
+impl<T:Transport> Teacher<'_,T>{
+    /// Solve the given questions from the original pages without any earlier answer.
+    pub fn blind(&mut self,q:&Value,t:&Value,numbers:&BTreeSet<u32>)->Result<Value,String>{
+        let kind=s(&t["type"]);
+        let pages:Pages=items(&t["images"]).iter().filter_map(Value::as_i64).map(|n|(n,numbers.iter().copied().collect())).collect();
+        if pages.is_empty(){return Err("没有题面原图".into())}
+        let text=blind::request(t,numbers);
+        let Some(content)=choice_visual::page_content(self.ocr,q,&pages,&text,kind=="七选五",Some(&Pages::new())).map_err(|e|e.to_string())? else{return Err("题面原图未能读取".into())};
+        // The model whose image support was probed, not one that may drop pictures.
+        let model=probes::vision_model(self.st);
+        let reply=self.transport.complete(Request{model,json:true,timeout:300,attempts:2,max_tokens:None,purpose:"blind_review"},&blind::messages(content))?;
+        Ok(blind::parse(&reply,kind,numbers))
+    }
 }
 impl<T:Transport> Models for Teacher<'_,T>{
     fn answer(&mut self,q:&Value,t:&mut Value,index:usize,total:usize)->Result<String,String>{
@@ -65,6 +81,7 @@ impl<T:Transport> Models for Teacher<'_,T>{
                 let retry=conversation::conversation(self.ocr,spec,self.prompts,q,t,index,total)?;ask_answer(self.transport,teacher,&retry,None)?
             }
         }else{ask_answer(self.transport,teacher,&messages,None)?};
+        let text=if super::conclusions::wanted(&k){let (text,marks)=super::conclusions::take(&text);self.concluded.extend(marks);text}else{text};
         let cleaned=clean_answer(&k,&text);
         Ok(if let Some(pair)=super::spelling::pair(q,t) { pair.correct(&cleaned) } else { cleaned })
     }

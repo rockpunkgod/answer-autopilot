@@ -5157,6 +5157,33 @@
       "historical_ref": "AA-168，合成完形正文与分离选项表"
     },
     {
+      "case_id": "FS-VERIFY-034",
+      "domain": "verification",
+      "title": "发给学生的订正理由过长时停在完整分句，不断在半句",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_034_long_vote_reason_ends_at_a_complete_clause",
+      "historical_ref": "AA-182，第 842 单“而 live out 表示。”"
+    },
+    {
+      "case_id": "FS-VERIFY-035",
+      "domain": "verification",
+      "title": "讲解里的结论标记只供核对，不进学生消息，漏写或改写后退回原有核对",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::question_review::summary::conclusion_tests::fs_verify_035_marks_settle_wordings_the_text_rules_cannot_read",
+      "historical_ref": "AA-184，合成讲解，说法取自第 723、728 单一类"
+    },
+    {
+      "case_id": "FS-VERIFY-036",
+      "domain": "verification",
+      "title": "定位不到原文的题看原图独立再做，意见不同须三票一致才改答案",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_036_a_photo_reading_changes_the_answer_only_when_every_vote_agrees",
+      "historical_ref": "AA-183，第 761、735、841 单同类分歧"
+    },
+    {
       "case_id": "FS-VISION-079",
       "domain": "vision_text",
       "title": "同一完形行的低照度红笔、被划原选分别复核，保护相邻订正",
@@ -5195,6 +5222,26 @@
       "suite": "vision_lib",
       "test_name": "mark_geometry::row_marks::cloze::tests::fs_vision_082_dark_cross_without_coloured_arms_does_not_assign_a_grade",
       "historical_ref": "AA-168，合成暗光、明亮边栏和题号损坏表格"
+    },
+    {
+      "case_id": "FS-VISION-083",
+      "domain": "vision_text",
+      "title": "相邻两行的红笔连成一框时按所跨各行归题，不留在笔迹没到的行",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::row_marks::tests::fs_vision_083_joined_marks_belong_to_the_rows_they_cross",
+      "historical_ref": "AA-182，第 842 单，合成行位与笔迹"
+    },
+    {
+      "case_id": "FS-VISION-084",
+      "domain": "vision_text",
+      "title": "看图记录漏列的题旁有红笔字母时补列为错题，勾和行间笔迹不补",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "vision_lib",
+      "test_name": "mark_geometry::row_marks::tests::fs_vision_084_a_corrected_question_the_reader_left_out_is_listed",
+      "historical_ref": "AA-187，第 698、703 单，合成行位"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

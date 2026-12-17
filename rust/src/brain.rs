@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+pub mod blind;
+pub mod conclusions;
 pub mod turns;
 mod spelling;
 pub mod marking;

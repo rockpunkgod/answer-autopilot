@@ -280,6 +280,7 @@ fn reading_review_revises_only_the_scoped_factual_assertion() {
 }
 
 struct MockModels {
+    last_evidence: Value,
     last_fixed: Value,
     verdicts: VecDeque<Result<Value, String>>,
     answers: VecDeque<Result<String, String>>,
@@ -290,6 +291,7 @@ struct MockModels {
 impl MockModels {
     fn new(verdicts: Vec<Result<Value, String>>, answers: Vec<Result<String, String>>) -> Self {
         Self {
+            last_evidence: Value::Null,
             last_fixed: Value::Null,
             verdicts: verdicts.into(),
             answers: answers.into(),
@@ -318,10 +320,11 @@ impl Models for MockModels {
         _: &Value,
         _: &Value,
         _: &Value,
-        _: &Value,
+        evidence: &Value,
         _: &str,
         _: &str,
     ) -> Result<Value, String> {
+        self.last_evidence = evidence.clone();
         self.verdict_calls += 1;
         self.verdicts
             .pop_front()
@@ -1157,5 +1160,73 @@ fn fs_verify_025_unsettled_paper_rewrite() {
         assert!(task["_paper_conflicts"].get("39").is_none());
         assert_eq!(task["_paper_conflicts"]["38"]["mark"], "A");
         assert_eq!(task["_paper_conflicts"]["40"]["vote"][0], "D");
+    });
+}
+
+#[test]
+fn fs_verify_034_long_vote_reason_ends_at_a_complete_clause() {
+    use answer_autopilot::brain::verdict::parse;
+
+    let t = json!({"type":"完形填空","targets":"21"});
+    let ours = [(21, "A".to_owned())].into();
+    let reason = |text: &str| {
+        let vote = parse(
+            &json!({"21":{"answer":"A","reason":text}}).to_string(),
+            &t,
+            &ours,
+            &Default::default(),
+            |_, _| String::new(),
+        );
+        vote["21"][1].as_str().unwrap().to_owned()
+    };
+    let basis = "前文说他没有钱继续读书，".repeat(10);
+    // The old limit of 120 characters stopped right before the meaning of D.
+    let whole = format!("{basis}而 live out 表示实现梦想，和处境相反。");
+    assert!(whole.chars().count() > 120);
+    assert_eq!(reason(&whole), whole);
+    let long = format!("{}；后一句{}", basis, "补充说明这个处境".repeat(30));
+    assert_eq!(reason(&long), basis);
+    let commas = format!("{}{}", basis, "补充说明这个处境".repeat(30));
+    assert_eq!(reason(&commas), basis.trim_end_matches('，'));
+}
+
+#[test]
+fn fs_verify_036_a_photo_reading_changes_the_answer_only_when_every_vote_agrees() {
+    let dispute = json!({"39":{"letter":"A","quote":"a printed sentence","reason":"另一种解读","picture":true,"confirmed":true}});
+    let votes = |letters: &[&str]| {
+        letters
+            .iter()
+            .map(|l| Ok(json!({"39":[l,"这一句限定了方向。"]})))
+            .collect::<Vec<_>>()
+    };
+    // Two votes for the answer settle it; anything short of three against keeps it.
+    for (letters, calls, changed, upheld) in [
+        (["A", "A", "A"], 3, true, false),
+        (["A", "B", "A"], 3, false, false),
+        (["B", "A", "B"], 3, false, true),
+        (["B", "B", "A"], 2, false, true),
+    ] {
+        with_review(|ctx| {
+            let (mut q, mut t) = marked("阅读理解", "A");
+            q["grading"] = json!({});
+            let mut model =
+                MockModels::new(votes(&letters), vec![Ok("这题选 A。\n【汇总】39 A".into())]);
+            let revised =
+                verdict::check(ctx, &mut model, &q, &mut t, "这题选 B。", "39 B", &dispute)
+                    .unwrap();
+            assert_eq!(revised.is_some(), changed, "{letters:?}");
+            assert_eq!(model.verdict_calls, calls, "{letters:?}");
+            assert_eq!(model.answer_calls, usize::from(changed));
+            assert_eq!(t["_picture_upheld"]["39"] == true, upheld, "{letters:?}");
+        });
+    }
+    // A corrected question is judged on the correction alone.
+    with_review(|ctx| {
+        let (q, mut t) = marked("阅读理解", "C");
+        let mut model = MockModels::new(votes(&["B", "B", "B"]), vec![]);
+        verdict::check(ctx, &mut model, &q, &mut t, "这题选 B。", "39 B", &dispute).unwrap();
+        let evidence = model.last_evidence.to_string();
+        assert!(evidence.contains("手写订正为第39题 C"), "{evidence}");
+        assert!(!evidence.contains("另一种原文解读"), "{evidence}");
     });
 }
