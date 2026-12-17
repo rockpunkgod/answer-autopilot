@@ -4,6 +4,7 @@ mod impact;
 mod metrics;
 mod ops;
 mod verify;
+mod watch;
 
 use anyhow::{Result, bail};
 use std::{
@@ -48,9 +49,10 @@ fn dispatch() -> Result<i32> {
         "metrics" => metrics::run(&args),
         "ops" => ops::run(&args),
         "verify" => verify::run(&args),
+        "watch" => watch::run(&args),
         "--help" | "-h" | "help" => {
             println!(
-                "Answer Autopilot maintenance\n\nUsage: cargo aa <command> [options]\n\n  verify   Run a verification tier and write its reports\n  ops      Package, check, update or roll back an installation\n  bench    Measure and compare offline performance\n  metrics  Report business metrics from a read-only snapshot\n  impact   Analyze changed Rust modules\n\nUse <command> --help for details."
+                "Answer Autopilot maintenance\n\nUsage: cargo aa <command> [options]\n\n  verify   Run a verification tier and write its reports\n  ops      Package, check, update or roll back an installation\n  bench    Measure and compare offline performance\n  metrics  Report business metrics from a read-only snapshot\n  impact   Analyze changed Rust modules\n  watch    Compare pending fixes with production records\n\nUse <command> --help for details."
             );
             Ok(0)
         }

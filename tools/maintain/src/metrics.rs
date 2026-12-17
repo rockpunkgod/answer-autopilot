@@ -72,7 +72,7 @@ pub(crate) fn in_duty_now(home: &Path) -> Result<bool> {
     let end = now + chrono::Duration::seconds(1);
     Ok(!time::Duty::new(&cfg).intervals(now, end).is_empty())
 }
-fn open_readonly(path: &Path) -> Result<Connection> {
+pub(crate) fn open_readonly(path: &Path) -> Result<Connection> {
     let connect = |p: &Path, flags| -> Result<Connection> {
         let db = Connection::open_with_flags(p, flags)?;
         db.busy_timeout(Duration::from_secs(5))?;

@@ -1,0 +1,98 @@
+[
+  {
+    "task": "AA-181",
+    "title": "群底是撤回提示时发送一直等待",
+    "since": "2026-12-16T23:43:44+09:00",
+    "source": "events",
+    "fault": "发送回读未确认最新位置",
+    "scene": null
+  },
+  {
+    "task": "AA-175",
+    "title": "发送按钮迟迟不可用，草稿停在输入框",
+    "since": "2026-12-15T13:38:00+09:00",
+    "source": "events",
+    "fault": "COMPOSER_SEND_NOT_READY|COMPOSER_DRAFT_PRESERVED",
+    "scene": null
+  },
+  {
+    "task": "AA-176",
+    "title": "转发的聊天记录翻页无法衔接",
+    "since": "2026-12-15T13:38:00+09:00",
+    "source": "events",
+    "fault": "转发记录翻页无法唯一衔接",
+    "scene": "转发(?:的聊天)?记录"
+  },
+  {
+    "task": "AA-174",
+    "title": "表情加句点的昵称读成“1.”",
+    "since": "2026-12-15T13:38:00+09:00",
+    "source": "senders",
+    "fault": "^1\\.$",
+    "scene": null
+  },
+  {
+    "task": "AA-170",
+    "title": "读不出昵称的学生按图形身份建单",
+    "since": "2026-12-15T13:38:00+09:00",
+    "source": "senders",
+    "fault": "^wx-visual-",
+    "scene": null
+  },
+  {
+    "task": "AA-173",
+    "title": "首条用卷面姓名称呼学生",
+    "since": "2026-12-14T20:12:00+09:00",
+    "source": "first_messages",
+    "fault": "^＠[^ ]+ (?:[\\u4e00-\\u9fff]{2,3})同学[，,]",
+    "scene": "^＠"
+  },
+  {
+    "task": "AA-052",
+    "title": "两个群名相近时点开另一个群",
+    "since": "2026-12-12T00:00:00+09:00",
+    "source": "events",
+    "fault": "找不到这个群（标题读到“(?:27S|28E|28Y)",
+    "scene": null
+  },
+  {
+    "task": "AA-097",
+    "title": "归档推送失败后积压",
+    "since": "2026-12-12T00:00:00+09:00",
+    "source": "events",
+    "fault": "归档.{0,20}推送.{0,6}失败",
+    "scene": "归档 \\d+ 道题"
+  },
+  {
+    "task": "AA-092",
+    "title": "同一次读屏重复入库的消息合并",
+    "since": "2026-12-12T00:00:00+09:00",
+    "source": "events",
+    "fault": null,
+    "scene": "同一次读入的重复消息已合并"
+  },
+  {
+    "task": "AA-102",
+    "title": "照片里的英文被读成新学生",
+    "since": "2026-12-12T15:08:00+09:00",
+    "source": "events",
+    "fault": null,
+    "scene": "昵称行疑似正文|图片回声"
+  },
+  {
+    "task": "AA-182",
+    "title": "订正理由断在半句",
+    "since": null,
+    "source": "check_notes",
+    "fault": "(?:表示|说明|因为|而|和|是)）；投票",
+    "scene": null
+  },
+  {
+    "task": "AA-184",
+    "title": "讲解有结论却报没有对应结论",
+    "since": null,
+    "source": "check_notes",
+    "fault": "没有对应结论",
+    "scene": "讲解与汇总相符"
+  }
+]

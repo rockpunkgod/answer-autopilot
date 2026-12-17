@@ -68,7 +68,7 @@ Answer Autopilot 是在 Windows 企业微信桌面端无人值守运行的英语
 | 规划、作答与核验 | `rust/src/local_intent.rs`、`rust/src/planning/`、`rust/src/brain/`、`rust/src/answer_flow/`、`rust/src/worker/` | Ollama 九类意图、DeepSeek 规划作答、FTS5 原卷库、选项/文体/语义复核与三票判决 |
 | 分段与发送 | `rust/src/segments.rs`、`rust/src/cursor/delivery.rs`、`rust/src/cursor/ledger.rs`、`rust/src/cursor/queue.rs` | 分段与去机器味、群标题核对、发送账本、三态回读与中断恢复 |
 | 服务、工作台与运维 | `rust/src/service/`、`rust/src/workbench_router/`、`rust/src/overview.rs`、`rust/src/usage.rs`、`helpdesk/autopilot/ui/` | Supervisor/Keeper 看护、脱敏邮件告警、局域网远程接管、Web 工作台、用量账本 |
-| 工程化工具链 | `cargo aa verify`、`cargo aa metrics`、`cargo aa bench`、`cargo aa ops`、`cargo aa impact` | 分级测试与报告、量化业务指标、性能基准对比、发布/安全更新/回滚、影响范围分析 |
+| 工程化工具链 | `cargo aa verify`、`cargo aa metrics`、`cargo aa bench`、`cargo aa ops`、`cargo aa impact`、`cargo aa watch` | 分级测试与报告、量化业务指标、性能基准对比、发布/安全更新/回滚、影响范围分析 |
 
 ---
 
@@ -142,6 +142,9 @@ cargo aa bench --compare benchmarks/baseline.json
 
 # 6. 量化业务指标统计（严格只读，不影响线上库）
 cargo aa metrics --db <只读数据库路径> --out-json test-results/metrics.json --out-md test-results/metrics.md
+
+# 6b. 核对待验证的修复是否复现（严格只读，信号登记在 tests/watch_signals.json）
+cargo aa watch --db <只读数据库路径>
 
 # 7. 发布打包、演练与部署前检查（部署需显式 --confirm-deploy）
 cargo aa ops preflight --home <数据目录>
