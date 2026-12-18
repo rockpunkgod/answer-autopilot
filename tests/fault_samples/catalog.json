@@ -5371,6 +5371,16 @@
       "historical_ref": "AA-197，解析版本 9 升 10，合成长条气泡及旧版文字指纹"
     },
     {
+      "case_id": "FS-READ-164",
+      "domain": "reading",
+      "title": "有置顶通知的群里一次发来几张竖长照片，画面大半空白，翻页位移量不出来时仍能把两屏对上",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_sequence",
+      "test_name": "fs_read_164_tall_photos_under_a_pinned_notice_join_on_a_mostly_blank_page",
+      "historical_ref": "AA-200，2026-12-18 22:12 27S 3群三张竖长照片半小时没收进来；合成滚动画面，真实读屏帧只在本机重放、不入库"
+    },
+    {
       "case_id": "FS-VISION-086",
       "domain": "vision_text",
       "title": "只有一行字的长条截图能和缓存里的原图对上，同样形状、别的文字的气泡不会被当成图片",

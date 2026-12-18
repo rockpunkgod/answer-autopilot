@@ -230,6 +230,9 @@ pub fn history_page(
                     content_shift(&b, new_visible, &a, old_visible)
                         .filter(|&d| d > 1)
                         .map(|d| -d)
+                })
+                .or_else(|| {
+                    sparse_content_shift(&a, old_visible, &b, new_visible).filter(|&d| d > 0)
                 });
             for row in &mut rows {
                 row.pinned = true;
@@ -238,6 +241,37 @@ pub fn history_page(
         }
     }
     (rows, content_shift(old, old_chat, new, new_chat))
+}
+
+/// How far a pinned view moved, read from its rows when the pixel measurement gave none. A few
+/// narrow photos on an otherwise blank page compare alike at many displacements, so the
+/// measurement calls the page ambiguous; without it a pinned view asked for byte-equal copies,
+/// which a redrawn photo never is, and three tall photos sent together were not read for half
+/// an hour (27S 3群, 2026-12-18). Taken only from two or more different whole rows that end
+/// the older page and begin the newer one, all moved down by the same amount.
+fn landmark_shift(older: &[Bubble], newer: &[Bubble]) -> Option<i32> {
+    let page = older.first()?.page;
+    let head = newer
+        .iter()
+        .take_while(|m| m.coordinate_page.checked_add(1) == Some(page))
+        .count();
+    let newer = &newer[..head];
+    let n = receipts::overlap(&records(older), &records(newer), false, false);
+    let common = &older[older.len() - n..];
+    if !distinct_landmarks(common) {
+        return None;
+    }
+    let at = |b: &Bubble, i: usize| b.bounds[i] + if i % 2 == 1 { b.offset } else { 0 };
+    let moved = common[0].bounds[1] - at(&newer[0], 1);
+    (moved > 6
+        && common.iter().zip(newer).all(|(a, b)| {
+            a.kind == b.kind
+                && a.side == b.side
+                && !a.cut
+                && !b.cut
+                && (0..4).all(|i| (a.bounds[i] - at(b, i) - if i % 2 == 1 { moved } else { 0 }).abs() <= 6)
+        }))
+    .then_some(moved)
 }
 
 /// Actual screen displacement and a matching message both establish the same physical slot.
@@ -500,7 +534,7 @@ fn merge(older: &mut [Bubble], newer: &[Bubble], shift: Option<i32>) {
 pub fn join(mut older: Vec<Bubble>, newer: &[Bubble], shift: Option<i32>) -> Vec<Bubble> {
     let pinned = older.first().is_some_and(|m| m.pinned);
     if pinned
-        && let Some(d) = shift
+        && let Some(d) = shift.or_else(|| landmark_shift(&older, newer))
         && let Some(rows) = stitch_pinned(&older, newer, d)
     {
         return rows;
@@ -628,7 +662,7 @@ pub fn fresh_join(
     shift: Option<i32>,
 ) -> Option<Vec<Bubble>> {
     if older.first().is_some_and(|m| m.pinned) {
-        if let Some(d) = shift
+        if let Some(d) = shift.or_else(|| landmark_shift(&older, newer))
             && let Some(rows) = stitch_pinned(&older, all, d)
         {
             return Some(rows);

@@ -45,7 +45,7 @@ pub fn content_shift(
     new: &RgbImage,
     new_chat: Rect,
 ) -> Option<i32> {
-    measured(old, old_chat, new, new_chat, false)
+    measured(old, old_chat, new, new_chat, false, false)
 }
 
 /// Only a history read may use an exact match around one changing patch.
@@ -56,7 +56,21 @@ pub(crate) fn history_content_shift(
     new: &RgbImage,
     new_chat: Rect,
 ) -> Option<i32> {
-    measured(old, old_chat, new, new_chat, true)
+    measured(old, old_chat, new, new_chat, true, false)
+}
+
+/// For a history page under a pinned notice, once `content_shift` has given no answer. A few
+/// narrow photos on an otherwise blank page give one broad valley of errors: a displacement
+/// seven pixels off the true one still compares well, which the check above takes for a
+/// second candidate (27S 3群, 2026-12-18: 0.33 at the true 117 pixels, 1.63 at 124, next
+/// valley 2.17). Here only the best error outside that valley is a second candidate.
+pub fn sparse_content_shift(
+    old: &RgbImage,
+    old_chat: Rect,
+    new: &RgbImage,
+    new_chat: Rect,
+) -> Option<i32> {
+    measured(old, old_chat, new, new_chat, false, true)
 }
 
 fn measured(
@@ -65,6 +79,7 @@ fn measured(
     new: &RgbImage,
     new_chat: Rect,
     history: bool,
+    valley: bool,
 ) -> Option<i32> {
     if old_chat != new_chat || old.dimensions() != new.dimensions() || old.width() == 0 {
         return None;
@@ -119,10 +134,20 @@ fn measured(
     if errors[best] > 6. {
         return Some(-1);
     }
+    // The displacements around the best one that only get worse the further they are from it.
+    let (mut low, mut high) = (best.saturating_sub(6), best + 6);
+    if valley {
+        while low > 0 && errors[low - 1] >= errors[low] {
+            low -= 1;
+        }
+        while high + 1 < h && errors[high + 1].is_finite() && errors[high + 1] >= errors[high] {
+            high += 1;
+        }
+    }
     let other = errors
         .iter()
         .enumerate()
-        .filter(|(i, _)| i.abs_diff(best) > 6)
+        .filter(|(i, _)| *i < low || *i > high)
         .map(|(_, e)| *e)
         .fold(f32::INFINITY, f32::min);
     if other < errors[best] * 2. + 1. {

@@ -10,7 +10,10 @@ use super::{
     delivery::{Error, Result},
     desktop::DesktopWindow,
     documents, fingerprint, ledger,
-    navigation::{BottomEvidence, NativeNavigation, Screen, history_content_shift as content_shift},
+    navigation::{
+        BottomEvidence, NativeNavigation, Screen, history_content_shift as content_shift,
+        sparse_content_shift,
+    },
     photo_intake, read_anchor,
     reader_data::{self, Material},
     reader_roles::{self as roles, notice, s},

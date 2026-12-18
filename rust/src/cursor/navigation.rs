@@ -23,7 +23,7 @@ use chrono::Local;
 use image::RgbImage;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
-pub use shift::content_shift;
+pub use shift::{content_shift, sparse_content_shift};
 pub(crate) use shift::history_content_shift;
 use std::{
     collections::HashMap,

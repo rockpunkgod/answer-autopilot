@@ -644,3 +644,81 @@ fn fs_read_056_long_text_distinguishes_scroll_overlap_from_real_repetition() {
     assert_eq!(cropped.len(), 2);
     assert_eq!(cropped[0].name(), "同学甲");
 }
+
+#[test]
+fn fs_read_164_tall_photos_under_a_pinned_notice_join_on_a_mostly_blank_page() {
+    // 27S 3群, 2026-12-18 22:12: three tall photos sent together under the pinned notice were
+    // not read for half an hour. Narrow photos on a blank page compare alike at displacements
+    // a few pixels apart, so the pixel measurement called every scroll ambiguous; without it a
+    // pinned view asked for byte-equal copies, and a photo drawn again never is one.
+    use answer_autopilot::cursor::navigation::{content_shift, sparse_content_shift};
+    const WIDE: Rect = Rect { left: 0, top: 0, right: 240, bottom: 400 };
+    const SEEN: Rect = Rect { top: 30, ..WIDE };
+    // Two photos and a line of text, top to bottom: (first row, row after, left, right).
+    const BLOCKS: [(i32, i32, i32, i32); 3] = [(60, 200, 8, 24), (230, 370, 8, 28), (400, 416, 8, 60)];
+    let screen = |start: i32| {
+        RgbImage::from_fn(240, 400, |x, y| {
+            let (x, world) = (x as i32, y as i32 - 30 + start);
+            let ink = BLOCKS
+                .iter()
+                .position(|b| y >= 30 && (b.0..b.1).contains(&world) && (b.2..b.3).contains(&x));
+            // Each scroll draws the pictures again, one level differently.
+            let value = ink.map_or(if y < 30 { 230 } else { 245 }, |n| 40 + (x * 37 + n as i32 * 11 + 11) % 160 + i32::from(start == 50));
+            Rgb([value as u8; 3])
+        })
+    };
+    let row = |block: usize, start: i32| {
+        let (top, end, left, right) = BLOCKS[block];
+        let mut m = message(0, 0, if block == 2 { "老师讲一下这两篇的错题" } else { "" }, "Θ");
+        m.bounds = [left, top - start + 30, right - 1, end - start + 29];
+        if block < 2 {
+            m.kind = "image";
+            m.fingerprint = ["10011010", "01100101"][block].repeat(32);
+            m.thumb = Some(RgbImage::from_pixel(16, 140, Rgb([60 + 40 * block as u8; 3])));
+        }
+        m
+    };
+    // The newest screen cuts the first photo at the notice; one notch up all three rows show;
+    // further up the second photo is cut by the bottom edge and the first is the only row.
+    let (bottom, up, top) = (screen(110), screen(50), screen(-40));
+    let seen = |im: &RgbImage| image::imageops::crop_imm(im, 0, 30, 240, 370).to_image();
+    assert_eq!(content_shift(&seen(&bottom), SEEN, &seen(&up), SEEN), None, "the plain measurement is ambiguous here");
+    assert_eq!(sparse_content_shift(&seen(&bottom), SEEN, &seen(&up), SEEN), Some(60));
+    let latest = wrap_viewport(vec![row(1, 110), row(2, 110)], 0, (&bottom, WIDE, SEEN));
+    let (older, shift) = history_page(
+        vec![row(0, 50), row(1, 50), row(2, 50)],
+        1,
+        (&bottom, WIDE, SEEN),
+        (&up, WIDE, SEEN),
+    );
+    assert_eq!(shift, Some(60));
+    let boxes = |rows: &[answer_autopilot::cursor::reader::sequence::Bubble]| {
+        rows.iter().map(|m| (m.kind, m.bounds[1])).collect::<Vec<_>>()
+    };
+    let whole = [("image", 40), ("image", 210), ("text", 380)];
+    let joined = fresh_join(older.clone(), &latest, &latest, shift).unwrap();
+    assert_eq!(boxes(&joined), whole, "each photo once");
+    assert_eq!(boxes(&join(older.clone(), &latest, shift)), whole);
+    // The screen with a single photo adds nothing and breaks nothing.
+    let (single, moved) = history_page(vec![row(0, -40)], 2, (&up, WIDE, SEEN), (&top, WIDE, SEEN));
+    assert_eq!(moved, Some(90));
+    assert_eq!(fresh_join(single.clone(), &older, &joined, moved).unwrap().len(), 3);
+    assert_eq!(join(single.clone(), &joined, moved).len(), 3);
+
+    // Where even that measurement gives nothing, two different rows that moved by the same
+    // amount say how far the view went.
+    assert_eq!(boxes(&fresh_join(older.clone(), &latest, &latest, None).unwrap()), whole);
+    assert_eq!(boxes(&join(older.clone(), &latest, None)), whole);
+    // One photo alone does not, and neither do rows that moved by different amounts.
+    assert!(fresh_join(single, &older, &joined, None).is_none());
+    let mut uneven = row(2, 50);
+    uneven.bounds[1] += 20;
+    uneven.bounds[3] += 20;
+    let (apart, _) = history_page(
+        vec![row(0, 50), row(1, 50), uneven],
+        1,
+        (&bottom, WIDE, SEEN),
+        (&up, WIDE, SEEN),
+    );
+    assert!(fresh_join(apart, &latest, &latest, None).is_none());
+}
