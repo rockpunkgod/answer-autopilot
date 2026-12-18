@@ -6,6 +6,7 @@ pub mod keys;
 pub mod evidence;
 pub mod cloze;
 pub mod repairs;
+mod red_words;
 pub mod options;
 pub mod followup;
 pub mod gap_review;

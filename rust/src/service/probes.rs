@@ -127,6 +127,7 @@ pub fn u2_chat(
         timeout,
         attempts,
         purpose: "",
+        effort: None,
     };
     let log = super::log::Log::new(&s.home);
     let mut last = U2Error::Retry("U2_FAILED".into());
@@ -196,6 +197,7 @@ fn deepseek(
         timeout: Duration::from_secs(timeout),
         attempts: 1,
         purpose,
+        effort: None,
     };
     let log = super::log::Log::new(&s.home);
     completion::chat(
@@ -255,6 +257,46 @@ pub fn vision_model(s: &Settings) -> &str {
     } else {
         v
     }
+}
+/// Whether the photo reads once sent to U2-Flash go to the answer model's vision (AA-195).
+pub fn reads_with_deepseek(s: &Settings) -> bool {
+    string(s, "mark_reader") == "deepseek"
+}
+pub fn reader_model(s: &Settings) -> &str {
+    if reads_with_deepseek(s) { vision_model(s) } else { string(s, "u2_model") }
+}
+pub fn reader_name(s: &Settings) -> &'static str {
+    if reads_with_deepseek(s) { "DeepSeek" } else { "U2-Flash" }
+}
+/// One photo read with the prompts written for U2-Flash. Copying what is on a page
+/// needs little deliberation, so only a request for high effort gets it.
+pub fn deepseek_look(
+    s: &Settings,
+    usage: &Usage,
+    messages: &[Value],
+    timeout: Option<Duration>,
+    effort: Option<&str>,
+    attempts: u32,
+    purpose: &str,
+) -> Result<String, String> {
+    let wanted = effort.filter(|e| !e.is_empty()).unwrap_or_else(|| string(s, "u2_reasoning_effort"));
+    let opts = completion::Options {
+        base: string(s, "deepseek_base_url"),
+        model: vision_model(s),
+        json_mode: false,
+        max_tokens: None,
+        proxy_port: proxy(s),
+        timeout: timeout.unwrap_or_else(|| {
+            Duration::from_secs_f64(s.values["u2_timeout_seconds"].as_f64().unwrap_or(300.).max(1.))
+        }),
+        attempts: attempts.max(1),
+        purpose,
+        effort: Some(if matches!(wanted, "high" | "xhigh" | "max") { "high" } else { "low" }),
+    };
+    let log = super::log::Log::new(&s.home);
+    completion::chat(&opts, messages, &key(&s.home, "deepseek.key", "DEEPSEEK_API_KEY"), usage, |model, n, why| {
+        log.write("WARNING", "model", &format!("DeepSeek {model} look attempt {n} failed: {why}"))
+    })
 }
 pub fn probe_vision(s: &Settings) -> Result<bool, String> {
     if !matches!(

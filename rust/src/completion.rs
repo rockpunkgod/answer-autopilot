@@ -33,6 +33,8 @@ pub struct Options<'a> {
     pub timeout: Duration,
     pub attempts: u32,
     pub purpose: &'a str,
+    /// DeepSeek thinking depth, "low" or "high". None keeps the service default, which is high.
+    pub effort: Option<&'a str>,
 }
 
 pub struct Prepared {
@@ -65,6 +67,9 @@ pub fn prepare(opts: &Options<'_>, messages: &[Value]) -> Result<Prepared, Strin
     let mut body = json!({"model":opts.model,"messages":messages,"stream":false});
     if let Some(max) = opts.max_tokens {
         body["max_tokens"] = max.into();
+    }
+    if let Some(effort) = opts.effort {
+        body["reasoning_effort"] = effort.into();
     }
     if opts.json_mode {
         body["response_format"] = json!({"type":"json_object"});

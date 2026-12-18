@@ -39,6 +39,19 @@ fn originals(ctx: &Review) -> Result<bool> {
     ))
 }
 
+/// Whether a page of this task has no record from the grading pass.
+fn ungraded(q: &Value, t: &Value) -> bool {
+    let graded: BTreeSet<i64> = list(&q["grading"]["images"])
+        .iter()
+        .filter(|r| r["status"] == "GRADED")
+        .filter_map(|r| {
+            let page = list(&q["image_catalog"]).iter().rev().find(|p| p["id"] == r["message_id"]);
+            page.map_or(&r["image"], |p| &p["image_number"]).as_i64()
+        })
+        .collect();
+    list(&t["images"]).iter().filter_map(Value::as_i64).any(|n| !graded.contains(&n))
+}
+
 fn prepare<T: Transport>(
     ctx: &Review,
     teacher: &mut Teacher<T>,
@@ -124,6 +137,18 @@ fn prepare<T: Transport>(
             })
             .collect();
     }
+    // The transcript of a filled-in sheet mixes the student's handwriting into
+    // the printed sentence, or misreads the word in brackets. Whoever fills the
+    // blank has to see the paper (AA-193).
+    if direct && matches!(kind.as_str(), "语法填空" | "完形填空") {
+        let selected = set(&t["images"]);
+        pages = list(&q["image_catalog"])
+            .iter()
+            .filter(|p| truthy(&p["image_path"]))
+            .filter_map(|p| p["image_number"].as_i64().filter(|i| selected.contains(i)))
+            .map(|n| (n, numbers.iter().copied().collect()))
+            .collect();
+    }
     if !pages.is_empty() {
         t["_choice_pages"] = model::pages_value(&pages);
     }
@@ -142,7 +167,10 @@ pub(super) fn one<T: Transport>(
     let numbers = question_numbers(targets).map_err(|e| e.to_string())?;
     let (facts, entire) = prepare(ctx, teacher, q, t, &numbers)?;
     teacher.concluded.clear();
-    let raw = teacher.answer(q, t, ctx.index, ctx.total)?;
+    teacher.drafting = true;
+    let raw = teacher.answer(q, t, ctx.index, ctx.total);
+    teacher.drafting = false;
+    let raw = raw?;
     if raw.trim().is_empty() {
         return Err("EMPTY_COMPLETION".into());
     }
@@ -188,18 +216,40 @@ pub(super) fn one<T: Transport>(
             let target_summary = semantic::review_summary(t, &summary)?;
             let mut disputes = json!({});
             let mut report = None;
+            let blanks = kind == "语法填空";
             if truthy(&ctx.cfg.values["semantic_review_enabled"])
-                && matches!(review_kind(t), "阅读理解" | "完形填空" | "七选五")
+                && (blanks && truthy(&t["_choice_pages"])
+                    || matches!(review_kind(t), "阅读理解" | "完形填空" | "七选五"))
             {
-                match semantic::check(local, ctx.cfg, q, t, &target_summary) {
+                // The local text review has no rules for blanks; they go straight to the photo.
+                let local = if blanks {
+                    Ok(semantic::Report::unread(&keys::summary_answers(&target_summary, true)))
+                } else {
+                    semantic::check(local, ctx.cfg, q, t, &target_summary)
+                };
+                match local {
                     Ok(mut result) => {
                         if !result.unchecked.is_empty() && crate::planning::is_objective(&kind) && originals(ctx)? {
-                            let chosen = keys::summary_answers(&target_summary, false);
+                            let chosen = keys::summary_answers(&target_summary, blanks);
                             let read = semantic::picture::review(&kind, &chosen, &mut result, |ns| {
                                 teacher.blind(q, t, ns)
                             });
                             if let Err(e) = read {
                                 ctx.event("INFO", &format!("看原图独立复核未完成：{e}"))?;
+                            }
+                            let again = semantic::picture::recheck(&target_summary, &mut result, &kind);
+                            if !again.is_empty() {
+                                // Two readings out of three settle what the page shows.
+                                for _ in 0..2 {
+                                    let open = semantic::picture::unsettled(&result, &again, blanks);
+                                    if open.is_empty() {
+                                        break;
+                                    }
+                                    match teacher.blind(q, t, &open) {
+                                        Ok(next) => semantic::picture::confirm(&mut result, &next, &chosen, blanks),
+                                        Err(e) => ctx.event("INFO", &format!("看原图再次复核未完成：{e}"))?,
+                                    }
+                                }
                             }
                         }
                         for (n, v) in result
@@ -207,7 +257,11 @@ pub(super) fn one<T: Transport>(
                             .as_object()
                             .into_iter()
                             .flatten()
-                            .filter(|(_, v)| truthy(&v["confirmed"]))
+                            .filter(|(_, v)| truthy(&v["confirmed"]) && !truthy(&v["refuted"]))
+                            // The judge reads text only and cannot settle what a blank looks like.
+                            .filter(|(_, v)| {
+                                !truthy(&v["picture"]) || truthy(&v["twice"]) || !matches!(kind.as_str(), "语法填空" | "七选五" | "完形填空")
+                            })
                         {
                             disputes[n] = v.clone();
                         }
@@ -230,6 +284,44 @@ pub(super) fn one<T: Transport>(
                     Err(e) => details.push(format!("原文语义未核对：{e}")),
                 }
             }
+            t.as_object_mut().unwrap().shift_remove("_red_seen");
+            if matches!(kind.as_str(), "阅读理解" | "七选五" | "完形填空") && originals(ctx)? {
+                let chosen = keys::summary_answers(&target_summary, false);
+                let red = verdict::corrections(q, t, false);
+                let mut doubted: BTreeSet<u32> = number_keys(&red)
+                    .iter()
+                    .filter(|n| chosen.get(n.as_str()).is_some_and(|a| *a != red[n.as_str()]))
+                    .filter_map(|n| n.parse().ok())
+                    .collect();
+                // A page the grading pass never saw may carry corrections nobody has read.
+                let unread: BTreeSet<u32> = if ungraded(q, t) {
+                    number_keys(&chosen).iter().filter_map(|n| n.parse().ok()).filter(|n| !doubted.contains(n)).collect()
+                } else {
+                    BTreeSet::new()
+                };
+                let conflicts = doubted.clone();
+                // Before a second opinion goes to the judge, see whether the paper has
+                // already answered: the judge once voted 3 to 0 for the very letter the
+                // student had crossed out (ticket 592).
+                doubted.extend(number_keys(&disputes).iter().filter_map(|n| n.parse::<u32>().ok()));
+                let unread: BTreeSet<u32> = unread.into_iter().filter(|n| !doubted.contains(n)).collect();
+                doubted.extend(&unread);
+                if !doubted.is_empty() {
+                    ctx.activity("看两遍原图上题旁改写的字母")?;
+                    match crate::brain::marks::agreed(&doubted, &unread, || teacher.marks(q, t, &doubted)) {
+                        Ok(seen) => t["_red_seen"] = seen,
+                        Err(e) => {
+                            // Not confirmed, the first reading stays an opinion.
+                            let mut seen = json!({});
+                            for n in &conflicts {
+                                seen[n.to_string()] = "".into();
+                            }
+                            t["_red_seen"] = seen;
+                            ctx.event("INFO", &format!("题旁订正未能复读：{e}"))?
+                        }
+                    }
+                }
+            }
             if let Some(again) =
                 verdict::check(ctx, teacher, q, t, &body, &target_summary, &disputes)?
                     .filter(|s| !s.trim().is_empty())
@@ -240,11 +332,11 @@ pub(super) fn one<T: Transport>(
             if let Some(mut result) = report {
                 for n in number_keys(&t["_picture_upheld"]) {
                     if result.disputes.get(&n).is_some() {
-                        result.disputes[&n]["upheld"] = true.into();
+                        result.disputes[&n]["upheld"] = t["_picture_upheld"][&n].clone();
                     }
                 }
                 let (notes, warnings) =
-                    semantic::assessment(&summary, &result, &t["_semantic_items"]);
+                    semantic::assessment(&summary, &result, &t["_semantic_items"], kind == "语法填空");
                 details.extend(warnings);
                 remarks.extend(notes);
                 supported = result.checked;

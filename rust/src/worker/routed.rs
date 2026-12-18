@@ -63,6 +63,7 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
                     attempts: 4,
                     max_tokens: None,
                     purpose: purpose.unwrap_or("classify"),
+                    effort: None,
                 },
                 messages,
             )
@@ -200,6 +201,7 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
             figure_reader: allow_figures.then_some(&ask),
             log: self.log,
             concluded: Vec::new(),
+            drafting: false,
         };
         Ok(answer_flow::execute::run(
             &context,

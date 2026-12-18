@@ -97,7 +97,7 @@ pub fn unclear<T: Transport>(
     ) {
         paths.push(PathBuf::new());
     }
-    ctx.activity(&format!("U2-Flash 看图复核第 {target} {unit}的{source}"))?;
+    ctx.activity(&format!("看图复核第 {target} {unit}的{source}"))?;
     let mut read = || -> Result<(Value, Value, Value)> {
         let mut data = json!({});
         let mut todo = unknown.clone();

@@ -23,10 +23,14 @@ pub fn request(t: &Value, numbers: &BTreeSet<u32>) -> String {
         text.push_str(&format!("所在篇目：{}。", front(material, 120)));
     }
     text.push_str(&format!("独立做第 {} 题。", listed(numbers)));
+    let blanks = s(&t["type"]) == "语法填空";
     let mut template = json!({});
     for n in numbers {
-        template[n.to_string()] =
-            json!({"quote":"照片里的原文依据","reason":"一句话理由","answer":"选项字母"});
+        let row = &mut template[n.to_string()];
+        *row = json!({"quote":"照片里的原文依据","reason":"一句话理由","answer":if blanks { "所填的词" } else { "选项字母" }});
+        if !blanks {
+            row["option"] = "这个字母后面印的整句选项".into();
+        }
     }
     text.push_str(&format!("\n只输出 JSON：{template}"));
     text
@@ -39,7 +43,8 @@ pub fn messages(content: Value) -> Vec<Value> {
     ]
 }
 
-/// Keep only a plain option letter with the passage words it rests on.
+/// Keep only a plain option letter, or the words for a blank, with the
+/// passage words it rests on.
 pub fn parse(reply: &str, kind: &str, numbers: &BTreeSet<u32>) -> Value {
     let mut out = json!({});
     let Some(parsed) = reply.find('{').and_then(|start| {
@@ -55,12 +60,17 @@ pub fn parse(reply: &str, kind: &str, numbers: &BTreeSet<u32>) -> Value {
         };
         let letter = s(&row["answer"]).trim();
         let quote = s(&row["quote"]).trim();
-        if letter.len() == 1
-            && choices.contains(letter)
+        let plain = if kind == "语法填空" {
+            (1..=40).contains(&letter.len())
+                && letter.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b' ' | b'-' | b'\''))
+        } else {
+            letter.len() == 1 && choices.contains(letter)
+        };
+        if plain
             && quote.bytes().filter(u8::is_ascii_alphabetic).count() >= 8
         {
             out[n.to_string()] =
-                json!({"letter":letter,"quote":quote,"reason":s(&row["reason"]).trim()});
+                json!({"letter":letter,"quote":quote,"reason":s(&row["reason"]).trim(),"option":s(&row["option"]).trim()});
         }
     }
     out

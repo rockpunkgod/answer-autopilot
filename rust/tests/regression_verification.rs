@@ -489,7 +489,7 @@ fn fs_verify_033_cloze_change_blind_read_reorders_and_rewrites_only_the_dispute(
                 assert_eq!(verdict::corrections(&q, &t, false)["12"], "D");
             }
             let mut service = MockModels::new(
-                vec![Ok(vote.clone()), Ok(vote.clone())],
+                vec![Ok(vote.clone()), Ok(vote.clone()), Ok(vote.clone())],
                 vec![Ok("第12题原本安静，选 D quiet。\n【汇总】12 D quiet".into())],
             );
             let changed = verdict::check(
@@ -504,7 +504,8 @@ fn fs_verify_033_cloze_change_blind_read_reorders_and_rewrites_only_the_dispute(
             .unwrap()
             .unwrap();
             assert!(changed.ends_with("【汇总】12 D quiet"));
-            assert_eq!(service.verdict_calls, if marked { 2 } else { 1 });
+            // The correction on the paper ends the count at two; an opinion alone needs all three.
+            assert_eq!(service.verdict_calls, if marked { 2 } else { 3 });
             assert_eq!(service.answer_calls, 1);
             assert_eq!(service.last_fixed["12"][0], "D");
         }
@@ -618,7 +619,8 @@ fn fs_verify_004_seven_five_duplicate_option_guard_blocks_invalid_rewrite() {
     let disputes = json!({"37": {"letter": "A", "quote": passage, "reason": "semantic match"}});
 
     // Semantic verdict wants blank 37 -> A, which collides with blank 36 = A.
-    let mut models = MockModels::new(vec![Ok(json!({"37": ["A", "语义一致", passage]}))], vec![]);
+    let vote = || Ok(json!({"37": ["A", "语义一致", passage]}));
+    let mut models = MockModels::new(vec![vote(), vote(), vote()], vec![]);
     let out = verdict::check(
         &ctx,
         &mut models,
@@ -744,8 +746,10 @@ fn fs_verify_020_semantic_quote() {
             );
             assert!(warning(ctx).contains("复核没给出判定（缺原文引文）"));
             assert_eq!((failed.verdict_calls, failed.answer_calls), (1, 0));
-            let mut model =
-                MockModels::new(vec![Ok(valid)], vec![Ok("应选 C。\n【汇总】39 C".into())]);
+            let mut model = MockModels::new(
+                vec![Ok(valid.clone()), Ok(valid.clone()), Ok(valid)],
+                vec![Ok("应选 C。\n【汇总】39 C".into())],
+            );
             assert_eq!(
                 verdict::check(
                     ctx,
@@ -760,7 +764,7 @@ fn fs_verify_020_semantic_quote() {
                 .as_deref(),
                 Some("应选 C。\n【汇总】39 C")
             );
-            assert_eq!((model.verdict_calls, model.answer_calls), (1, 1));
+            assert_eq!((model.verdict_calls, model.answer_calls), (3, 1));
             let mut delivered = "应选 C。".to_owned();
             verdict::explain_paper_conflicts(ctx, &mut delivered, "39 C", &t).unwrap();
             assert_eq!(delivered, "应选 C。");
@@ -1228,5 +1232,260 @@ fn fs_verify_036_a_photo_reading_changes_the_answer_only_when_every_vote_agrees(
         let evidence = model.last_evidence.to_string();
         assert!(evidence.contains("手写订正为第39题 C"), "{evidence}");
         assert!(!evidence.contains("另一种原文解读"), "{evidence}");
+    });
+}
+
+// AA-193, ticket 611: the matched key, the student and the draft all said D. The local
+// review preferred B and a single vote rewrote the explanation.
+#[test]
+fn fs_verify_040_an_opinion_cannot_reopen_an_answer_the_paper_supports() {
+    let passage = "Some bubbles act similarly, moving freely in broad regions";
+    let dispute =
+        json!({"3":{"letter":"B","quote":passage,"reason":"另一种解读","confirmed":true}});
+    let vote = |letter: &str| Ok(json!({"3":[letter,"这一句说明了目的。",passage]}));
+    let task = || json!({"type":"阅读理解","targets":"3","images":[1],"_semantic_items":{"3":{"passage":passage}}});
+    with_review(|ctx| {
+        for q in [
+            json!({"answer_keys":[{"image":1,"key":"1.B；2.A；3.D；4.C","student_key":{"3":"D"},"passage":passage}]}),
+            json!({"image_catalog":[{"id":8,"image_number":1}],"grading":{"images":[{"message_id":8,"image":1,"status":"GRADED",
+                "materials":[{"type":"阅读理解","items":[{"number":"3","mark":"错","student":"A","correction":"D"}]}]}]}}),
+        ] {
+            let mut t = task();
+            let mut model = MockModels::new(vec![vote("B"), vote("B"), vote("B")], vec![]);
+            let out =
+                verdict::check(ctx, &mut model, &q, &mut t, "这题选 D。", "3 D", &dispute).unwrap();
+            assert!(out.is_none());
+            assert_eq!((model.verdict_calls, model.answer_calls), (0, 0), "{q}");
+            assert_eq!(t["_picture_upheld"]["3"], "source");
+        }
+        // Without such support every vote must agree, and the first one against ends it.
+        for (votes, calls, changed) in [
+            (["B", "B", "B"], 3, true),
+            (["B", "D", "B"], 2, false),
+            (["D", "B", "B"], 1, false),
+        ] {
+            let mut t = task();
+            let mut model = MockModels::new(
+                votes.iter().map(|l| vote(l)).collect(),
+                vec![Ok("这题选 B。\n【汇总】3 B".into())],
+            );
+            let out = verdict::check(
+                ctx,
+                &mut model,
+                &json!({}),
+                &mut t,
+                "这题选 D。",
+                "3 D",
+                &dispute,
+            )
+            .unwrap();
+            assert_eq!(
+                (model.verdict_calls, out.is_some()),
+                (calls, changed),
+                "{votes:?}"
+            );
+        }
+    });
+}
+
+// AA-192, tickets 455 and 731: the red word beside a grammar blank never reached the check.
+#[test]
+fn fs_verify_041_a_readable_red_word_questions_a_grammar_answer() {
+    let sheet = |red: &str, hint: &str| {
+        json!({"image_catalog":[{"id":8,"image_number":1}],"grading":{"images":[{"message_id":8,"image":1,"status":"GRADED",
+        "materials":[{"type":"语法填空","items":[{"number":"63","mark":"错","student":"which","correction":red,"hint":hint}]}]}]}})
+    };
+    let vote = || Ok(json!({"63":["and","祈使句加 and，后接结果。"]}));
+    with_review(|ctx| {
+        let task = || json!({"type":"语法填空","targets":"63","images":[1]});
+        let mut model = MockModels::new(
+            vec![vote(), vote(), vote()],
+            vec![Ok("第63空填 and。\n【汇总】63 and".into())],
+        );
+        let out = verdict::check(
+            ctx,
+            &mut model,
+            &sheet("and", ""),
+            &mut task(),
+            "第63空填 also。",
+            "63 also",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(out.as_deref(), Some("第63空填 and。\n【汇总】63 and"));
+        assert!(
+            model
+                .last_evidence
+                .to_string()
+                .contains("手写订正为第63题 and")
+        );
+        // Nothing to ask when the answer already fits, or when the handwriting is no answer.
+        for (q, answer) in [
+            (sheet("that", ""), "63 that/which"),
+            (sheet("hwv", ""), "63 how"),
+            (sheet("Which", "deliver"), "63 delivered"),
+        ] {
+            let mut model = MockModels::new(vec![], vec![]);
+            assert!(
+                verdict::check(
+                    ctx,
+                    &mut model,
+                    &q,
+                    &mut task(),
+                    "讲解。",
+                    answer,
+                    &json!({})
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(model.verdict_calls, 0, "{answer}");
+        }
+    });
+}
+
+// AA-194, tickets 592, 609 and 781: the grading pass reads a crossed-out letter as the
+// correction about as often as the real one. Two further readings of the page decide.
+#[test]
+fn fs_verify_044_a_correction_read_twice_decides_and_a_misreading_is_dropped() {
+    let q = json!({"image_catalog":[{"id":8,"image_number":1}],"grading":{"images":[{"message_id":8,"image":1,"status":"GRADED",
+        "materials":[{"type":"阅读理解","items":[{"number":"2","mark":"错","student":"A","correction":"C"}]}]}]}});
+    let task = |seen: Value| json!({"type":"阅读理解","targets":"2","images":[1],"_red_seen":seen});
+    let vote = |letter: &str| Ok(json!({"2":[letter,"这一句给出了原因。"]}));
+    let rewritten = || vec![Ok("这题选 C。\n【汇总】2 C".to_owned())];
+    with_review(|ctx| {
+        // Both readings see C: the explanation follows the paper and no judge is asked.
+        let mut t = task(json!({"2":"C"}));
+        let mut model = MockModels::new(vec![], rewritten());
+        let out =
+            verdict::check(ctx, &mut model, &q, &mut t, "这题选 A。", "2 A", &json!({})).unwrap();
+        assert_eq!(out.as_deref(), Some("这题选 C。\n【汇总】2 C"));
+        assert_eq!((model.verdict_calls, model.answer_calls), (0, 1));
+        assert_eq!(model.last_fixed["2"][0], "C");
+        assert!(warning(ctx).contains("两次看原图都读到订正 C"));
+        // Both readings see our own letter, or no rewritten letter: nothing to settle.
+        for seen in ["A", "-"] {
+            let mut t = task(json!({"2":seen}));
+            let mut model = MockModels::new(vec![], vec![]);
+            assert!(
+                verdict::check(ctx, &mut model, &q, &mut t, "这题选 A。", "2 A", &json!({}))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(model.verdict_calls, 0, "{seen}");
+            assert!(
+                t["_paper_conflicts"].is_null(),
+                "the student is not told of a correction nobody saw"
+            );
+        }
+        // A matched key decides which way the paper counts.
+        let keyed = |student: &str| {
+            let mut q = q.clone();
+            q["answer_keys"] = json!([{"image":1,"key":"1.B；2.X","student_key":{"2":student},"passage":"a synthetic passage"}]);
+            q
+        };
+        // The key backs our A against the red C: the judge is asked, and two votes keep A.
+        let mut t = task(json!({"2":"C"}));
+        let mut model = MockModels::new(vec![vote("A"), vote("A")], vec![]);
+        let out = verdict::check(
+            ctx,
+            &mut model,
+            &keyed("A"),
+            &mut t,
+            "这题选 A。",
+            "2 A",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            (model.verdict_calls, model.answer_calls, out.is_some()),
+            (2, 0, false)
+        );
+        // The key and the red C agree against our A: rewritten without a vote.
+        let mut t = task(json!({"2":"C"}));
+        let mut model = MockModels::new(vec![], rewritten());
+        let out = verdict::check(
+            ctx,
+            &mut model,
+            &keyed("C"),
+            &mut t,
+            "这题选 A。",
+            "2 A",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!((model.verdict_calls, out.is_some()), (0, true));
+        // Beside a firm correction, another question's second opinion still needs every vote.
+        let both = json!({"image_catalog":[{"id":8,"image_number":1}],"grading":{"images":[{"message_id":8,"image":1,"status":"GRADED",
+            "materials":[{"type":"阅读理解","items":[{"number":"2","mark":"错","student":"A","correction":"C"},{"number":"4","mark":"错","student":"B","correction":"D"}]}]}]}});
+        let opinion = json!({"3":{"letter":"B","quote":"a printed sentence","reason":"另一种解读","confirmed":true}});
+        let mut t = json!({"type":"阅读理解","targets":"2-4","images":[1],"_red_seen":{"2":"C"},"_semantic_items":{"3":{"passage":"a printed sentence"}}});
+        let ballot = |three: &str, four: &str| {
+            Ok(
+                json!({"3":[three,"这一句给出了原因。","a printed sentence"],"4":[four,"这一句给出了原因。"]}),
+            )
+        };
+        let mut model = MockModels::new(
+            vec![ballot("B", "D"), ballot("B", "D"), ballot("D", "D")],
+            vec![Ok("讲解。\n【汇总】2 C，3 D，4 D".into())],
+        );
+        verdict::check(
+            ctx,
+            &mut model,
+            &both,
+            &mut t,
+            "讲解。",
+            "2 A，3 D，4 A",
+            &opinion,
+        )
+        .unwrap();
+        assert_eq!(
+            model.verdict_calls, 3,
+            "two votes do not settle the opinion on question 3"
+        );
+        assert_eq!(
+            (
+                &model.last_fixed["2"][0],
+                &model.last_fixed["3"][0],
+                &model.last_fixed["4"][0]
+            ),
+            (&json!("C"), &json!("D"), &json!("D"))
+        );
+        // The readings differ: the first one is an opinion, and every vote must back it.
+        for (votes, changed) in [(["C", "C", "A"], false), (["C", "C", "C"], true)] {
+            let mut t = task(json!({"2":""}));
+            let mut model = MockModels::new(votes.iter().map(|l| vote(l)).collect(), rewritten());
+            let out = verdict::check(ctx, &mut model, &q, &mut t, "这题选 A。", "2 A", &json!({}))
+                .unwrap();
+            assert_eq!(
+                (model.verdict_calls, out.is_some()),
+                (3, changed),
+                "{votes:?}"
+            );
+            assert!(t["_paper_conflicts"].is_null());
+        }
+    });
+}
+
+// AA-194, ticket 588: the judge reads text only and upheld a blank the photo shows elsewhere.
+#[test]
+fn fs_verify_045_two_readings_of_the_photo_settle_a_grammar_blank() {
+    let dispute = json!({"1":{"letter":"and","quote":"study the local culture and create","reason":"横线在两个动词之间","picture":true,"confirmed":true,"twice":true,"direct":true}});
+    with_review(|ctx| {
+        let mut t = json!({"type":"语法填空","targets":"1","images":[1]});
+        let mut model = MockModels::new(vec![], vec![Ok("第1空填 and。\n【汇总】1 and".into())]);
+        let out = verdict::check(
+            ctx,
+            &mut model,
+            &json!({}),
+            &mut t,
+            "第1空填 study。",
+            "1 study",
+            &dispute,
+        )
+        .unwrap();
+        assert_eq!(out.as_deref(), Some("第1空填 and。\n【汇总】1 and"));
+        assert_eq!((model.verdict_calls, model.answer_calls), (0, 1));
+        assert_eq!(model.last_fixed["1"][0], "and");
     });
 }

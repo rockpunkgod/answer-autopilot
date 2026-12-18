@@ -206,6 +206,7 @@ mod tests {
             attempts: 4,
             max_tokens: Some(24_000),
             purpose: "answer",
+            effort: None,
         }
     }
     fn pages(label: &str, original: &str) -> [Value; 1] {

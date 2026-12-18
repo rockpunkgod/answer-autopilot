@@ -12,7 +12,7 @@ use std::{
     sync::LazyLock,
 };
 
-const GRADE: &str = "【看图判出的错题题号：U2-Flash 看照片判出学生做错的题，按图片和篇列出。看图判断，个别可能误判】";
+const GRADE: &str = "【看图判出的错题题号：看图模型看照片判出学生做错的题，按图片和篇列出。看图判断，个别可能误判】";
 fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }

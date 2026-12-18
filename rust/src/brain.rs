@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod blind;
+pub mod marks;
 pub mod conclusions;
 pub mod turns;
 mod spelling;
@@ -69,11 +70,18 @@ pub struct Request<'a> {
     pub attempts: u32,
     pub max_tokens: Option<u64>,
     pub purpose: &'a str,
+    pub effort: Option<&'a str>,
 }
 pub trait Transport {
     fn complete(&mut self, request: Request<'_>, messages: &[Value]) -> Result<String, String>;
     /// Called after a whole writing unit has been checked, including genre retries.
     fn writing_checked(&mut self, _accepted: bool) {}
+}
+/// Thinking depth of an answer: the setting lowers it for the first draft of a
+/// question with one definite answer. Essays and every rewrite keep the default.
+pub fn draft_effort<'a>(values: &'a serde_json::Map<String, Value>, drafting: bool, kind: &str) -> Option<&'a str> {
+    let set = values.get("answer_draft_effort").and_then(Value::as_str);
+    set.filter(|effort| drafting && conclusions::wanted(kind) && *effort == "low")
 }
 pub struct Hosted<'a> {
     pub settings: &'a Settings,
@@ -94,6 +102,7 @@ impl Transport for Hosted<'_> {
             timeout: Duration::from_secs(r.timeout),
             attempts: r.attempts,
             purpose: r.purpose,
+            effort: r.effort,
         };
         let token = key(&s.home, "deepseek.key", "DEEPSEEK_API_KEY");
         completion::chat(
@@ -167,6 +176,7 @@ pub fn human_sentence(
             attempts: 1,
             max_tokens: None,
             purpose: "human_sentence",
+            effort: None,
         },
         &system_user(prompt, sentence.into()),
     )?;
@@ -195,6 +205,7 @@ pub fn resend_request(
             attempts: 2,
             max_tokens: None,
             purpose: "resend_request",
+            effort: None,
         },
         &system_user(
             &prompt,
@@ -235,10 +246,52 @@ pub fn inventory(
             attempts: 1,
             max_tokens: Some(tokens),
             purpose: "inventory_writing",
+            // Sorting photos into essays passed the same checks at either depth (26 of 28).
+            effort: Some("low"),
         },
         &system_user(prompt, content.clone()),
     )?;
     serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod draft_effort_tests {
+    use super::*;
+
+    // AA-191: on 120 replayed tasks a low-effort first draft was as accurate as the
+    // default, so only that call is lowered. Rewrites follow a detected problem.
+    #[test]
+    fn fs_verify_038_only_the_first_objective_draft_thinks_less() {
+        let mut values: serde_json::Map<String, Value> =
+            serde_json::from_str(include_str!("settings_defaults.json")).unwrap();
+        for kind in ["阅读理解", "七选五", "完形填空", "语法填空"] {
+            assert_eq!(draft_effort(&values, true, kind), Some("low"), "{kind}");
+            assert_eq!(draft_effort(&values, false, kind), None, "a rewrite of {kind}");
+        }
+        for kind in ["应用文", "读后续写", "其他英语问题", "客观题方法", "听力"] {
+            assert_eq!(draft_effort(&values, true, kind), None, "{kind}");
+        }
+        values.insert("answer_draft_effort".into(), json!("high"));
+        assert_eq!(draft_effort(&values, true, "阅读理解"), None);
+
+        let mut opts = completion::Options {
+            base: "https://api.deepseek.com",
+            model: "deepseek-flash",
+            json_mode: false,
+            max_tokens: None,
+            proxy_port: None,
+            timeout: Duration::ZERO,
+            attempts: 0,
+            purpose: "answer",
+            effort: Some("low"),
+        };
+        let body = |opts: &completion::Options| -> Value {
+            serde_json::from_slice(&completion::prepare(opts, &[]).unwrap().body).unwrap()
+        };
+        assert_eq!(body(&opts)["reasoning_effort"], "low");
+        opts.effort = None;
+        assert!(body(&opts).get("reasoning_effort").is_none());
+    }
 }
 
 #[cfg(test)]

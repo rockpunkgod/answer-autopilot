@@ -9,12 +9,17 @@ pub fn corrections(q:&Value,t:&Value,verified_only:bool)->Value{
     let ids:BTreeSet<_>=photos.iter().filter_map(|p|p["id"].as_i64()).collect();let mut found:BTreeMap<i64,BTreeSet<String>>=BTreeMap::new();let grading=task_grading(q,t);
     for rec in list(&grading["images"]){if !ids.is_empty()&&rec["message_id"].as_i64().is_none_or(|i|!ids.contains(&i)){continue}for mat in list(&rec["materials"]){
         if is_objective(s(t,"type"))&&is_objective(s(mat,"type"))&&mat["type"]!=t["type"]{continue}
-        for it in list(&mat["items"]){if verified_only&&!truthy(&rec["original_review"])&&!truthy(&it["paired_mark_verified"]){continue}let l=s(it,"correction").trim_matches([' ','.']);let n=it["number"].as_i64().or_else(||s(it,"number").parse().ok());if it["mark"]=="错"&&yes("^[A-G]$",l)&&let Some(n)=n{found.entry(n).or_default().insert(l.into());}}
+        for it in list(&mat["items"]){if verified_only&&!truthy(&rec["original_review"])&&!truthy(&it["paired_mark_verified"]){continue}let l=s(it,"correction").trim_matches([' ','.']);let n=it["number"].as_i64().or_else(||s(it,"number").parse().ok());
+            let red=if t["type"]=="语法填空"{super::red_words::fill(l,s(it,"hint"))}else{yes("^[A-G]$",l).then(||l.to_owned())};
+            if it["mark"]=="错"&&let Some(red)=red&&let Some(n)=n{found.entry(n).or_default().insert(red);}}
     }}
     let targets=evidence::missing_targets(s(t,"targets"),"");let mut out=json!({});for(n,ls)in &found{if ls.len()==1{out[n.to_string()]=json!(ls.first().unwrap());}}
     if verified_only{let wanted=crate::intake_text::question_numbers(s(t,"targets")).unwrap_or_default().into_iter().map(|n|n.to_string()).collect();
         if let Some(sheet)=reading_transcript(&photos,&wanted,false){for(n,l)in sheet["reviewed_marks"].as_object().into_iter().flatten(){if found.get(&n.parse().unwrap_or(-1)).is_none_or(|ls|ls.len()==1&&ls.contains(l.as_str().unwrap_or(""))){out[n]=l.clone();}}}
     }else{for(n,it)in super::cloze::reviewed_items(q,t).as_object().into_iter().flatten(){out[n]=it[0].clone();}}
+    // Two more readings of the page: their letter replaces the first reading, and a
+    // correction neither of them found is dropped.
+    for(n,l)in t["_red_seen"].as_object().into_iter().flatten(){match l.as_str(){Some(crate::brain::marks::NONE)=>{out.as_object_mut().unwrap().shift_remove(n);},Some(l)if !l.is_empty()=>out[n]=json!(l),_=>{}}}
     if !targets.is_empty(){out.as_object_mut().unwrap().retain(|n,_|targets.contains(n))}out
 }
 fn task_grading<'a>(q:&'a Value,t:&Value)->Value{
@@ -84,6 +89,7 @@ pub fn explain_paper_conflicts(ctx: &Review, body: &mut String, summary: &str, t
 }
 fn before(answers:&Value)->String{number_keys(answers).iter().map(|n|format!("第{n}题 {}",s(answers,n))).collect::<Vec<_>>().join("，")}
 fn array_s(v:&Value,i:usize)->&str{v.get(i).and_then(Value::as_str).unwrap_or_default()}
+fn alike(a:&Value,b:&Value,grammar:bool)->bool{a==b||grammar&&answer_fits(a.as_str().unwrap_or(""),b.as_str().unwrap_or(""),true)}
 pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&str,summary:&str,disputes:&Value)->Result<Option<String>>{
     let method=t["type"]=="客观题方法"&&truthy(disputes)&&is_objective(review_kind(t));let grammar=t["type"]=="语法填空";
     t.as_object_mut().unwrap().shift_remove("_paper_conflicts");
@@ -95,9 +101,14 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     if !truthy(&ours){return Ok(None)}
     let print=super::cloze::reviewed_items(q,t);
     let red=corrections(q,t,false);
-    let corrected:Vec<_>=number_keys(&red).into_iter().filter(|n|ours.get(n).is_some()&&!answer_same(s(&ours,n),s(&red,n))).collect();
+    let corrected:Vec<_>=number_keys(&red).into_iter().filter(|n|ours.get(n).is_some()&&!super::semantic::picture::agrees(s(&ours,n),s(&red,n),grammar)&&!answer_same(s(&ours,n),s(&red,n))).collect();
+    // Read twice from the page, a correction outranks every opinion; read once and
+    // not confirmed, it is no more than an opinion itself (AA-194).
+    let seen=|n:&String,firm:bool|t["_red_seen"][n.as_str()].as_str().is_some_and(|l|l.is_empty()!=firm);
+    let firm:BTreeSet<String>=corrected.iter().filter(|n|seen(n,true)).cloned().collect();
+    let unsure:BTreeSet<String>=corrected.iter().filter(|n|seen(n,false)).cloned().collect();
     if !grammar {
-        for n in &corrected { t["_paper_conflicts"][n] = json!({"mark":red[n]}); }
+        for n in corrected.iter().filter(|n|!unsure.contains(*n)) { t["_paper_conflicts"][n] = json!({"mark":red[n]}); }
     }
     if truthy(&print)&&number_keys(&ours).iter().all(|n|print.get(n).is_some()){return super::cloze::check_reviewed(ctx,model,q,t,body,&sum,&print,&ours)}
     let mut sourced:BTreeSet<_>=corrected.iter().cloned().collect();let mut red_lines=vec![];let mut lines=vec![];let mut said=vec![];
@@ -118,20 +129,37 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     if lines.is_empty()&&let Some(primary)=own&&let Some(check)=key_conflicts(&sum,primary,grammar)&&!list(&check["absent"]).is_empty(){let absent=list(&check["absent"]);sourced.extend(absent.iter().map(|p|p[0].to_string()));let parsed=parse_key(s(primary,"key"));let order=number_keys(&parsed).iter().map(|n|s(&parsed,n)).collect::<Vec<_>>().join("、");let mine=absent.iter().map(|p|array_s(p,1)).collect::<Vec<_>>().join("、");
         key_questions.extend(absent.iter().map(|p|p[0].to_string()));
         lines.push(format!("作业帮找到的这篇原题（另一个版本，空的个数和学生试卷不同，题号对不上）答案依次是 {order}。已有答案的 {mine} 都不在其中。"));said.push(format!("作业帮原题答案依次是 {order}，讲解的 {mine} 都不在其中"));}
+    // Evidence ranks: a matched original key or the correction on the paper, then any
+    // model's second opinion. An opinion cannot reopen an answer they support (AA-193).
+    let mut backed:BTreeSet<String>=number_keys(&red).into_iter().filter(|n|ours.get(n).is_some()&&!corrected.contains(n)).collect();
+    let mut key_backed:BTreeSet<String>=BTreeSet::new();
+    for (img,check) in &checks{let wrong=list(&check["wrong"]);key_backed.extend(list(&check["pairs"]).iter().filter(|p|!wrong.contains(p)).map(|p|p[0].to_string()).filter(|n|img.is_none_or(|i|!differing.contains(&(i,n.clone())))));}
+    backed.extend(key_backed.iter().cloned());
+    for n in backed.iter().filter(|n|!sourced.contains(*n)){if disputed.as_object_mut().is_some_and(|m|m.shift_remove(n).is_some()){t["_picture_upheld"][n]="source".into();}}
     if lines.is_empty()&&red_lines.is_empty()&&!truthy(&disputed){return Ok(None)}
-    let semantic_only=truthy(&disputed)&&lines.is_empty()&&red_lines.is_empty();let mut evidence=red_lines;if analysis.is_empty()||checks.iter().any(|(_,f)|truthy(&f["wrong"])){evidence.extend(lines)}
+    let keyed=!lines.is_empty();let semantic_only=truthy(&disputed)&&lines.is_empty()&&red_lines.is_empty();let mut evidence=red_lines;if analysis.is_empty()||checks.iter().any(|(_,f)|truthy(&f["wrong"])){evidence.extend(lines)}
     if truthy(&print){evidence.push(super::cloze::verified_notes(q,t))}if list(&verified_keys).iter().any(|k|k["image"].as_i64().is_some_and(|i|number_keys(&k["student_key"]).iter().any(|n|differing.contains(&(i,n.clone()))))){evidence.push(super::cloze::verified_notes(q,t))}
-    let mut semantic_numbers=BTreeSet::new();if let Some(m)=disputed.as_object(){let mut named=vec![];for(n,v)in m{if !sourced.contains(n){semantic_numbers.insert(n.clone());}else if truthy(&v["picture"]){continue}evidence.push(format!("第{n}题另一种原文解读选 {}。所引原文：“{}”。理由：{}。独立核实原句所指、题干要求与两个选项；该解读也可能有误。",s(v,"letter"),s(v,"quote"),s(v,"reason")));named.push(format!("{n}{}",s(v,"letter")));}if !named.is_empty(){said.push(format!("原文语义复核 {}",named.join("、")));}}
+    let mut semantic_numbers=BTreeSet::new();if let Some(m)=disputed.as_object(){let mut named=vec![];for(n,v)in m{if !sourced.contains(n){semantic_numbers.insert(n.clone());}else if truthy(&v["picture"]){continue}if truthy(&v["direct"])&&truthy(&v["picture"]){named.push(format!("{n}{}",s(v,"letter")));continue}evidence.push(format!("第{n}题另一种原文解读{} {}。所引原文：“{}”。理由：{}。独立核实原句所指、题干要求与两个选项；该解读也可能有误。",if grammar{"填"}else{"选"},s(v,"letter"),s(v,"quote"),s(v,"reason")));named.push(format!("{n}{}",s(v,"letter")));}if !named.is_empty(){said.push(format!("原文语义复核 {}",named.join("、")));}}
     ours.as_object_mut().unwrap().retain(|n,_|sourced.contains(n)||semantic_numbers.contains(n));
     let head=format!("答案核对：讲解 {}，和{}不一致",before(&ours),said.join("；"));let name=ctx.cfg.values["verdict_model"].as_str().filter(|s|!s.trim().is_empty()).unwrap_or_else(||ctx.cfg.values["answer_model"].as_str().unwrap_or("")).trim();
-    ctx.activity(&format!("答案和{}不一致，{name} 复核判定",said.iter().map(|v|v.split(' ').next().unwrap_or("")).collect::<Vec<_>>().join("、")))?;
+    ctx.activity(&format!("答案和{}不一致，正在核对",said.iter().map(|v|v.split(' ').next().unwrap_or("")).collect::<Vec<_>>().join("、")))?;
     let mut ballot_task=t.clone();if method{ballot_task["type"]=json!(review_kind(t))}ballot_task["semantic_numbers"]=json!(semantic_numbers.iter().filter(|n|!truthy(&disputed[n.as_str()]["picture"])).filter_map(|n|n.parse::<i64>().ok()).collect::<Vec<_>>());
-    // A reading of the photo has no located sentence behind it. It changes the
-    // answer only when every vote of the judge agrees (AA-183).
-    let pictured=|n:&str|semantic_numbers.contains(n)&&truthy(&disputed[n]["picture"]);let any_picture=semantic_numbers.iter().any(|n|pictured(n));
-    let evidence=json!(evidence);let votes=if semantic_only&&!any_picture{1}else{3};let mut ballots=vec![];let mut errors=vec![];let mut all=vec![];
-    let upheld=|ballots:&[Value],n:&str|ballots.iter().filter(|b|b[n][0]==ours[n]).count()>=2;
-    for i in 0..votes{if i==2&&if any_picture{number_keys(&ours).iter().all(|n|pictured(n)&&upheld(&ballots,n))}else{settled_by_two(&all[0],&all[1],&ours)}{break}match model.verdict(q,&ballot_task,&ours,&evidence,&analysis,name){Ok(mut v)=>{
+    // A second opinion, from the photo or from the local text review, changes the
+    // answer only when every vote of the judge agrees (AA-183, AA-193). One vote
+    // against the change therefore ends a local dispute.
+    let pictured=|n:&str|semantic_numbers.contains(n)&&truthy(&disputed[n]["picture"]);
+    let twice=|n:&str|pictured(n)&&truthy(&disputed[n]["direct"]);
+    // Nothing is left for the judge when the page itself has answered.
+    let settled=!keyed&&corrected.iter().all(|n|firm.contains(n)&&!key_backed.contains(n))&&semantic_numbers.iter().all(|n|twice(n));
+    // The judge is asked only what the page has not already answered.
+    let mut asked=ours.clone();asked.as_object_mut().unwrap().retain(|n,_|!twice(n)&&!(firm.contains(n)&&!key_backed.contains(n)));
+    // These change only when every vote backs the other answer, so one vote against ends the count.
+    let strict=|n:&String|unsure.contains(n)||semantic_numbers.contains(n)&&!pictured(n);
+    let other=|n:&String|if unsure.contains(n){&red[n.as_str()]}else{&disputed[n.as_str()]["letter"]};
+    let any_picture=semantic_numbers.iter().any(|n|pictured(n)&&!twice(n));
+    let evidence=json!(evidence);let votes=if settled||asked.as_object().is_none_or(|m|m.is_empty()){0}else{3};let mut ballots:Vec<Value>=vec![];let mut errors=vec![];let mut all=vec![];
+    let upheld=|ballots:&[Value],n:&str|ballots.iter().filter(|b|alike(&b[n][0],&ours[n],grammar)).count()>=2;
+    for i in 0..votes{if i>0&&number_keys(&asked).iter().all(|n|strict(n)&&all.iter().any(|b:&Value|!alike(&b[n.as_str()][0],other(n),grammar))){break}if i==2&&if any_picture{number_keys(&asked).iter().all(|n|pictured(n)&&upheld(&ballots,n))}else{!number_keys(&asked).iter().any(|n|strict(n))&&settled_by_two(&all[0],&all[1],&asked)}{break}match model.verdict(q,&ballot_task,&asked,&evidence,&analysis,name){Ok(mut v)=>{
         if let Some(m) = v.as_object_mut() {
             if let Some(dropped) = m.shift_remove("_dropped") {
                 errors.extend(list(&dropped).iter().filter_map(Value::as_str).map(str::to_owned));
@@ -144,18 +172,18 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     let mut verdict=json!({});let mut tally=vec![];
     for n in number_keys(&ours){let answers:Vec<_>=ballots.iter().filter_map(|v|v.get(&n)).collect();let mut best=None;let mut count=0;
         for p in &answers{let similarity=answers.iter().filter(|v|answer_same(array_s(p,0),array_s(v,0))).count();if similarity>count{best=Some(*p);count=similarity}}
-        // Local disputes alone take one vote; sharing the call with a photo
-        // reading must not raise their bar above the ballots that came back.
-        let quorum=if semantic_only{ballots.len()}else{votes};
-        if pictured(&n){
-            if let Some(v)=best&&count==votes&&v[0]==disputed[&n]["letter"]&&!array_s(v,1).trim().is_empty(){verdict[&n]=v.clone();}
-            else if upheld(&ballots,&n){verdict[&n]=ballots.iter().find(|b|b[&n][0]==ours[&n]).unwrap()[&n].clone();t["_picture_upheld"][&n]=json!(true);}
-        }else if let Some(v)=best&&count*2>quorum&&(!semantic_numbers.contains(&n)||!array_s(v,1).trim().is_empty()&&(v[0]==ours[&n]||v[0]==disputed[&n]["letter"]&&!supporting_quote(&t["_semantic_items"][&n],array_s(v,2)).is_empty())){verdict[&n]=v.clone();}
+        // One vote for the answer settles a local dispute, so count the ballots cast.
+        let quorum=if semantic_only||strict(&n){ballots.len()}else{votes};
+        if twice(&n){verdict[&n]=json!([disputed[&n]["letter"],disputed[&n]["reason"],disputed[&n]["quote"]]);}
+        else if pictured(&n){
+            if let Some(v)=best&&count==votes&&alike(&v[0],&disputed[&n]["letter"],grammar)&&!array_s(v,1).trim().is_empty(){verdict[&n]=v.clone();}
+            else if upheld(&ballots,&n){verdict[&n]=ballots.iter().find(|b|alike(&b[&n][0],&ours[&n],grammar)).unwrap()[&n].clone();t["_picture_upheld"][&n]=json!(true);}
+        }else if let Some(v)=best&&count*2>quorum&&(!unsure.contains(&n)||count==votes||alike(&v[0],&ours[&n],grammar))&&(!semantic_numbers.contains(&n)||!array_s(v,1).trim().is_empty()&&(v[0]==ours[&n]||count==votes&&v[0]==disputed[&n]["letter"]&&!supporting_quote(&t["_semantic_items"][&n],array_s(v,2)).is_empty())){verdict[&n]=v.clone();}
         tally.push(format!("第{n}题 {}",answers.iter().map(|v|array_s(v,0)).collect::<Vec<_>>().join("/")));
     }
     let tally=tally.join("；");
     let ruled=format!("{}；投票 {tally}",number_keys(&verdict).iter().map(|n|format!("第{n}题 {}（{}）",array_s(&verdict[n],0),array_s(&verdict[n],1))).collect::<Vec<_>>().join("，"));
-    for n in &corrected {
+    for n in corrected.iter().filter(|n| !unsure.contains(*n)) {
         if !grammar && let Some(winner) = verdict.get(n) {
             let vote = ballots.iter().rev().map(|v| &v[n])
                 .filter(|v| v[0] == winner[0] && student_reason(v).is_some())
@@ -165,7 +193,9 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     }
     let mut paper = Vec::new();
     let mut decision = if truthy(&verdict) {
-        format!("{name} 判定 {ruled}")
+        if votes==0{format!("两次看原图一致，未送判决：{ruled}")}else{format!("{name} 判定 {ruled}")}
+    } else if votes == 0 {
+        "卷面订正两次读到同一个字母，未送判决".to_owned()
     } else if ballots.is_empty() {
         errors.sort();
         errors.dedup();
@@ -181,7 +211,15 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     };
     for n in &corrected {
         let mark = s(&red, n);
-        if verdict.get(n).is_some() || key_questions.contains(n) || !choices.contains(mark) { continue; }
+        if !choices.contains(mark) || unsure.contains(n) { continue; }
+        // A matched key on our side is the one thing that outranks the paper.
+        if firm.contains(n) && !key_backed.contains(n) {
+            if let Some(votes) = verdict.as_object_mut() { votes.shift_remove(n); }
+            decision.push_str(&format!("；第{n}题两次看原图都读到订正 {mark}，按卷面订正重写讲解"));
+            paper.push(n);
+            continue;
+        }
+        if key_questions.contains(n) || verdict.get(n).is_some() { continue; }
         let cause = if ballots.iter().any(|v| v.get(n).is_some()) { "意见不一" } else { "复核没给出判定" };
         decision.push_str(&format!("；第{n}题{cause}，按卷面红笔订正 {mark} 重写讲解"));
         paper.push(n);

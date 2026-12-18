@@ -574,6 +574,7 @@ const FIELDS = [
     ['model_proxy_port', '模型本机代理端口', 'number', '仅用于 DeepSeek 和 U2 官方模型请求。0 沿用原网络设置。'],
     ['classify_model', '判断用模型', 'model', '判断是不是问题、什么题型'],
     ['answer_model', '作答用模型', 'model', 'deepseek-reasoner 更准但更慢，deepseek-chat 更快'],
+    ['answer_draft_effort', '客观题初稿思考档位', 'text', 'low / high，默认 low。只用于阅读、七选五、完形、语法填空的第一稿；核对后重写、作文和规划始终用 high'],
     ['verdict_model', '答案核对判决模型', 'model', '复核老师订正、已定位的参考答案及有原文依据的语义分歧。仅有语义分歧时只判争议题，改判须引用本卷原句。留空用作答模型'],
   ]],
   ['本地意图与原文复核', [
@@ -591,6 +592,7 @@ const FIELDS = [
   ]],
   ['U2-Flash 看图判对错', [
     ['u2_enabled', '看图判对错', 'boolean', '判题型之前，把学生照片交给云知声 U2-Flash，读出每道题学生写了什么、红笔批改是对是错。学生只说“看看错因”时只讲错的题，讲解从学生原来的答案讲起。照片会上传到云知声；失败时照常按文字识别规划。'],
+    ['mark_reader', '看图用的模型', 'text', 'u2 / deepseek，默认 u2。deepseek 表示由作答模型按同样的步骤看图，不调用 U2-Flash；实测读得不比 U2 差，但每单约贵 0.4 元，仅供对比'],
     ['u2_model', '模型', 'text', '默认 u2-flash（U2-Flash-1118，能看图片）'],
     ['u2_reasoning_effort', '思考强度', 'text', 'none / minimal / low / medium / high / xhigh / max，默认 high；越高越准、越慢'],
     ['u2_timeout_seconds', '每张图等待（秒）', 'number', '10–600 秒；同一张图读过一次就复用结果'],

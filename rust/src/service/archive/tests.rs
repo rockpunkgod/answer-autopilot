@@ -371,6 +371,50 @@ fn fs_infra_057_merged_pages_use_the_staged_sidecar_and_keep_all_occurrences() {
 }
 
 #[test]
+fn fs_infra_085_the_pain_summary_is_regrouped_weekly_not_on_every_archive() {
+    let (_home, cfg, store, repo) = sample_archive();
+    let db = store.connection();
+    let mut next = 12;
+    // Each run archives one new ticket; returns how often the summary was asked for.
+    let mut archive = |manual: bool, reply: Option<Vec<i64>>| {
+        let mut asked = 0;
+        db.execute("INSERT INTO questions(id,status,student,group_name,created_at,kind) VALUES(?,'SENT','F','G','2026-01-04','阅读')",[next]).unwrap();
+        db.execute("INSERT INTO messages(group_name,role,question_id,kind,text) VALUES('G','student',?1,'text','synthetic question '||?1)",[next]).unwrap();
+        next += 1;
+        run_with_model(&cfg, db, manual, &mut |purpose, _, _, _| {
+            if purpose != "archive_pain_summary" {
+                return Err("offline".into());
+            }
+            asked += 1;
+            match &reply {
+                Some(ids) => Ok(json!({"groups":[{"ids":ids,"pain":"synthetic"}]})),
+                None => Err("offline".into()),
+            }
+        })
+        .unwrap();
+        asked
+    };
+    let summary = || fs::read_to_string(repo.join("痛点汇总.md")).unwrap();
+    let age = |days: i64| {
+        put(db, "archive:summary_at", &json!(Utc::now().timestamp() - days * 24 * 3600)).unwrap()
+    };
+    assert_eq!(archive(false, Some(vec![11, 12])), 1);
+    assert!(summary().contains("#12"));
+    assert_eq!(archive(false, Some(vec![11, 12, 13])), 0);
+    assert!(!summary().contains("#13"), "new tickets wait for the weekly summary");
+    assert!(read(&repo.join("index.json")).to_string().contains("q13"), "the page itself is archived");
+    age(6);
+    assert_eq!(archive(false, None), 0);
+    age(7);
+    // A failed grouping leaves the old summary and is tried again on the next run.
+    assert_eq!(archive(false, None), 1);
+    assert_eq!(archive(false, Some(vec![11, 12, 13, 14, 15, 16])), 1);
+    assert!(summary().contains("#16"));
+    assert_eq!(archive(true, Some((11..=17).collect())), 1, "the button always refreshes");
+    assert!(summary().contains("#17"));
+}
+
+#[test]
 fn fs_infra_058_archive_without_head_recovers_after_an_unrelated_followup() {
     let (home, mut cfg, store, _repo) = sample_archive();
     let repo = home.path().join("new-repo");

@@ -35,6 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             timeout: Duration::ZERO,
             attempts: 0,
             purpose: "classify",
+            effort: None,
         };
         let prepared = completion::prepare(&opts, &messages)?;
         println!(

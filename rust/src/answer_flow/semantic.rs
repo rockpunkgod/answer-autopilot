@@ -17,6 +17,12 @@ pub struct Report {
     pub disputes: Value,
     pub unchecked: Vec<String>,
 }
+impl Report {
+    /// Every answered question still waits for a second look.
+    pub fn unread(chosen: &Value) -> Self {
+        Self { checked: json!({}), disputes: json!({}), unchecked: number_keys(chosen) }
+    }
+}
 fn entries(v: &Value) -> impl Iterator<Item = (&String, &Value)> {
     v.as_object().into_iter().flatten()
 }
@@ -245,8 +251,8 @@ pub fn check(
 }
 /// What was confirmed or could not be checked, and separately the disagreements
 /// a teacher should look at. A question nobody re-read is not a disagreement.
-pub fn assessment(summary: &str, report: &Report, source: &Value) -> (Vec<String>, Vec<String>) {
-    let final_answers = keys::summary_answers(summary, false);
+pub fn assessment(summary: &str, report: &Report, source: &Value, blanks: bool) -> (Vec<String>, Vec<String>) {
+    let final_answers = keys::summary_answers(summary, blanks);
     let mut notes = vec![];
     let mut warnings = vec![];
     let mut agree = vec![];
@@ -262,8 +268,12 @@ pub fn assessment(summary: &str, report: &Report, source: &Value) -> (Vec<String
         }
         let letter = s(it, "letter");
         let answer = final_answers[n].as_str().unwrap_or("待定");
-        if answer == letter {
+        if picture::agrees(answer, letter, blanks) {
             if truthy(&it["picture"]) { &mut pictured } else { &mut agree }.push(n.clone());
+            continue;
+        }
+        if it["upheld"] == "source" {
+            notes.push(format!("第{n}题复核另选 {letter}，原题答案或红笔订正支持 {answer}，不改"));
             continue;
         }
         if truthy(&it["upheld"]) {

@@ -247,6 +247,10 @@ pub fn normalize(raw: &Value, numbers: &[i64]) -> PhotoResult<Vec<Value>> {
         if genre == "续写" {
             genre = "读后续写"
         }
+        // Its blocks were left out above; an essay among them is still reported below.
+        if genre == "其他" {
+            continue;
+        }
         if !KINDS.contains(&genre) {
             return Err("作文类型不明".into());
         }
@@ -268,7 +272,7 @@ pub fn normalize(raw: &Value, numbers: &[i64]) -> PhotoResult<Vec<Value>> {
                     .ok_or("作文块归属不符")?;
                 let (n, place) = (
                     pair[0].as_i64().ok_or("作文块归属不符")?,
-                    pair[1].as_str().ok_or("作文块归属不符")?,
+                    pair[1].as_str().ok_or("作文块归属不符")?.trim(),
                 );
                 let mut key = (n, place, role, genre);
                 if role == "题面" && !blocks.contains_key(&key) {
@@ -281,9 +285,11 @@ pub fn normalize(raw: &Value, numbers: &[i64]) -> PhotoResult<Vec<Value>> {
                         key = s
                     }
                 }
-                let block = blocks.get(&key).ok_or("作文块归属不符")?;
+                let block = blocks
+                    .get(&key)
+                    .ok_or_else(|| format!("作文块归属不符：图{n}“{place}”没有列为{genre}{role}"))?;
                 if role == "习作" && used.contains(&key) {
-                    return Err("作文块归属不符".into());
+                    return Err(format!("作文块归属不符：图{n}“{place}”用在了两篇里").into());
                 }
                 used.insert(key);
                 entries.push(*block);
@@ -299,8 +305,8 @@ pub fn normalize(raw: &Value, numbers: &[i64]) -> PhotoResult<Vec<Value>> {
         }
         units.push(unit);
     }
-    if blocks.keys().any(|k| !used.contains(k)) {
-        return Err("清点遗漏材料".into());
+    if let Some((n, place, role, genre)) = blocks.keys().filter(|k| !used.contains(*k)).min() {
+        return Err(format!("清点遗漏材料：图{n}“{place}”的{genre}{role}没有归入任何一篇").into());
     }
     Ok(units)
 }
@@ -368,6 +374,9 @@ pub fn inventory_key(pictures: &[Value], side: u32) -> PhotoResult<String> {
         hash.update(hasher.finalize());
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+fn recheck(reason: &str) -> String {
+    format!("上次的清点没有通过核对（{reason}）。对照原图改正后，重新输出完整 JSON。")
 }
 pub fn inventory<F>(
     ocr: &mut PageOcr,
@@ -444,7 +453,8 @@ where
                     .iter()
                     .map(|p| p["image_number"].as_i64().unwrap())
                     .collect::<Vec<_>>();
-                let units = normalize(&raw, &ns)?;
+                // Asking again with the same words mostly repeats the same slip.
+                let units = normalize(&raw, &ns).inspect_err(|e| conflict = recheck(&e.to_string()))?;
                 conflict = salutation_conflict(&units, chunk);
                 if conflict.is_empty() {
                     Ok(raw)
@@ -497,4 +507,43 @@ where
         eprintln!("作文原图清点记录未写入缓存，沿用本次结果：{e}")
     }
     Ok(units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheet(drafts: Value) -> Value {
+        json!({"images":[
+            {"image":1,"blocks":[
+                {"kind":"应用文题面","where":"上半"},
+                {"kind":"应用文习作","where":"题面右侧空白","first":"volunteer","last":"help"},
+                {"kind":"其他","where":"页边"}]},
+            {"image":2,"blocks":[{"kind":"应用文习作","where":"整页","first":"Dear Chris","last":"Li Hua"}]}],
+          "essays":drafts})
+    }
+
+    // AA-188: 42 of 128 inventories in two weeks were refused and bought again with
+    // the same words, mostly because keyword notes were cited but never listed.
+    #[test]
+    fn fs_vision_085_a_refused_essay_inventory_says_what_to_correct() {
+        let full = json!({"kind":"应用文","label":"应用文","prompt":[[1,"上半"]],"draft":[[2,"整页 "]]});
+        let notes = |place: &str| json!({"kind":"应用文","label":"应用文（关键词草稿）","prompt":[[1,"上半"]],"draft":[[1,place]]});
+        let other = json!({"kind":"其他","label":"阅读","prompt":[[1,"页边"]],"draft":[]});
+        let units = normalize(&sheet(json!([full, notes("题面右侧空白"), other])), &[1, 2]).unwrap();
+        assert_eq!(units.len(), 2, "a unit of other exercises is not an essay");
+        assert_eq!(units[0]["first"], "Dear Chris");
+        let refused = |essays: Value| normalize(&sheet(essays), &[1, 2]).unwrap_err().to_string();
+        let unlisted = refused(json!([full, notes("题面下方")]));
+        assert!(unlisted.contains("图1“题面下方”没有列为应用文习作"), "{unlisted}");
+        assert!(recheck(&unlisted).contains(&unlisted));
+        // A student's draft is never dropped to make the inventory pass.
+        let missed = refused(json!([full]));
+        assert!(missed.contains("图1“题面右侧空白”的应用文习作没有归入任何一篇"), "{missed}");
+        let twice = refused(json!([full, notes("题面右侧空白"), full]));
+        assert!(twice.contains("图2“整页”用在了两篇里"), "{twice}");
+        for rule in ["只能引用 images 里已列出的块", "不并入成篇正文", "残缺印刷字标其他"] {
+            assert!(PROMPT.contains(rule), "{rule}");
+        }
+    }
 }

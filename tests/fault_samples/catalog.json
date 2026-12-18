@@ -5244,6 +5244,114 @@
       "historical_ref": "AA-187，第 698、703 单，合成行位"
     },
     {
+      "case_id": "FS-VISION-085",
+      "domain": "vision_text",
+      "title": "作文清点被退回时写明原因，引用未列出的关键词草稿或漏归习作都不放过",
+      "reproducible_offline": true,
+      "suite": "vision_lib",
+      "test_name": "writing::tests::fs_vision_085_a_refused_essay_inventory_says_what_to_correct",
+      "historical_ref": "AA-188，14 天内 128 次清点有 42 次原样重问，合成清点结果"
+    },
+    {
+      "case_id": "FS-INFRA-085",
+      "domain": "infrastructure",
+      "title": "痛点汇总每周归类一次，不随每次归档重跑",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "service::archive::tests::fs_infra_085_the_pain_summary_is_regrouped_weekly_not_on_every_archive",
+      "historical_ref": "AA-189，合成归档"
+    },
+    {
+      "case_id": "FS-VERIFY-037",
+      "domain": "verification",
+      "title": "讲解漏写汇总时用结论标记补出，不跳过后面的核对",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "brain::conclusions::tests::fs_verify_037_marks_restore_a_missing_summary",
+      "historical_ref": "AA-190，由 AA-184 引入"
+    },
+    {
+      "case_id": "FS-VERIFY-038",
+      "domain": "verification",
+      "title": "只有客观题第一稿降低思考档位，重写、作文和其他题型不降",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "brain::draft_effort_tests::fs_verify_038_only_the_first_objective_draft_thinks_less",
+      "historical_ref": "AA-191"
+    },
+    {
+      "case_id": "FS-VERIFY-039",
+      "domain": "verification",
+      "title": "语法填空题旁的红笔词，只有能独立填进横线时才用来质疑答案",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "answer_flow::red_words::tests::fs_verify_039_only_a_red_word_that_fills_the_blank_questions_the_answer",
+      "historical_ref": "AA-192，红笔读法取自第 412、440、731、783、859 单"
+    },
+    {
+      "case_id": "FS-VERIFY-040",
+      "domain": "verification",
+      "title": "原题答案或卷面订正支持的答案，不因模型的另一种意见改写；无此支持时须三票一致",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_040_an_opinion_cannot_reopen_an_answer_the_paper_supports",
+      "historical_ref": "AA-193，第 611 单，合成句子"
+    },
+    {
+      "case_id": "FS-VERIFY-041",
+      "domain": "verification",
+      "title": "语法填空读得出的红笔订正词与答案不同时送复核",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_041_a_readable_red_word_questions_a_grammar_answer",
+      "historical_ref": "AA-192，第 455、731 单，合成句子"
+    },
+    {
+      "case_id": "FS-VERIFY-042",
+      "domain": "verification",
+      "title": "题旁订正字母须两次看图一致才算数",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "brain::marks::tests::fs_verify_042_a_red_letter_counts_only_when_two_readings_agree",
+      "historical_ref": "AA-194，合成回复"
+    },
+    {
+      "case_id": "FS-VERIFY-043",
+      "domain": "verification",
+      "title": "同一句话字母不同时再看一遍原图，按原图的字母讲",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "answer_flow::semantic::picture::tests::fs_verify_043_the_same_sentence_under_another_letter_is_read_again",
+      "historical_ref": "AA-194，第 666 单，合成汇总"
+    },
+    {
+      "case_id": "FS-VERIFY-044",
+      "domain": "verification",
+      "title": "两次看图读到的订正直接采用，误读的订正不再送判也不告诉学生",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_044_a_correction_read_twice_decides_and_a_misreading_is_dropped",
+      "historical_ref": "AA-194，第 592、609、781 单，合成句子"
+    },
+    {
+      "case_id": "FS-VERIFY-045",
+      "domain": "verification",
+      "title": "语法填空的看图分歧由第二次看图决定，不送只读文字的判决",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_045_two_readings_of_the_photo_settle_a_grammar_blank",
+      "historical_ref": "AA-194，第 588 单，合成句子"
+    },
+    {
+      "case_id": "FS-READ-161",
+      "domain": "reading",
+      "title": "角标未读数多于读到的消息时自动再读三次，不再只报警",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader::schedule::tests::fs_read_161_a_read_short_of_its_badge_is_followed_by_its_own_rereads",
+      "historical_ref": "AA-196，2026-12-18 02:06 一条未读消息漏收，合成调度状态"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

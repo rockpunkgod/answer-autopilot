@@ -342,7 +342,7 @@ fn grade(
         activity(
             store,
             row,
-            &format!("U2-Flash 看图判对错（{}）", s(&st.values["u2_model"])),
+            &format!("{} 看图判对错（{}）", crate::service::probes::reader_name(st), crate::service::probes::reader_model(st)),
         )?;
         let start = now();
         let since = store
@@ -397,7 +397,8 @@ fn grade(
                 "WARN"
             },
             &format!(
-                "看图判对错（U2-Flash）：{}（{} 秒）",
+                "看图判对错（{}）：{}（{} 秒）",
+                crate::service::probes::reader_name(st),
                 s(&grade["note"]),
                 (now() - start).round_ties_even()
             ),

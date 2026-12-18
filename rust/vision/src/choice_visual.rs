@@ -252,9 +252,12 @@ pub fn page_content(
     payload: &Value,
     pages: &Pages,
     body: &str,
-    gap: bool,
+    kind: &str,
     reading_figures: Option<&Pages>,
 ) -> PhotoResult<Option<Value>> {
+    let gap = kind == "七选五";
+    let blank = matches!(kind, "语法填空" | "完形填空");
+    let marks = kind == "批改";
     let mut content = vec![json!({"type":"text","text":body})];
     for (n, qs) in pages {
         let Some(p) = rows(&payload["image_catalog"])
@@ -277,6 +280,14 @@ pub fn page_content(
             format!(
                 "原图{n}，用于核对{scope}。按印刷空号、栏目和前后句的位置核对，从本篇 A–G 中找选项；区分手写作答、批改和印刷文字，缺页时结合其他已附页。"
             )
+        } else if marks {
+            format!("原图{n}。读第{label}题旁的手写字母。")
+        } else if blank {
+            let scope = if label.is_empty() { "本篇各空".into() } else { format!("第{label}空") };
+            let rows = if kind == "完形填空" { "空号和 A–D 选项表" } else { "空号和括号里的提示词" };
+            format!(
+                "原图{n}，用于{kind}{scope}。题面以原图印刷的句子、{rows}为准。横线上和空格里的手写字是学生填的，红笔字是批改，都不是印刷内容；上面的识别文字可能把手写字混进了句子，或读错提示词，与原图不一致时看原图。空号被手写字盖住时，按全篇各空的先后顺序数出题号。"
+            )
         } else if reading_figures.is_some() {
             format!(
                 "原图{n}，用于阅读第{label}题。按题干和印刷位置核对 A–D，把题页和同篇原文对上；同页其他文章、手写圈画与批改分别辨认。"
@@ -290,7 +301,7 @@ pub fn page_content(
             .and_then(|im| Ok((photo_url::image_part(&im, 2200)?, im)));
         let (part, page) = match image {
             Ok(v) => v,
-            Err(e) if gap || reading_figures.is_some() => {
+            Err(e) if gap || blank || marks || reading_figures.is_some() => {
                 eprintln!("第 {n} 张题面原图未能读取：{e}");
                 content.push(json!({"type":"text","text":format!("原图{n}未能附上，请结合该页已有的印刷片段。")}));
                 continue;
@@ -303,7 +314,7 @@ pub fn page_content(
                 .find(|(k, _)| k == n)
                 .map_or(&[], |v| v.1.as_slice())
         });
-        if gap || figures.is_empty() {
+        if gap || blank || marks || figures.is_empty() {
             continue;
         }
         let page = photos::thumbnail(&page, 2200);

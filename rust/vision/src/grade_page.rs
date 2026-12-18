@@ -70,6 +70,8 @@ pub(crate) fn retryable(error: &str) -> bool {
             | "EMPTY_COMPLETION"
             | "TimeoutError"
             | "URLError"
+            | "KeyError"
+            | "DEEPSEEK_FAILED"
             | "JSONDecodeError"
             | "U2_RETRY_WINDOW_EXPIRED"
             | "U2_FAILED"

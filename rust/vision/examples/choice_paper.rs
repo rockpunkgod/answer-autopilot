@@ -22,7 +22,7 @@ fn main()->Result<(),Box<dyn std::error::Error+Send+Sync>>{
                 let result=visual::notes(&mut o,p,&task,&want,&cfg,Some(&ask),|s|warn.push(s.to_owned()),(v["direct"]==true).then_some(&mut pages));
                 json!({"text":result,"pages":pages,"warn":warn,"calls":*calls.lock().unwrap()})}
             "pages"=>{let pages=serde_json::from_value(v["pages"].clone())?;let figures:Option<Pages>=serde_json::from_value(v["figures"].clone())?;
-                let content=visual::page_content(&mut o,p,&pages,"原文",v["gap"]==true,figures.as_ref())?;
+                let content=visual::page_content(&mut o,p,&pages,"原文",if v["gap"]==true {"七选五"} else {"阅读理解"},figures.as_ref())?;
                 content.map_or(Value::Null,|v|json!(v.as_array().unwrap().iter().map(|part|part["image_url"]["url"].as_str().map(|u|json!(format!("{:x}",Sha256::digest(u.as_bytes())))).unwrap_or_else(||part["text"].clone())).collect::<Vec<_>>()))}
             "gap"=>json!(gap_passage::split_gap_passage(&mut o,&v["photo"],v["first"].as_str().unwrap_or(""))),
             _=>return Err("unknown".into())};

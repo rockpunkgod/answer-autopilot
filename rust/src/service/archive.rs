@@ -229,7 +229,7 @@ fn summarize(
     model: &mut Model<'_>,
     outputs: &mut publish::Outputs<'_>,
     names: Option<&Regex>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut occ = vec![];
     let mut links = BTreeMap::new();
     for it in items {
@@ -248,7 +248,7 @@ fn summarize(
     occ.sort();
     let occ = &occ[occ.len().saturating_sub(400)..];
     if occ.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let lines = occ
         .iter()
@@ -270,8 +270,19 @@ fn summarize(
             &outputs.target(&repo.join("痛点汇总.md"))?,
             &render::summary(&groups, &links, occ.len()),
         )?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
+}
+// Every run regroups up to 400 pain points, which costs more than answering a
+// ticket. Automatic runs do it weekly; the workbench button always does it.
+const SUMMARY_EVERY: i64 = 7 * 24 * 3600;
+fn summary_due(db: &Connection, repo: &Path, manual: bool) -> Result<bool, String> {
+    let last = kv(db, "archive:summary_at").map_err(err)?.and_then(|v| v.as_i64());
+    let now = Utc::now().timestamp();
+    Ok(manual
+        || !repo.join("痛点汇总.md").is_file()
+        || last.is_none_or(|at| at > now || now - at >= SUMMARY_EVERY))
 }
 
 // A pseudonym in the metadata is insufficient when the same display name
@@ -485,6 +496,7 @@ fn process(
         publish::can_extend(repo, db, cfg)?;
         let mut outputs = publish::Outputs::new(repo)?;
         let mut additions = vec![];
+        let mut summarized = false;
         for e in &entries {
             let n = id(e);
             let mut pain = material::pain(e, model);
@@ -565,8 +577,8 @@ fn process(
         write_json(&outputs.target(&index_file)?, &index)?;
         if outputs.protected("痛点汇总.md") {
             result["summary_preserved"] = json!(true);
-        } else {
-            summarize(repo, &items, model, &mut outputs, names.as_ref())?;
+        } else if summary_due(db, repo, manual)? {
+            summarized = summarize(repo, &items, model, &mut outputs, names.as_ref())?;
         }
         let records = csv_table(
             repo,
@@ -581,6 +593,9 @@ fn process(
         }
         write(&outputs.target(&repo.join("README.md"))?, &landing(repo)?)?;
         outputs.save(db, cfg, &entries.iter().map(id).collect::<Vec<_>>())?;
+        if summarized {
+            put(db, "archive:summary_at", &json!(Utc::now().timestamp()))?;
+        }
         let (_, committed) = publish::finish(repo, db, &mut after)?;
         result["committed"] = json!(retried || committed);
     }
@@ -671,6 +686,7 @@ pub fn run(cfg: &Settings, db: &Connection, manual: bool) -> Result<Value, Strin
             timeout: Duration::from_secs(if purpose == "pain_points" { 120 } else { 180 }),
             attempts: 2,
             purpose,
+            effort: None,
         };
         let resp = completion::chat(
             &opts,

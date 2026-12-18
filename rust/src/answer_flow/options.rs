@@ -304,7 +304,7 @@ pub fn check<T: crate::brain::Transport>(
         && !numbers.is_empty()
     {
         ctx.activity(&format!(
-            "U2-Flash 看图重读第 {} 题的题干和选项",
+            "看图重读第 {} 题的题干和选项",
             numbers.join("、")
         ))?;
         match reread::items(teacher, &photos, &numbers, t, t["type"] == "七选五") {

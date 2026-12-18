@@ -207,6 +207,20 @@ pub(crate) fn coerce(name: &str, value: &Value) -> Result<Value, String> {
                 "思考强度只能是 none / minimal / low / medium / high / xhigh / max",
             );
         }
+        "mark_reader" => {
+            return enum_value(
+                &json!(spelling(value).trim().to_lowercase()),
+                &["u2", "deepseek"],
+                "看图模型只能是 u2 / deepseek",
+            );
+        }
+        "answer_draft_effort" => {
+            return enum_value(
+                &json!(spelling(value).trim().to_lowercase()),
+                &["low", "high"],
+                "初稿思考档位只能是 low / high",
+            );
+        }
         "u2_base_url" => {
             let s = spelling(value);
             let s = s.trim().trim_end_matches('/');

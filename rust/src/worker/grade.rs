@@ -1,5 +1,5 @@
 //! Run the grade stage on the current and explicitly linked originals in the student's catalogue.
-use super::{items, now, s};
+use super::{items, now};
 use crate::{
     brain::model,
     config::{Settings, truthy},
@@ -87,11 +87,15 @@ pub fn run(
         usage = usage.for_question(id);
     }
     let ask = model::u2_reader(settings, usage, "_ask_grade");
-    let has_key =
-        !crate::settings_view::key(&settings.home, "u2.key", "UNISOUND_API_KEY").is_empty();
+    let (file, variable) = if crate::service::probes::reads_with_deepseek(settings) {
+        ("deepseek.key", "DEEPSEEK_API_KEY")
+    } else {
+        ("u2.key", "UNISOUND_API_KEY")
+    };
+    let has_key = !crate::settings_view::key(&settings.home, file, variable).is_empty();
     let g = Grader {
         home: &settings.home,
-        model: s(&settings.values["u2_model"]),
+        model: crate::service::probes::reader_model(settings),
         timeout: Duration::from_secs_f64(
             settings.values["u2_timeout_seconds"]
                 .as_f64()
@@ -194,7 +198,7 @@ pub fn run_with(ocr:&mut PageOcr,q:&Value,enabled:bool,g:&Grader,deadline:Option
     result["images"] = records.into();
     if !has_key && graded == 0 {
         result["status"] = "MISSING_KEY".into();
-        result["note"] = "没有配置 U2-Flash Key，已保留各图已有记录".into();
+        result["note"] = "没有配置看图模型的 Key，已保留各图已有记录".into();
         return result;
     }
     if has_key && let Some(delay) = retry {
