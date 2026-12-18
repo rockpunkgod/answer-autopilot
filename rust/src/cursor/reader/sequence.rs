@@ -240,7 +240,11 @@ pub fn history_page(
             return (rows, shift);
         }
     }
-    (rows, content_shift(old, old_chat, new, new_chat))
+    // The same mostly blank page of narrow photos, in a group without a notice (测试1群, the
+    // same three photos): there a single photo both screens show cannot join them unmeasured.
+    let shift = content_shift(old, old_chat, new, new_chat)
+        .or_else(|| sparse_content_shift(old, old_chat, new, new_chat).filter(|&d| d > 0));
+    (rows, shift)
 }
 
 /// How far a pinned view moved, read from its rows when the pixel measurement gave none. A few
@@ -248,7 +252,9 @@ pub fn history_page(
 /// measurement calls the page ambiguous; without it a pinned view asked for byte-equal copies,
 /// which a redrawn photo never is, and three tall photos sent together were not read for half
 /// an hour (27S 3群, 2026-12-18). Taken only from two or more different whole rows that end
-/// the older page and begin the newer one, all moved down by the same amount.
+/// the older page and begin the newer one, all moved down by the same amount. A text counts
+/// only if it reads the same in both pages: the stitch pairs no other, and one read a
+/// character differently would stand in the result twice.
 fn landmark_shift(older: &[Bubble], newer: &[Bubble]) -> Option<i32> {
     let page = older.first()?.page;
     let head = newer
@@ -269,6 +275,7 @@ fn landmark_shift(older: &[Bubble], newer: &[Bubble]) -> Option<i32> {
                 && a.side == b.side
                 && !a.cut
                 && !b.cut
+                && (a.kind == "image" || same_pinned_bubble(a, b))
                 && (0..4).all(|i| (a.bounds[i] - at(b, i) - if i % 2 == 1 { moved } else { 0 }).abs() <= 6)
         }))
     .then_some(moved)

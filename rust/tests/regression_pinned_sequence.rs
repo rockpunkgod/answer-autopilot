@@ -721,4 +721,33 @@ fn fs_read_164_tall_photos_under_a_pinned_notice_join_on_a_mostly_blank_page() {
         (&up, WIDE, SEEN),
     );
     assert!(fresh_join(apart, &latest, &latest, None).is_none());
+    // A text read one character differently on the two screens is paired by no rule of the
+    // stitch; taking the displacement from it would leave it in the result twice.
+    let mut misread = row(2, 50);
+    misread.text = "老师讲一下这两篇的错提".into();
+    misread.fingerprint = misread.text.clone();
+    let (blurred, _) = history_page(
+        vec![row(0, 50), row(1, 50), misread],
+        1,
+        (&bottom, WIDE, SEEN),
+        (&up, WIDE, SEEN),
+    );
+    assert!(fresh_join(blurred, &latest, &latest, None).is_none());
+
+    // 测试1群, the same three photos in a group without a notice: there the one photo two
+    // screens share cannot join them unless the displacement is measured.
+    let plain = wrap_viewport(vec![row(1, 110), row(2, 110)], 0, (&bottom, WIDE, WIDE));
+    let (older, shift) = history_page(
+        vec![row(0, 50), row(1, 50), row(2, 50)],
+        1,
+        (&bottom, WIDE, WIDE),
+        (&up, WIDE, WIDE),
+    );
+    assert_eq!(shift, Some(60));
+    let joined = fresh_join(older.clone(), &plain, &plain, shift).unwrap();
+    assert_eq!(boxes(&joined), whole);
+    let (single, moved) = history_page(vec![row(0, -40)], 2, (&up, WIDE, WIDE), (&top, WIDE, WIDE));
+    assert_eq!(moved, Some(90));
+    assert_eq!(fresh_join(single.clone(), &older, &joined, moved).unwrap().len(), 3);
+    assert!(fresh_join(single, &older, &joined, None).is_none());
 }
