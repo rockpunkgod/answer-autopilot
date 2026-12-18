@@ -200,6 +200,56 @@ impl Task {
     }
 }
 
+/// How often a chat is read again by itself after its badge counted more
+/// messages than the read found.
+pub(super) const SHORT_READS: u64 = 3;
+fn short_key(g: &str) -> String {
+    format!("unread_short:{g}")
+}
+/// Note a read that found fewer messages than the badge counted, or what a
+/// follow-up read (which has no badge) found. While messages are still missing,
+/// returns the re-reads already made and how many are missing.
+pub(super) fn short_read(
+    db: &Connection,
+    g: &str,
+    expected: usize,
+    found: usize,
+    first: bool,
+) -> Result<Option<(u64, usize)>> {
+    let key = short_key(g);
+    let waiting = ledger::kv(db, &key)?;
+    let settled = |db: &Connection| -> Result<Option<(u64, usize)>> {
+        db.execute("DELETE FROM kv WHERE key=?", [&key])?;
+        Ok(None)
+    };
+    let (tries, missing) = if expected > 0 {
+        if first {
+            return settled(db);
+        }
+        if found >= expected {
+            // A later badge was read in full. What an earlier read missed is still
+            // missing unless this read brought more than its badge counted.
+            let Some(wait) = waiting else { return Ok(None) };
+            let left = (wait["missing"].as_u64().unwrap_or(0) as usize).saturating_sub(found - expected);
+            if left == 0 {
+                return settled(db);
+            }
+            put(db, &key, &json!({"missing":left,"tries":wait["tries"],"pending":true}))?;
+            return Ok(None);
+        }
+        (0, expected - found)
+    } else {
+        let Some(wait) = waiting else { return Ok(None) };
+        let missing = wait["missing"].as_u64().unwrap_or(0) as usize;
+        if found >= missing {
+            return settled(db);
+        }
+        (wait["tries"].as_u64().unwrap_or(0), missing - found)
+    };
+    put(db, &key, &json!({"missing":missing,"tries":tries,"pending":true}))?;
+    Ok(Some((tries, missing)))
+}
+
 /// What one read of a group leaves for the next one: a viewport error keeps the read position
 /// and counts a retry (10 seconds doubling to 300), any other error counts against the group,
 /// and a completed read clears both, along with the count of unconfirmed reads.
@@ -212,9 +262,33 @@ pub fn record_read(
 ) -> Result<()> {
     let key = format!("viewport_retries:{g}");
     let Some(e) = failure else {
+        // A read that came up short of its badge is followed by its own re-reads.
+        let mut follow = 0.;
+        let short = short_key(g);
+        // The key is there until the missing messages are read. A re-read that saw
+        // an unchanged screen never reaches `short_read`, and still counts.
+        if let Some(mut wait) = ledger::kv(db, &short)? {
+            let tries = wait["tries"].as_u64().unwrap_or(0) + 1;
+            if tries <= SHORT_READS {
+                wait["tries"] = json!(tries);
+                wait["pending"] = json!(false);
+                put(db, &short, &wait)?;
+                follow = when + [8., 20., 45.].get(tries as usize - 1).copied().unwrap_or(45.);
+            } else {
+                db.execute("DELETE FROM kv WHERE key=?", [&short])?;
+                notice(
+                    db,
+                    g,
+                    None,
+                    at,
+                    "WARN",
+                    &format!("{g}：角标显示的未读消息还有 {} 条没读到，已自动再读 {SHORT_READS} 次，请留意是否漏收", wait["missing"]),
+                )?
+            }
+        }
         db.execute(
-            "UPDATE groups SET last_ok_at=?,last_error=NULL,error_count=0,retry_at=0 WHERE name=?",
-            params![at, g],
+            "UPDATE groups SET last_ok_at=?,last_error=NULL,error_count=0,retry_at=? WHERE name=?",
+            params![at, follow, g],
         )?;
         db.execute(
             "DELETE FROM kv WHERE key IN (?,?,?)",
@@ -844,6 +918,50 @@ mod tests {
         )
         .unwrap();
         (dir, store, st, Reader::default())
+    }
+
+    // AA-196, 2026-12-18 02:06: the badge showed one unread message, the screen only a
+    // time row. The read ended with a warning and nobody read the chat again.
+    #[test]
+    fn fs_read_161_a_read_short_of_its_badge_is_followed_by_its_own_rereads() {
+        let (_home, store, _st, _reader) = fixture();
+        let db = store.connection();
+        let retry = || db.query_row("SELECT retry_at FROM groups", [], |r| r.get::<_, f64>(0)).unwrap();
+        // Badge 1, nothing read: three re-reads at 8, 20 and 45 seconds, then it gives up.
+        assert_eq!(short_read(db, GROUP, 1, 0, false).unwrap(), Some((0, 1)));
+        let mut now = START;
+        for (tries, delay) in [(1, 8.), (2, 20.), (3, 45.)] {
+            record_read(db, GROUP, None, now, "fixture").unwrap();
+            assert_eq!(retry(), now + delay);
+            now += delay;
+            // The second re-read sees an unchanged screen and never gets here.
+            if tries != 2 {
+                assert_eq!(short_read(db, GROUP, 0, 0, false).unwrap(), Some((tries, 1)));
+            }
+        }
+        record_read(db, GROUP, None, now, "fixture").unwrap();
+        assert_eq!(retry(), 0.);
+        assert_eq!(short_read(db, GROUP, 0, 0, false).unwrap(), None);
+        let warned: String = db.query_row("SELECT text FROM events WHERE level='WARN' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(warned.contains("已自动再读 3 次，请留意是否漏收"), "{warned}");
+        // Another student's message read in full does not end the search for the first.
+        assert_eq!(short_read(db, GROUP, 1, 0, false).unwrap(), Some((0, 1)));
+        assert_eq!(short_read(db, GROUP, 2, 2, false).unwrap(), None);
+        record_read(db, GROUP, None, START, "fixture").unwrap();
+        assert_eq!(retry(), START + 8.);
+        assert_eq!(short_read(db, GROUP, 2, 3, false).unwrap(), None);
+        record_read(db, GROUP, None, START, "fixture").unwrap();
+        assert_eq!(retry(), 0.);
+        // The first re-read finds the message: nothing further is scheduled.
+        assert_eq!(short_read(db, GROUP, 2, 1, false).unwrap(), Some((0, 1)));
+        record_read(db, GROUP, None, START, "fixture").unwrap();
+        assert_eq!(retry(), START + 8.);
+        assert_eq!(short_read(db, GROUP, 0, 1, false).unwrap(), None);
+        record_read(db, GROUP, None, START + 8., "fixture").unwrap();
+        assert_eq!(retry(), 0.);
+        // A first read of a chat, or a read that met its badge, starts nothing.
+        assert_eq!(short_read(db, GROUP, 3, 0, true).unwrap(), None);
+        assert_eq!(short_read(db, GROUP, 3, 3, false).unwrap(), None);
     }
 
     #[test]

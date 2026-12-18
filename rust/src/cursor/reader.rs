@@ -348,18 +348,14 @@ impl Reader {
                 let archive = history.archive.take();
                 drop(history);
                 nav.verify_view(d, g)?;
-                if expected > 0 && !first && sequence::counted(&new) < expected {
-                    notice(
-                        db,
-                        g,
-                        None,
-                        &at,
-                        "WARN",
-                        &format!(
-                            "{g}：企业微信角标显示 {expected} 条未读，按已读位置只读到 {} 条，请留意是否漏收",
-                            sequence::counted(&new)
-                        ),
-                    )?
+                // The badge counted a message the screen did not show yet (a photo still
+                // loading, as on 2026-12-18 02:06). The chat is read again by itself; a
+                // warning alone left that message unread for good (AA-196).
+                let found = sequence::counted(&new);
+                if let Some((tries, missing)) = schedule::short_read(db, g, expected, found, first)? {
+                    if tries == 0 {
+                        notice(db, g, None, &at, "INFO", &format!("{g}：企业微信角标显示 {expected} 条未读，按已读位置只读到 {found} 条，还差 {missing} 条，稍后自动再读"))?
+                    }
                 }
                 d.window.finish_navigation().map_err(|e| Error::Navigation(e.into()))?;
                 let recovered = material::recover(db, g, &visible, st, &at, time)?;
