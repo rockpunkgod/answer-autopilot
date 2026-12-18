@@ -206,6 +206,37 @@ pub(super) const SHORT_READS: u64 = 3;
 fn short_key(g: &str) -> String {
     format!("unread_short:{g}")
 }
+/// Messages a badge counted that the re-reads did not find either. They lie between the read
+/// position and whatever the next badge counts, so the next read looks for that position even
+/// when it is older than the resync limit (`history::select_view`).
+pub(super) fn owed_key(g: &str) -> String {
+    format!("unread_owed:{g}")
+}
+/// Close that note once the read that looked for the messages has been stored. Until then a
+/// failed or interrupted read leaves it for the next one.
+pub(super) fn settle_owed(
+    db: &Connection,
+    g: &str,
+    outcome: Option<&read_anchor::Owed>,
+    at: &str,
+) -> Result<()> {
+    use read_anchor::Owed;
+    let Some(outcome) = outcome else { return Ok(()) };
+    db.execute("DELETE FROM kv WHERE key=?", [owed_key(g)])?;
+    let how = match outcome {
+        Owed::Found => return Ok(()),
+        Owed::Missing(pages) => format!("回查 {pages} 屏仍未找到"),
+        Owed::Abandoned => "三次回查都没能翻完".to_owned(),
+    };
+    notice(
+        db,
+        g,
+        None,
+        at,
+        "WARN",
+        &format!("{g}：之前角标显示的未读消息{how}，按当前画面继续，请核对是否漏收"),
+    )
+}
 /// Note a read that found fewer messages than the badge counted, or what a
 /// follow-up read (which has no badge) found. While messages are still missing,
 /// returns the re-reads already made and how many are missing.
@@ -276,6 +307,7 @@ pub fn record_read(
                 follow = when + [8., 20., 45.].get(tries as usize - 1).copied().unwrap_or(45.);
             } else {
                 db.execute("DELETE FROM kv WHERE key=?", [&short])?;
+                put(db, &owed_key(g), &json!({"missing":wait["missing"],"since":when}))?;
                 notice(
                     db,
                     g,
@@ -944,6 +976,8 @@ mod tests {
         assert_eq!(short_read(db, GROUP, 0, 0, false).unwrap(), None);
         let warned: String = db.query_row("SELECT text FROM events WHERE level='WARN' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
         assert!(warned.contains("已自动再读 3 次，请留意是否漏收"), "{warned}");
+        // What was not found stays on record for the next read of this chat.
+        assert_eq!(ledger::kv(db, &owed_key(GROUP)).unwrap().unwrap(), json!({"missing":1,"since":now}));
         // Another student's message read in full does not end the search for the first.
         assert_eq!(short_read(db, GROUP, 1, 0, false).unwrap(), Some((0, 1)));
         assert_eq!(short_read(db, GROUP, 2, 2, false).unwrap(), None);

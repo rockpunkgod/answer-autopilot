@@ -21,6 +21,13 @@ pub mod prepare;
 pub mod reread;
 #[cfg(all(windows, feature="native-ocr"))]
 pub mod execute;
+/// Set when the workbench asks for a ticket's answer again.
+pub fn redo_key(id:i64)->String{format!("regenerated:{id}")}
+/// Whether the answer about to be written is the ticket's first. One asked for again in the
+/// workbench is not: someone was not satisfied, so it is written at full depth.
+pub fn first_draft(db:&rusqlite::Connection,id:i64)->Result<bool>{
+    Ok(crate::cursor::ledger::kv(db,&redo_key(id)).map_err(|e|e.to_string())?.is_none())
+}
 pub(crate) static RULES:std::sync::LazyLock<Value>=std::sync::LazyLock::new(||serde_json::from_str(include_str!("../resources/answer_review.json")).unwrap());
 pub struct Review<'a>{
     pub cfg:&'a crate::config::Settings,pub db:&'a rusqlite::Connection,pub row:&'a Value,pub index:usize,pub total:usize,

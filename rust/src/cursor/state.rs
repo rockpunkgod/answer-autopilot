@@ -2,7 +2,7 @@
 use super::{fingerprint::ledger_covers, locator::annotate_clocks};
 use serde_json::{Value, json};
 
-pub const PARSER_VERSION: i64 = 9;
+pub const PARSER_VERSION: i64 = 10;
 fn obs_default() -> Value {
     json!({"side":"","kind":"","sender":"","fingerprint":"","text":"","clock":null,"y":0,"cut":false,"sender_cut":false,"page":0,"ledger_id":null,"parser_version":PARSER_VERSION})
 }

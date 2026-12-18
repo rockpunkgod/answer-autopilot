@@ -11,6 +11,11 @@ use std::time::SystemTime;
 
 const SMALL_EDGE: u32 = 1000;
 const FINE_MARGIN: f32 = 0.02;
+// A strip is compared by its ink along the line, and on a grid as high as its own shape gives.
+const STRIP_LINE: (usize, usize) = (144, 1);
+const STRIP_LINE_LIMIT: f32 = 0.25;
+const STRIP_GRID: usize = 96;
+const STRIP_LIMIT: f32 = 0.40;
 
 pub fn cache_dirs(root: &Path, now: DateTime<Local>, hours: i64) -> Vec<PathBuf> {
     let last = now.format("%Y-%m").to_string();
@@ -45,6 +50,8 @@ pub fn cache_dirs(root: &Path, now: DateTime<Local>, hours: i64) -> Vec<PathBuf>
 struct Sample {
     coarse: Vec<f32>,
     fine: Vec<f32>,
+    // Where the ink lies along the line, for a picture wide enough to be shown as a strip.
+    line: Vec<f32>,
     ratio: f64,
     edge: u32,
 }
@@ -57,6 +64,11 @@ struct Match {
     edge: u32,
     size: u64,
     stamp: SystemTime,
+}
+
+/// A wide, low tile: a line or two of print, shown in the chat less than 80 pixels high.
+fn strip(thumb: &RgbImage) -> bool {
+    thumb.height() < 80 && thumb.width() >= 3 * thumb.height()
 }
 
 fn quality_order(a: &Match, b: &Match) -> Ordering {
@@ -179,6 +191,11 @@ impl OriginalMatcher {
             Arc::new(Sample {
                 coarse: signature(&image, (24, 32)),
                 fine: signature(&image, (80, 80)),
+                line: if 2 * image.width() >= 5 * image.height() {
+                    signature(&image, STRIP_LINE)
+                } else {
+                    Vec::new()
+                },
                 ratio: aspect(&image),
                 edge: image.width().max(image.height()),
             })
@@ -245,6 +262,25 @@ impl OriginalMatcher {
                         sample,
                     });
                 }
+            }
+        }
+        // Two strips of the same layout are nearly alike on the square grids below, which
+        // would pick either. What tells them apart is where the ink lies along the line.
+        if strip(thumb) {
+            let line = signature(thumb, STRIP_LINE);
+            let near: Vec<_> = matches
+                .iter()
+                .filter(|m| !m.sample.line.is_empty())
+                .map(|m| (m, distance(&line, &m.sample.line)))
+                .filter(|(_, d)| *d <= STRIP_LINE_LIMIT)
+                .collect();
+            if let Some(closest) = near.iter().map(|(_, d)| *d).min_by(f32::total_cmp) {
+                return near
+                    .into_iter()
+                    .filter(|(_, d)| *d <= closest + FINE_MARGIN)
+                    .map(|(m, _)| m)
+                    .reduce(|a, b| if quality_order(b, a).is_gt() { b } else { a })
+                    .map(|m| m.path.clone());
             }
         }
         let nearest = matches.iter().map(|m| m.distance).min_by(f64::total_cmp)?;
@@ -319,10 +355,29 @@ impl OriginalMatcher {
         if fine <= 0.30 {
             return true;
         }
+        let (w, h) = thumb.dimensions();
+        // A wide strip holding a line or two of print is all thin strokes. Scaled by another
+        // program and squeezed onto the square grid, its preview differs from its original by
+        // more than that limit. Compare a strip by where its ink lies along the line, and on a
+        // grid of its own shape. On saved chat frames a strip and its original measured 0.16 and
+        // 0.25; text bubbles against cached strips, and against each other unless they shared
+        // most of a sentence, measured 0.5 or more on the first.
+        if strip(thumb) {
+            let grid = (
+                STRIP_GRID,
+                ((STRIP_GRID as f64 / aspect(thumb)).round() as usize).max(4),
+            );
+            // The original is decoded again only for a tile that already passed along the line.
+            return ratio_error <= 0.05
+                && !original.line.is_empty()
+                && distance(&original.line, &signature(thumb, STRIP_LINE)) <= STRIP_LINE_LIMIT
+                && load(&path).is_ok_and(|image| {
+                    distance(&signature(thumb, grid), &signature(&image, grid)) <= STRIP_LIMIT
+                });
+        }
         // A rounded preview can include a one-pixel edge. Retry only the same
         // high-resolution candidate, with close geometry and a strong coarse
         // match. Both signatures must improve, under the original fine limit.
-        let (w, h) = thumb.dimensions();
         if w.min(h) < 80 || original.edge < SMALL_EDGE || ratio_error > 0.01 || fine > 0.40 {
             return false;
         }
@@ -449,6 +504,69 @@ mod tests {
             }
         }
         assert!(!matcher.matches_cached_photo(&wrong, root.path(), now, 72));
+    }
+
+    #[test]
+    fn fs_vision_086_a_one_line_strip_matches_its_original() {
+        let root = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let dir = root
+            .path()
+            .join("test/Cache/Image")
+            .join(now.format("%Y-%m").to_string());
+        fs::create_dir_all(&dir).unwrap();
+        // A screenshot of one printed line on grey paper: words of uneven width, each letter
+        // a stem with thin bars at its own heights.
+        let strip = |seed: u32| {
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(12_345);
+            let mut next = |m: u32| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 16) % m
+            };
+            let mut ink = RgbImage::from_pixel(1080, 182, Rgb([211, 210, 206]));
+            let mut x = 40;
+            while x < 1000 {
+                let word = x + 40 + next(90);
+                while x < word {
+                    let width = 9 + next(8);
+                    let bars = [72 + next(12), 86 + next(12), 100 + next(10)];
+                    for py in 70..112 {
+                        for px in x..x + width {
+                            if px < x + 3 || bars.iter().any(|b| (*b..*b + 3).contains(&py)) {
+                                ink.put_pixel(px, py, Rgb([38; 3]));
+                            }
+                        }
+                    }
+                    x += width + 4;
+                }
+                x += 16 + next(20);
+            }
+            ink
+        };
+        let original = strip(0);
+        // The chat shows it 301 by 51: scaled by another program that keeps only some rows,
+        // and cut two pixels lower.
+        let shown = |image: &RgbImage| {
+            let narrow = image::imageops::resize(image, 301, 182, image::imageops::FilterType::Triangle);
+            RgbImage::from_fn(301, 51, |x, y| *narrow.get_pixel(x, (y * 182 / 51 + 7).min(181)))
+        };
+        let preview = shown(&original);
+        let apart = |other: &RgbImage, size| distance(&signature(&preview, size), &signature(other, size));
+        // The square grid alone turns its own original down, and would take another strip of
+        // the same layout on the grid of its shape.
+        assert!(apart(&original, (80, 80)) > 0.30 && apart(&original, (24, 32)) <= 0.45);
+        assert!(apart(&strip(1), (96, 16)) <= STRIP_LIMIT && apart(&strip(1), STRIP_LINE) > 0.5);
+        strip(1).save(dir.join("other.png")).unwrap();
+        let matcher = OriginalMatcher::default();
+        assert!(!matcher.matches_cached_photo(&preview, root.path(), now, 72));
+        let own = dir.join("strip.png");
+        original.save(&own).unwrap();
+        assert!(matcher.matches_cached_photo(&preview, root.path(), now, 72));
+        // With both strips cached it is its own original that is fetched.
+        assert_eq!(matcher.find_original(&preview, root.path(), now, 72), Some(own));
+        // A bubble of the same shape holding other words is still not a picture.
+        let bubble = shown(&strip(2));
+        assert!(!matcher.matches_cached_photo(&bubble, root.path(), now, 72));
     }
 
     #[test]

@@ -210,8 +210,9 @@ pub(crate) fn coerce(name: &str, value: &Value) -> Result<Value, String> {
         "mark_reader" => {
             return enum_value(
                 &json!(spelling(value).trim().to_lowercase()),
-                &["u2", "deepseek"],
-                "看图模型只能是 u2 / deepseek",
+                // "u2" is what 1.1.77 wrote as its default; it now means the default.
+                &["deepseek", "u2-flash", "u2"],
+                "看图模型只能是 deepseek / u2-flash",
             );
         }
         "answer_draft_effort" => {

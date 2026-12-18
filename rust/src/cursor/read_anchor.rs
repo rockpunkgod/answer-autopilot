@@ -376,8 +376,20 @@ impl Search<'_> {
         best
     }
 }
+/// How a read's look for messages a badge had counted ended (`schedule::owed_key`).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Owed {
+    /// The read position was found: everything after it is in this read.
+    Found,
+    /// Not found after this many screens; the read went on from the latest view.
+    Missing(usize),
+    /// Three searches started and none could be finished.
+    Abandoned,
+}
 #[derive(Default)]
 pub struct Changes {
+    // Set once the look for owed messages is over, for the note to be closed when this read is stored.
+    pub(crate) owed: Option<Owed>,
     pub recalled: Vec<i64>,
     pub reloaded: Vec<(i64, String)>,
     // Exact, counted suffix of a completed stale read. Never persisted or reused.

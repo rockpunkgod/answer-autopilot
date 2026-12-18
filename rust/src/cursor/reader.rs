@@ -381,6 +381,7 @@ impl Reader {
                     &mut material,
                     &mut changes,
                 )?;
+                schedule::settle_owed(db, g, changes.owed.as_ref(), &at)?;
                 reader_data::apply_changes(db, g, &changes, &at, time)?;
                 let mut shown = material::NativeMaterial {
                     desktop: d,

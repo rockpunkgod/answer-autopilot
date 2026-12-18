@@ -48,7 +48,7 @@
   "paper_bank_mode": "shadow",
   "u2_enabled": true,
   "u2_base_url": "https://maas-api.unisound.com/v1",
-  "mark_reader": "u2",
+  "mark_reader": "deepseek",
   "u2_model": "u2-flash",
   "u2_reasoning_effort": "high",
   "u2_timeout_seconds": 300.0,

@@ -413,7 +413,7 @@ async function openQuestion(id) {
     ${q.grading ? (() => { let g; try { g = JSON.parse(q.grading); } catch { return ''; }
       if (!g.images || !g.images.length) return g.note ? `<h3>看图判对错</h3><div class="card muted small">${esc(g.note)}</div>` : '';
       const markClass = {对: 'ok', 错: 'bad', 未批改: '', 未作答: '', 看不清: 'warn'};
-      return `<h3>看图判对错 <span class="muted small">U2-Flash 读照片上的作答和红笔批改；学生只说“看看错因”时只讲错的题</span></h3>
+      return `<h3>看图判对错 <span class="muted small">看图模型读照片上的作答和红笔批改；学生只说“看看错因”时只讲错的题</span></h3>
         <div class="card"><div>${esc(g.note || '')}</div>${g.images.map(r => `<details ${r.materials && r.materials.some(m => m.items.some(i => i.mark === '错')) ? 'open' : ''}>
         <summary>图片 ${r.image}${r.status !== 'GRADED' ? ' · ' + esc(r.error || r.status) : ''}${r.reused ? ' · 复用已有结果' : r.seconds ? ` · ${r.seconds} 秒` : ''}</summary>
         ${(r.materials || []).map(m => `<p><b>${esc(m.material || '未命名材料')}</b><br>${m.items.map(i =>
@@ -591,8 +591,8 @@ const FIELDS = [
     ['local_model_fallback', '意图判断不可用时交 DeepSeek', 'boolean', '回退会记录在题目详情和运行日志中；关闭后会等待本地模型恢复。'],
   ]],
   ['U2-Flash 看图判对错', [
-    ['u2_enabled', '看图判对错', 'boolean', '判题型之前，把学生照片交给云知声 U2-Flash，读出每道题学生写了什么、红笔批改是对是错。学生只说“看看错因”时只讲错的题，讲解从学生原来的答案讲起。照片会上传到云知声；失败时照常按文字识别规划。'],
-    ['mark_reader', '看图用的模型', 'text', 'u2 / deepseek，默认 u2。deepseek 表示由作答模型按同样的步骤看图，不调用 U2-Flash；实测读得不比 U2 差，但每单约贵 0.4 元，仅供对比'],
+    ['u2_enabled', '看图判对错', 'boolean', '判题型之前，把学生照片交给看图模型，读出每道题学生写了什么、红笔批改是对是错。学生只说“看看错因”时只讲错的题，讲解从学生原来的答案讲起。照片会上传到“看图用的模型”所选的服务；失败时照常按文字识别规划。'],
+    ['mark_reader', '看图用的模型', 'text', 'deepseek / u2-flash，默认 deepseek：由作答模型看图，每页切成三段放大后各读一遍，有填空类题目的页再读一遍空位，不调用 U2-Flash，每页约半分到一分钱。u2-flash 表示仍交给云知声 U2-Flash；DeepSeek 地址不是官方地址时也仍用 U2-Flash'],
     ['u2_model', '模型', 'text', '默认 u2-flash（U2-Flash-1118，能看图片）'],
     ['u2_reasoning_effort', '思考强度', 'text', 'none / minimal / low / medium / high / xhigh / max，默认 high；越高越准、越慢'],
     ['u2_timeout_seconds', '每张图等待（秒）', 'number', '10–600 秒；同一张图读过一次就复用结果'],

@@ -135,7 +135,7 @@ fn fs_read_061_v6_document_boundary_does_not_reopen_or_skip_a_file() {
             .is_none()
     );
     assert_eq!(boundary(&current), None);
-    assert_eq!(state::PARSER_VERSION, 9);
+    assert_eq!(state::PARSER_VERSION, 10);
 }
 
 #[test]
@@ -220,6 +220,71 @@ fn fs_read_064_photo_upgraded_from_text_does_not_reopen_the_question() {
     assert_ne!(find(&repeated), Some(2));
     view[1]["sender"] = "另一名同学".into();
     assert_eq!(find(&view), None);
+    assert_eq!(find(&read(0, true)), None);
+}
+
+#[test]
+fn fs_read_163_a_strip_stored_as_text_keeps_its_place_once_it_is_read_as_a_picture() {
+    use answer_autopilot::cursor::read_anchor::history_anchor;
+    // Parser v9 could not match a one-line strip to its original and stored the
+    // recognised fragments as a text bubble. V10 reads the same bubble as a picture.
+    let background = [245, 247, 250];
+    let layout = Layout {
+        chat: Rect {
+            left: 0,
+            top: 0,
+            right: 620,
+            bottom: 354,
+        },
+        header: Rect::default(),
+        sidebar: Rect::default(),
+        composer: Rect::default(),
+        background,
+    };
+    let mut frame = RgbImage::from_pixel(620, 354, Rgb(background));
+    for (start, end, right) in [(12, 52, 148), (72, 120, 280), (300, 340, 148)] {
+        for y in start..end {
+            for x in 20..right {
+                frame.put_pixel(x, y, Rgb(if y == 96 { [45; 3] } else { [218; 3] }));
+            }
+        }
+    }
+    let rows = [
+        ([25, 19, 128, 47], "再看下一篇".into(), 0.99),
+        ([26, 85, 250, 106], "one line of the passage".into(), 0.99),
+        ([30, 308, 139, 333], "还有这道题".into(), 0.99),
+    ];
+    let read = |previous, matched| {
+        parse_rows(
+            &frame,
+            &layout,
+            &rows,
+            &mut |_| None,
+            Some(&mut |im| matched && im.dimensions() == (260, 48)),
+            previous,
+        )
+        .unwrap()
+        .messages
+        .iter()
+        .map(|m| {
+            let mut r = m.record();
+            r["sender"] = "合成同学".into();
+            r
+        })
+        .collect::<Vec<_>>()
+    };
+    let old = read(0, false);
+    let view = read(9, true);
+    assert_eq!((&old[1]["kind"], &view[1]["kind"]), (&"text".into(), &"image".into()));
+    assert_eq!(view[1]["extra"]["previous_text_fingerprint"], old[1]["fingerprint"]);
+    let tail = [old[1].clone(), old[0].clone()];
+    let find = |v: &[serde_json::Value]| {
+        history_anchor(v, Some(&tail), &tail, "2026-11-01T12:01:00+09:00", "", false).0
+    };
+    // The read position saved on the text bubble is found on the picture.
+    assert_eq!(find(&view), Some(1));
+    // A position saved by the current parser carries no former reading.
+    assert!(read(0, true)[1]["extra"].get("previous_text_fingerprint").is_none());
     assert_eq!(find(&read(0, true)), None);
 }
 
@@ -401,7 +466,7 @@ fn v4_cache_matched_strip_preserves_only_its_former_text_boundary() {
     use answer_autopilot::cursor::{read_anchor, state::PARSER_VERSION};
     use serde_json::json;
 
-    assert_eq!(PARSER_VERSION, 9);
+    assert_eq!(PARSER_VERSION, 10);
     let background = [245, 247, 250];
     let layout = Layout {
         chat: Rect {

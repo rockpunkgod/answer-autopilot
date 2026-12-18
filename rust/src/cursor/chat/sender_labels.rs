@@ -172,6 +172,9 @@ pub(super) fn finish(
     previous: u8,
     group: Option<(&Path, &str)>,
 ) -> Result<()> {
+    // Names are read the same way since parser v9. A read position it saved needs no former
+    // name, and a former name on a row would hide that row's former text (`read_anchor`).
+    let previous = if previous >= 9 { 0 } else { previous };
     // Read nicknames and lines OCR could not read are resolved apart: an unread line
     // can take a read name, never give one.
     let (mut reads, mut unread): (Vec<Read>, Vec<Read>) = (Vec::new(), Vec::new());

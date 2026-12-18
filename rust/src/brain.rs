@@ -103,6 +103,7 @@ impl Transport for Hosted<'_> {
             attempts: r.attempts,
             purpose: r.purpose,
             effort: r.effort,
+            temperature: None,
         };
         let token = key(&s.home, "deepseek.key", "DEEPSEEK_API_KEY");
         completion::chat(
@@ -284,6 +285,7 @@ mod draft_effort_tests {
             attempts: 0,
             purpose: "answer",
             effort: Some("low"),
+            temperature: None,
         };
         let body = |opts: &completion::Options| -> Value {
             serde_json::from_slice(&completion::prepare(opts, &[]).unwrap().body).unwrap()

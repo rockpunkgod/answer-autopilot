@@ -46,6 +46,8 @@ pub(super) fn restart_deadline(tx: &Transaction, q: i64, now: f64, pending_ack: 
     }
     tx.execute("DELETE FROM kv WHERE key=?", [format!("late:{q}")])?;
     put(tx, &format!("deadline_from:{q}"), &json!(now))?;
+    // Someone stepped in for this ticket: what is written next is not a first draft.
+    put(tx, &crate::answer_flow::redo_key(q), &json!(now))?;
     Ok(())
 }
 pub(super) fn action(app: &mut Workbench, body: &Value, rt: &Runtime) -> Result<Value> {
@@ -122,6 +124,7 @@ pub(super) fn action(app: &mut Workbench, body: &Value, rt: &Runtime) -> Result<
             tx.execute("UPDATE questions SET status='CLASSIFIED',kind=?,targets=COALESCE(targets,'全部'),answer=NULL,plan=NULL,
                 context_plan=json_set(CASE WHEN json_valid(context_plan) AND json_type(context_plan)='object' THEN context_plan ELSE '{}' END,'$.manual_kind',?),
                 summary=NULL,check_note=NULL,sent_segments=0,attempts=0,next_try_at=0,last_error=NULL,updated_at=? WHERE id=?",params![kind,kind,now,q])?;
+            put(&tx, &crate::answer_flow::redo_key(q), &json!(now))?;
         }
         "answer_anyway" => {
             tx.execute("UPDATE questions SET status='CLASSIFIED',kind=COALESCE(kind,'其他英语问题'),targets=COALESCE(targets,'全部'),

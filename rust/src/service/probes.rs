@@ -128,6 +128,7 @@ pub fn u2_chat(
         attempts,
         purpose: "",
         effort: None,
+        temperature: None,
     };
     let log = super::log::Log::new(&s.home);
     let mut last = U2Error::Retry("U2_FAILED".into());
@@ -198,6 +199,7 @@ fn deepseek(
         attempts: 1,
         purpose,
         effort: None,
+        temperature: None,
     };
     let log = super::log::Log::new(&s.home);
     completion::chat(
@@ -259,8 +261,15 @@ pub fn vision_model(s: &Settings) -> &str {
     }
 }
 /// Whether the photo reads once sent to U2-Flash go to the answer model's vision (AA-195).
+/// That is the default; only "u2-flash" keeps U2. A stored "u2" is the default one release
+/// wrote into saved settings, never a choice, so it counts as unset. Pictures may only go to
+/// the official DeepSeek address: with any other address configured, U2 stays in use.
 pub fn reads_with_deepseek(s: &Settings) -> bool {
-    string(s, "mark_reader") == "deepseek"
+    string(s, "mark_reader") != "u2-flash"
+        && matches!(
+            string(s, "deepseek_base_url").trim_end_matches('/'),
+            "https://api.deepseek.com" | "https://api.deepseek.com/v1"
+        )
 }
 pub fn reader_model(s: &Settings) -> &str {
     if reads_with_deepseek(s) { vision_model(s) } else { string(s, "u2_model") }
@@ -269,7 +278,8 @@ pub fn reader_name(s: &Settings) -> &'static str {
     if reads_with_deepseek(s) { "DeepSeek" } else { "U2-Flash" }
 }
 /// One photo read with the prompts written for U2-Flash. Copying what is on a page
-/// needs little deliberation, so only a request for high effort gets it.
+/// needs little deliberation, so only a request for high effort gets it. Two such readings
+/// of one photo are independent samples, which a read-twice-and-compare check relies on.
 pub fn deepseek_look(
     s: &Settings,
     usage: &Usage,
@@ -280,19 +290,58 @@ pub fn deepseek_look(
     purpose: &str,
 ) -> Result<String, String> {
     let wanted = effort.filter(|e| !e.is_empty()).unwrap_or_else(|| string(s, "u2_reasoning_effort"));
-    let opts = completion::Options {
+    let effort = match wanted {
+        "high" | "xhigh" | "max" => "high",
+        _ => "low",
+    };
+    let timeout = timeout.unwrap_or_else(|| {
+        Duration::from_secs_f64(s.values["u2_timeout_seconds"].as_f64().unwrap_or(300.).max(1.))
+    });
+    look(s, usage, messages, (timeout, attempts, purpose), effort, None)
+}
+/// One reading of a photo that should come out the same every time: thinking off and the
+/// sampling temperature at 0. At the service default of 1, two readings of the same graded
+/// page listed different wrong questions on 6 pages in 8 (AA-195).
+pub fn steady_look(
+    s: &Settings,
+    usage: &Usage,
+    messages: &[Value],
+    timeout: Duration,
+    attempts: u32,
+    purpose: &str,
+) -> Result<String, String> {
+    look(s, usage, messages, (timeout, attempts, purpose), STEADY.0, STEADY.1)
+}
+/// What makes a reading steady: no thinking, and the most likely token each time.
+pub const STEADY: (&str, Option<f64>) = ("none", Some(0.));
+pub fn look_options<'a>(
+    s: &'a Settings,
+    (timeout, attempts, purpose): (Duration, u32, &'a str),
+    effort: &'a str,
+    temperature: Option<f64>,
+) -> completion::Options<'a> {
+    completion::Options {
         base: string(s, "deepseek_base_url"),
         model: vision_model(s),
         json_mode: false,
         max_tokens: None,
         proxy_port: proxy(s),
-        timeout: timeout.unwrap_or_else(|| {
-            Duration::from_secs_f64(s.values["u2_timeout_seconds"].as_f64().unwrap_or(300.).max(1.))
-        }),
+        timeout,
         attempts: attempts.max(1),
         purpose,
-        effort: Some(if matches!(wanted, "high" | "xhigh" | "max") { "high" } else { "low" }),
-    };
+        effort: Some(effort),
+        temperature,
+    }
+}
+fn look(
+    s: &Settings,
+    usage: &Usage,
+    messages: &[Value],
+    limits: (Duration, u32, &str),
+    effort: &str,
+    temperature: Option<f64>,
+) -> Result<String, String> {
+    let opts = look_options(s, limits, effort, temperature);
     let log = super::log::Log::new(&s.home);
     completion::chat(&opts, messages, &key(&s.home, "deepseek.key", "DEEPSEEK_API_KEY"), usage, |model, n, why| {
         log.write("WARNING", "model", &format!("DeepSeek {model} look attempt {n} failed: {why}"))

@@ -113,7 +113,13 @@ pub(super) fn view(
     let local = &rt.health["local"];
     let local_down = truthy(local) && !truthy(&local["ok"]);
     let zyb = &rt.health["zyb"];
-    let no_u2 = key(&s.home, "u2.key", "UNISOUND_API_KEY").is_empty();
+    // The photo marks are read by the answer model unless U2-Flash is chosen (`mark_reader`).
+    let by_deepseek = crate::service::probes::reads_with_deepseek(s);
+    let no_u2 = if by_deepseek {
+        key(&s.home, "deepseek.key", "DEEPSEEK_API_KEY").is_empty()
+    } else {
+        key(&s.home, "u2.key", "UNISOUND_API_KEY").is_empty()
+    };
     let zyb_on = on(s, "zyb_enabled");
     let writing_down = truthy(writing) && writing["available"] == false;
     let archive = get(db, "archive:last_run")?;
@@ -189,7 +195,11 @@ pub(super) fn view(
         ),
         node(
             "u2",
-            format!("U2-Flash 看图判对错（{}）", cfg(s, "u2_model")),
+            format!(
+                "{} 看图判对错（{}）",
+                crate::service::probes::reader_name(s),
+                crate::service::probes::reader_model(s)
+            ),
             "客观题照片上哪些题错了；学生点了题号就不看",
             if !on(s, "u2_enabled") {
                 "off"
@@ -200,10 +210,10 @@ pub(super) fn view(
             },
             None,
             vec![
-                iff(on(s, "u2_enabled") && no_u2, "没有配置 U2-Flash Key"),
+                iff(on(s, "u2_enabled") && no_u2, "没有配置看图模型的 Key"),
                 describe(&spent, "u2", None, &[], "调用"),
             ],
-            doing(&["U2-Flash 看图判对错"]),
+            doing(&["看图判对错"]),
         ),
         node(
             "plan",

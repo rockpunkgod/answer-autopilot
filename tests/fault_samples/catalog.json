@@ -5352,6 +5352,82 @@
       "historical_ref": "AA-196，2026-12-18 02:06 一条未读消息漏收，合成调度状态"
     },
     {
+      "case_id": "FS-READ-162",
+      "domain": "reading",
+      "title": "角标未读里没读到的消息记为欠账，读位过期后先回找原读位（最多 15 屏）再收新消息；找不到才按当前画面继续并告警，欠账在读取入库后才销",
+      "reproducible_offline": true,
+      "suite": "lib",
+      "test_name": "cursor::reader::history::tests::fs_read_162_an_expired_position_is_looked_for_while_messages_are_owed",
+      "historical_ref": "AA-198，2026-12-18 13:03 读位已过期，只收了角标的 3 条，02:06 没读到的消息被跳过；合成读位与翻页"
+    },
+    {
+      "case_id": "FS-READ-163",
+      "domain": "reading",
+      "title": "旧版当成文字存下的长条图，升级后读成图片，原读位仍能对上",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "regression_pinned_chat",
+      "test_name": "fs_read_163_a_strip_stored_as_text_keeps_its_place_once_it_is_read_as_a_picture",
+      "historical_ref": "AA-197，解析版本 9 升 10，合成长条气泡及旧版文字指纹"
+    },
+    {
+      "case_id": "FS-VISION-086",
+      "domain": "vision_text",
+      "title": "只有一行字的长条截图能和缓存里的原图对上，同样形状、别的文字的气泡不会被当成图片",
+      "reproducible_offline": true,
+      "suite": "vision_lib",
+      "test_name": "cache::tests::fs_vision_086_a_one_line_strip_matches_its_original",
+      "historical_ref": "AA-197，2026-12-18 两张 1080 像素宽的长条截图被读成文字气泡；合成长条图"
+    },
+    {
+      "case_id": "FS-INFRA-086",
+      "domain": "infrastructure",
+      "title": "工作台重新生成、重判或手动改题型后的那一稿按完整思考档位作答，重试不算",
+      "reproducible_offline": true,
+      "suite": "regression_infra",
+      "test_name": "fs_infra_086_an_answer_asked_for_again_is_written_at_full_depth",
+      "historical_ref": "AA-199，合成工单与工作台操作"
+    },
+    {
+      "case_id": "FS-TICKET-114",
+      "domain": "ticket",
+      "title": "作答模型整页读图的结果写成原有格式的批改记录，只收客观题和合法题号",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::grade::page_tests::fs_ticket_114_a_page_reading_becomes_a_grading_record",
+      "historical_ref": "AA-195，合成读图回复"
+    },
+    {
+      "case_id": "FS-TICKET-115",
+      "domain": "ticket",
+      "title": "批改页切成几段放大后各读一遍、采样温度固定为 0，同一题在两段里任一段判错即算错",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::grade::page_tests::fs_ticket_115_a_page_is_read_in_enlarged_parts_at_a_steady_temperature",
+      "historical_ref": "AA-195，默认采样下同一页重复读 8 页有 6 页结果不同，整页读图把大红勾读成斜线；合成读图回复"
+    },
+    {
+      "case_id": "FS-TICKET-116",
+      "domain": "ticket",
+      "title": "有填空类题目的页面另读一次每个空前后的印刷词并入批改记录，空号被手写盖住时讲解仍知道每个空在哪句话之间；选项行和只有一侧的完形空不算",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::grade::page_tests::fs_ticket_116_a_page_reading_says_where_each_blank_is",
+      "historical_ref": "AA-195，工单 666：七选五 18、19 空的印刷空号被手写盖住，新读图记录没有空前后词，两次作答都把 19、20 空答反；合在判对错的同一次读图里问会多列错题，改为单独读一次；合成读图回复与合成题面"
+    },
+    {
+      "case_id": "FS-VISION-087",
+      "domain": "vision_text",
+      "title": "批改页沿长边切成互相重叠的几段，横拍的页左右切",
+      "reproducible_offline": true,
+      "suite": "vision_lib",
+      "test_name": "choice_visual::part_tests::fs_vision_087_a_page_is_cut_along_its_longer_side_into_overlapping_parts",
+      "historical_ref": "AA-195，合成页面尺寸"
+    },
+    {
       "case_id": "FS-INFRA-GAP-003",
       "domain": "infrastructure",
       "title": "工作台与答疑进程同时停止，最后心跳后无正常停机记录",

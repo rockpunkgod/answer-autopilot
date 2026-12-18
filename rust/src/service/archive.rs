@@ -687,6 +687,7 @@ pub fn run(cfg: &Settings, db: &Connection, manual: bool) -> Result<Value, Strin
             attempts: 2,
             purpose,
             effort: None,
+            temperature: None,
         };
         let resp = completion::chat(
             &opts,

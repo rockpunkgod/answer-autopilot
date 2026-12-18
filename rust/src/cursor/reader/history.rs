@@ -498,7 +498,22 @@ fn select_view(
         hours > 0.
             && ledger::event_timestamp(seen).is_some_and(|t| r.epoch - t > hours * 3600.)
     };
-    let stale = tail.first().is_some_and(|m| expired(s(m, "seen_at")));
+    let expired_tail = tail.first().is_some_and(|m| expired(s(m, "seen_at")));
+    // Messages a badge counted that no read found (`schedule::owed_key`) lie between the read
+    // position and the next badge. For a day, an expired position is then looked for like a
+    // recent one, 15 screens up at most, before the read goes on from the latest view.
+    let mut note = ledger::kv(db, &schedule::owed_key(g))?;
+    if note.as_ref().is_some_and(|v| v["since"].as_f64().is_none_or(|t| r.epoch - t >= 86400.)) {
+        db.execute("DELETE FROM kv WHERE key=?", [schedule::owed_key(g)])?;
+        note = None;
+    }
+    let debt = note.is_some();
+    // A search is counted when it starts paging, so one a viewport error cut short is not
+    // started a fourth time.
+    let searches = note.as_ref().and_then(|v| v["searches"].as_u64()).unwrap_or(0);
+    let owed = expired_tail && debt && searches < 3;
+    let mut stale = expired_tail && !owed;
+    let mut searched_out = false;
     // A selected chat can receive a whole series of photos after the first
     // badge or without one. Check page continuity independently of the count.
     let check_path = initialized && last > 0 && !stale;
@@ -539,7 +554,7 @@ fn select_view(
             ),
         )
     };
-    let limit = if fail == 0 || !evidence {
+    let limit = if owed || fail == 0 || !evidence {
         15
     } else if fail == 1 {
         30
@@ -567,9 +582,14 @@ fn select_view(
     }
     loop {
         let mut photo_gap = false;
-        if pages > 0 {
+        if pages > 0 && !searched_out {
             let Some(page) = h.next()? else {
                 pages -= 1;
+                if owed {
+                    searched_out = true;
+                    stale = true;
+                    continue;
+                }
                 break;
             };
             activity(
@@ -676,7 +696,7 @@ fn select_view(
             h.restore()?;
             return Ok((fresh(db, r, h, false, &[], None)?, true));
         }
-        let first_read = date || anchor.is_none() && pages == 0 && stale;
+        let first_read = date || anchor.is_none() && stale && (pages == 0 || owed);
         // With a small or missing badge, photos seen only *before* a
         // confirmed boundary must not stall the existing text-only matcher.
         if photo_gap && anchor.is_none_or(|i| all[i + 1..].iter().any(incoming_photo)) {
@@ -685,7 +705,7 @@ fn select_view(
         }
         if first_read && !evidence && !overdue {
             h.restore()?;
-            return unconfirmed(db, g, waiting, r.epoch, searched);
+            return unconfirmed(db, g, waiting, r.epoch, searched || searched_out);
         }
         if first_read {
             record!(
@@ -744,6 +764,13 @@ fn select_view(
             if overdue {
                 alert(db)?;
             }
+            if debt && !date {
+                changes.owed = Some(if searched_out {
+                    read_anchor::Owed::Missing(pages)
+                } else {
+                    read_anchor::Owed::Abandoned
+                });
+            }
             return Ok((rows, true));
         }
         if let Some(i) = anchor {
@@ -776,12 +803,25 @@ fn select_view(
             }
             changes.recalled.append(&mut candidate_changes.recalled);
             changes.reloaded.append(&mut candidate_changes.reloaded);
+            // Everything after the read position is taken, what was owed included.
+            if debt {
+                changes.owed = Some(read_anchor::Owed::Found);
+            }
             return Ok((all.split_off(i + 1), false));
         }
         // Once the screen shows the newest stored time label with an earlier one above it, the
         // read position can only be in the pages already seen: stop instead of paging on.
         if pages >= limit || sequence::passed_read_position(&all, &tail, r.at) {
+            if owed && !searched_out {
+                searched_out = true;
+                stale = true;
+                continue;
+            }
             break;
+        }
+        if owed && pages == 0 && let Some(mut started) = note.clone() {
+            started["searches"] = json!(searches + 1);
+            put(db, &schedule::owed_key(g), &started)?;
         }
         pages += 1;
     }
@@ -953,7 +993,11 @@ mod tests {
             }
         }
 
-        fn read(&mut self, latest: &[Bubble], expected: usize) -> Result<Vec<Bubble>> {
+        fn look(
+            &mut self,
+            latest: &[Bubble],
+            expected: usize,
+        ) -> Result<(Result<(Vec<Bubble>, bool)>, read_anchor::Changes)> {
             let db = self.store.connection_mut();
             let group = rows(db, "SELECT * FROM groups WHERE name=?", [GROUP])?.pop().unwrap();
             let request = Request {
@@ -973,6 +1017,12 @@ mod tests {
             let result = view(db, &request, &mut self.history, &mut changes);
             record_read(db, GROUP, result.as_ref().err(), self.time, AT)?;
             self.time += 10.;
+            Ok((result, changes))
+        }
+
+        fn read(&mut self, latest: &[Bubble], expected: usize) -> Result<Vec<Bubble>> {
+            let (result, changes) = self.look(latest, expected)?;
+            let db = self.store.connection_mut();
             assert!(changes.recalled.is_empty() && changes.reloaded.is_empty());
             assert!(changes.confirmed_unread.is_none());
             let saved = ledger::kv(db, &format!("read_boundary:{GROUP}"))?.unwrap_or(Value::Null);
@@ -1089,6 +1139,78 @@ mod tests {
         });
         case.retry(&latest, 8, GAP);
         assert_eq!(case.history.calls, 1);
+    }
+
+    #[test]
+    fn fs_read_162_an_expired_position_is_looked_for_while_messages_are_owed() {
+        use read_anchor::Owed;
+        const EXPIRED: &str = "2026-01-15T08:59:59+09:00";
+        let question = |n: u8| message("left", &format!("Synthetic question {n} about one English sentence."));
+        let texts = |rows: &[Bubble]| rows.iter().map(|m| m.text.clone()).collect::<Vec<_>>();
+        let wanted = |from: u8| (from..=3).map(|n| question(n).text).collect::<Vec<_>>();
+        let owed = schedule::owed_key(GROUP);
+        // Questions 2 and 3 are what the new badge counts. One screen up: the read position
+        // (or, with `position` false, other messages) and question 1.
+        let screens = |position: bool| {
+            let latest = page(vec![question(2), question(3)], 0);
+            let mut above = if position { through(0) } else { vec![question(8), question(9)] };
+            above.extend([question(1), question(2)]);
+            let older = page(above, 1);
+            let shift = older.last().unwrap().bounds[1] - latest[0].bounds[1];
+            (latest, Older { rows: older, shift: Some(shift), at: AT.into() })
+        };
+        let case = |note: Option<Value>, position: bool| {
+            let mut case = ReaderCase::new(EXPIRED);
+            if let Some(mut note) = note {
+                note["since"] = json!(case.time - note["since"].as_f64().unwrap());
+                put(case.store.connection(), &owed, &note).unwrap();
+            }
+            let (latest, older) = screens(position);
+            case.history.older = Some(older);
+            let (result, changes) = case.look(&latest, 2).unwrap();
+            let (rows, first) = result.unwrap();
+            (case, texts(&rows), first, changes.owed)
+        };
+        let note = |case: &ReaderCase| ledger::kv(case.store.connection(), &owed).unwrap();
+        let closed = |case: &ReaderCase, outcome: &Option<Owed>| -> Option<String> {
+            let db = case.store.connection();
+            schedule::settle_owed(db, GROUP, outcome.as_ref(), AT).unwrap();
+            assert!(ledger::kv(db, &owed).unwrap().is_none());
+            db.query_row("SELECT text FROM events WHERE level='WARN' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+                .optional()
+                .unwrap()
+        };
+
+        // A badge counted question 1 and three re-reads never showed it. Hours later it is on
+        // the screen above the new ones: the read position is found one screen up.
+        let (found, rows, first, outcome) = case(Some(json!({"missing":1,"since":10800.})), true);
+        assert_eq!((rows, first, found.history.calls), (wanted(1), false, 1));
+        assert_eq!(outcome, Some(Owed::Found));
+        // The note outlives the search: a read that fails before it is stored looks again.
+        assert_eq!(note(&found).unwrap()["searches"], 1);
+        assert_eq!(closed(&found, &outcome), None);
+
+        // With nothing owed the same screens are read from the latest view, as before. The one
+        // page up is only the usual look for where this student's turn begins.
+        let (plain, rows, first, outcome) = case(None, true);
+        assert_eq!((rows, first, plain.history.calls, outcome), (wanted(2), true, 1, None));
+
+        // The position is not in the pages above: one search, then the latest view and a warning.
+        let (lost, rows, first, outcome) = case(Some(json!({"missing":1,"since":10800.})), false);
+        assert_eq!((rows, first, lost.history.calls), (wanted(2), true, 3));
+        assert_eq!(outcome, Some(Owed::Missing(1)));
+        assert!(closed(&lost, &outcome).unwrap().contains("回查 1 屏仍未找到"));
+
+        // Three searches that a viewport error cut short are not followed by a fourth.
+        let (given_up, rows, first, outcome) = case(Some(json!({"missing":1,"since":10800.,"searches":3})), true);
+        assert_eq!((rows, first, given_up.history.calls), (wanted(2), true, 1));
+        assert_eq!(outcome, Some(Owed::Abandoned));
+        assert!(closed(&given_up, &outcome).unwrap().contains("三次回查都没能翻完"));
+
+        // A note older than a day is dropped and starts no search.
+        let (old, rows, first, outcome) = case(Some(json!({"missing":1,"since":86401.})), true);
+        assert_eq!((rows, first, old.history.calls, outcome), (wanted(2), true, 1, None));
+        assert!(note(&old).is_none());
     }
 
     #[test]

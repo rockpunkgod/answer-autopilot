@@ -43,7 +43,8 @@ fn originals(ctx: &Review) -> Result<bool> {
 fn ungraded(q: &Value, t: &Value) -> bool {
     let graded: BTreeSet<i64> = list(&q["grading"]["images"])
         .iter()
-        .filter(|r| r["status"] == "GRADED")
+        // A single page reading lists what is wrong; it does not vouch for the corrections.
+        .filter(|r| r["status"] == "GRADED" && r["reader"] != "page")
         .filter_map(|r| {
             let page = list(&q["image_catalog"]).iter().rev().find(|p| p["id"] == r["message_id"]);
             page.map_or(&r["image"], |p| &p["image_number"]).as_i64()
@@ -167,7 +168,7 @@ pub(super) fn one<T: Transport>(
     let numbers = question_numbers(targets).map_err(|e| e.to_string())?;
     let (facts, entire) = prepare(ctx, teacher, q, t, &numbers)?;
     teacher.concluded.clear();
-    teacher.drafting = true;
+    teacher.drafting = crate::answer_flow::first_draft(ctx.db, ctx.row["id"].as_i64().unwrap_or(0))?;
     let raw = teacher.answer(q, t, ctx.index, ctx.total);
     teacher.drafting = false;
     let raw = raw?;

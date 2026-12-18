@@ -331,7 +331,8 @@ fn parse_content_rows(
         .collect();
     let pill = region::pill(crop, &diff, raw)?;
     let mut previous = None;
-    let migrate_photos = matches!(previous_cursor, 5 | 6) && photo.is_some();
+    // V7 began matching text-like previews to their originals, and V10 one-line strips.
+    let migrate_photos = matches!(previous_cursor, 5 | 6 | 9) && photo.is_some();
     if previous_cursor == 1 && (!paper.is_empty() || !pill.is_empty())
         || migrate_photos && (!paper.is_empty() || !other.is_empty())
     {

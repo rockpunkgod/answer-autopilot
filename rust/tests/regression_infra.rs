@@ -1942,6 +1942,58 @@ fn fs_infra_080_skip_timestamps_the_ack_risk_without_overwriting_its_journal() {
 }
 
 #[test]
+fn fs_infra_086_an_answer_asked_for_again_is_written_at_full_depth() {
+    use answer_autopilot::{answer_flow, brain};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Workbench::open(dir.path(), dir.path()).unwrap();
+    let store = Store::open(&dir.path().join("autopilot.db")).unwrap();
+    let rt = Runtime {
+        moment: "2026-12-01T12:00:00+09:00".parse().unwrap(),
+        pid: 1,
+        started_at: "",
+        worker_alive: true,
+        worker_restarts: 0,
+        health: &Value::Null,
+    };
+    for id in 1..=4 {
+        store.connection().execute(
+            "INSERT INTO questions(id,group_name,student,status,kind,created_at,updated_at,answer)
+             VALUES(?,'fixture','甲','ANSWERED','阅读理解','2026-12-01T11:00:00+09:00',42,'旧稿')",
+            [id],
+        ).unwrap();
+    }
+    let values: serde_json::Map<String, Value> =
+        serde_json::from_str(include_str!("../src/settings_defaults.json")).unwrap();
+    let depth = |id: i64| {
+        let first = answer_flow::first_draft(store.connection(), id).unwrap();
+        brain::draft_effort(&values, first, "阅读理解")
+    };
+    assert_eq!(depth(1), Some("low"));
+    for (id, action) in [
+        (1, "regenerate"),
+        (2, "reclassify"),
+        (3, "retry"),
+        (4, "set_kind"),
+    ] {
+        app.post(
+            "/api/question/action",
+            &json!({"id":id,"action":action,"kind":"阅读理解"}),
+            &json!({"id":"local"}),
+            &rt,
+            &mut MockHost,
+        )
+        .unwrap();
+    }
+    // Asking for the answer again, or setting the type by hand, keeps the full depth;
+    // retrying a failed step does not.
+    assert_eq!(
+        (depth(1), depth(2), depth(3), depth(4)),
+        (None, None, Some("low"), None)
+    );
+}
+
+#[test]
 fn fs_infra_022_retry_during_submission_keeps_receipt_current() {
     use answer_autopilot::cursor::{journal, ledger};
 
