@@ -178,9 +178,10 @@ const PART_OVERLAP: f64 = 0.14;
 /// Neighbours overlap, so a question on a cut is whole in one of them. Cutting along the longer
 /// side keeps the parts near square, which is what leaves room to enlarge them; a wide photo is
 /// cut left to right even though that runs across its lines, and the answers beside the
-/// question numbers still fall whole into one part.
-fn part_boxes(width: u32, height: u32, count: u32) -> Vec<[u32; 4]> {
-    let across = f64::from(width) > 1.25 * f64::from(height);
+/// question numbers still fall whole into one part. Where the answers stand at the end of a
+/// long line they do not, and the caller asks for `whole_lines`: bands from top to bottom.
+fn part_boxes(width: u32, height: u32, count: u32, whole_lines: bool) -> Vec<[u32; 4]> {
+    let across = !whole_lines && wide(width, height);
     let length = f64::from(if across { width } else { height });
     (0..count.max(1))
         .map(|i| {
@@ -192,12 +193,19 @@ fn part_boxes(width: u32, height: u32, count: u32) -> Vec<[u32; 4]> {
         .collect()
 }
 
+/// A page so much wider than tall that its parts are cut across its lines.
+fn wide(width: u32, height: u32) -> bool {
+    f64::from(width) > 1.25 * f64::from(height)
+}
+
 /// The upright page as `count` enlarged parts for the model to read one at a time. Of a whole
 /// page it keeps so few pixels that a tick the size of a letter is read as a slash; a part
 /// enlarged to what it keeps of one picture shows the same mark about half again as large.
-pub fn page_parts(ocr: &mut PageOcr, path: &Path, count: u32) -> PhotoResult<Vec<Value>> {
+/// With the parts comes whether they were cut across the lines of print.
+pub fn page_parts(ocr: &mut PageOcr, path: &Path, count: u32, whole_lines: bool) -> PhotoResult<(Vec<Value>, bool)> {
     let page = upright(ocr, path)?;
-    part_boxes(page.width(), page.height(), count)
+    let across = !whole_lines && wide(page.width(), page.height());
+    let parts = part_boxes(page.width(), page.height(), count, whole_lines)
         .into_iter()
         .map(|[left, top, right, bottom]| {
             let part = crop_imm(&page, left, top, right - left, bottom - top).to_image();
@@ -216,7 +224,8 @@ pub fn page_parts(ocr: &mut PageOcr, path: &Path, count: u32) -> PhotoResult<Vec
             );
             photo_url::image_part(&part, 2200)
         })
-        .collect()
+        .collect::<PhotoResult<Vec<Value>>>()?;
+    Ok((parts, across))
 }
 pub fn quadrants(page: &RgbImage, n: u32, rows: &[Row]) -> Vec<RgbImage> {
     let num = |t: &str| {
@@ -490,17 +499,21 @@ pub fn notes(
 
 #[cfg(test)]
 mod part_tests {
-    use super::part_boxes;
+    use super::{part_boxes, wide};
 
     #[test]
     fn fs_vision_087_a_page_is_cut_along_its_longer_side_into_overlapping_parts() {
         // An upright page: three parts top to bottom, each reaching into the next.
-        let parts = part_boxes(1200, 1800, 3);
+        let parts = part_boxes(1200, 1800, 3, false);
         assert_eq!(parts, [[0, 0, 1200, 642], [0, 558, 1200, 1242], [0, 1158, 1200, 1800]]);
         // A page wider than it is tall (two columns photographed together) is cut left to right.
-        let wide = part_boxes(3000, 2000, 3);
-        assert_eq!(wide, [[0, 0, 1070, 2000], [930, 0, 2070, 2000], [1930, 0, 3000, 2000]]);
+        let across = part_boxes(3000, 2000, 3, false);
+        assert_eq!(across, [[0, 0, 1070, 2000], [930, 0, 2070, 2000], [1930, 0, 3000, 2000]]);
+        // Asked to keep its lines whole, the same page is cut into bands from top to bottom.
+        let bands = part_boxes(3000, 2000, 3, true);
+        assert_eq!(bands, [[0, 0, 3000, 713], [0, 620, 3000, 1380], [0, 1287, 3000, 2000]]);
+        assert!(wide(3000, 2000) && !wide(1200, 1800) && !wide(1228, 1080));
         // One part is the whole page.
-        assert_eq!(part_boxes(900, 1200, 1), [[0, 0, 900, 1200]]);
+        assert_eq!(part_boxes(900, 1200, 1, false), [[0, 0, 900, 1200]]);
     }
 }

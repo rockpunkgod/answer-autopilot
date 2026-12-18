@@ -5429,6 +5429,16 @@
       "historical_ref": "AA-195，工单 666：七选五 18、19 空的印刷空号被手写盖住，新读图记录没有空前后词，两次作答都把 19、20 空答反；合在判对错的同一次读图里问会多列错题，改为单独读一次；合成读图回复与合成题面"
     },
     {
+      "case_id": "FS-TICKET-117",
+      "domain": "ticket",
+      "title": "横拍的宽页左右切段把题号和行尾的答案切开时，按上下三条再读一遍",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::grade::page_tests::fs_ticket_117_a_wide_page_cut_across_its_lines_is_read_again_in_bands",
+      "historical_ref": "AA-195，工单 871：阅读页转正后宽 3196 高 1424，左右切三段后一道题都没读出，只讲了另一篇；合成读图回复"
+    },
+    {
       "case_id": "FS-VISION-087",
       "domain": "vision_text",
       "title": "批改页沿长边切成互相重叠的几段，横拍的页左右切",

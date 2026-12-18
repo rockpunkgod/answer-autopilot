@@ -221,7 +221,7 @@ fn blank_materials(reply: &str) -> Option<Vec<Value>> {
 
 /// Bumped whenever the same page would be read differently: the prompts and the number of
 /// parts are in the cache key already, how the parts are cut and joined is not.
-const READER: &str = "parts-5";
+const READER: &str = "parts-6";
 
 /// An exercise on a page, put together from the parts it was read in.
 struct Exercise {
@@ -390,6 +390,34 @@ fn merged(parts: Vec<Vec<Value>>) -> Vec<Value> {
     record(joined(parts))
 }
 
+/// Rows of a marks reply that carry an answer or a mark but no question number: on a wide page
+/// cut across its lines, the answers written at the end of each line land in another part
+/// than the numbers at its start (ticket 871, a reading page photographed sideways).
+fn stray_answers(reply: &str) -> usize {
+    let parsed = reply
+        .find('{')
+        .zip(reply.rfind('}'))
+        .and_then(|(a, b)| serde_json::from_str::<Value>(reply.get(a..=b)?).ok())
+        .unwrap_or_default();
+    let written = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    items(&parsed["materials"])
+        .iter()
+        .flat_map(|m| items(&m["items"]))
+        .filter(|i| number_of(&i["number"]).is_none() && (written(&i["first"]) || written(&i["final"]) || i["red"].as_str().is_some_and(|red| red.trim() != "无" && !red.trim().is_empty())))
+        .count()
+}
+
+/// The materials read from each part, and how many rows had an answer without a number.
+type PartsRead = (Vec<Vec<Value>>, usize);
+
+/// Whether a reading of a page cut across its lines has to be made again in bands that keep
+/// the lines whole: it found answers without their numbers, or no question with an answer
+/// or a mark at all.
+fn lines_cut(strays: usize, readings: &[Vec<Value>]) -> bool {
+    strays >= 2
+        || !readings.iter().flatten().flat_map(|m| items(&m["items"])).any(|i| i["mark"] != "未批改" || i["student"].as_str().is_some_and(|s| !s.is_empty()))
+}
+
 /// One page: cut into enlarged parts, which are read at the same time. Marks first; where
 /// the page has numbered blanks, the parts are read once more for the print round each blank
 /// alone, so that asking for it does not change how the marks are read. With the materials
@@ -397,26 +425,41 @@ fn merged(parts: Vec<Vec<Value>>) -> Vec<Value> {
 /// could help.
 fn read_page(ocr: &mut PageOcr, settings: &Settings, usage: &Usage, page: &Value) -> Result<(Vec<Value>, bool), (String, bool)> {
     let path = Path::new(page["image_path"].as_str().unwrap_or_default());
-    let parts = answer_vision::choice_visual::page_parts(ocr, path, PARTS).map_err(|e| (e.to_string(), false))?;
-    let all = |system: &str, purpose: &str, parse: fn(&str) -> Option<Vec<Value>>| -> Vec<Result<Vec<Value>, String>> {
-        let one = |part: &Value| -> Result<Vec<Value>, String> {
+    let cut = |ocr: &mut PageOcr, whole_lines| answer_vision::choice_visual::page_parts(ocr, path, PARTS, whole_lines).map_err(|e| (e.to_string(), false));
+    let all = |parts: &[Value], system: &str, purpose: &str| -> Result<Vec<String>, String> {
+        let one = |part: &Value| -> Result<String, String> {
             let content = json!([{"type":"text","text":"读这一部分。"}, part]);
             let messages = [json!({"role":"system","content":system}), json!({"role":"user","content":content})];
-            let reply = probes::steady_look(settings, usage, &messages, Duration::from_secs(90), 2, purpose)?;
-            parse(&reply).ok_or_else(|| "回复不是 JSON".to_owned())
+            probes::steady_look(settings, usage, &messages, Duration::from_secs(90), 2, purpose)
         };
         thread::scope(|scope| {
             let waiting: Vec<_> = parts.iter().map(|part| scope.spawn(|| one(part))).collect();
             waiting.into_iter().map(|w| w.join().unwrap_or_else(|_| Err("看图线程异常退出".to_owned()))).collect()
         })
     };
+    let parsed = |replies: &[String], parse: fn(&str) -> Option<Vec<Value>>| {
+        replies.iter().map(|reply| parse(reply).ok_or_else(|| "回复不是 JSON".to_owned())).collect::<Result<Vec<_>, _>>()
+    };
     // A page with a part missing would pass its unread questions off as not wrong.
-    let marks = all(PAGE, "mark_page", page_materials).into_iter().collect::<Result<Vec<_>, _>>().map_err(|e| (e, true))?;
-    let mut exercises = joined(marks);
+    let marks = |parts: &[Value]| -> Result<PartsRead, (String, bool)> {
+        let replies = all(parts, PAGE, "mark_page").map_err(|e| (e, true))?;
+        Ok((parsed(&replies, page_materials).map_err(|e| (e, true))?, replies.iter().map(|reply| stray_answers(reply.as_str())).sum()))
+    };
+    let (mut parts, across) = cut(ocr, false)?;
+    let (mut readings, strays) = marks(&parts)?;
+    if across && lines_cut(strays, &readings) {
+        // The bands are kept only if they found what the first cut lost.
+        let (bands, _) = cut(ocr, true)?;
+        let (again, _) = marks(&bands)?;
+        if !lines_cut(0, &again) {
+            (parts, readings) = (bands, again);
+        }
+    }
+    let mut exercises = joined(readings);
     let mut whole = true;
     if exercises.iter().any(|e| e.kind.as_str().is_some_and(|kind| GAPPED.contains(&kind))) {
         // Without the blanks the marks still stand; the page is read again next time.
-        match all(BLANKS, "blank_page", blank_materials).into_iter().collect::<Result<Vec<_>, _>>() {
+        match all(&parts, BLANKS, "blank_page").and_then(|replies| parsed(&replies, blank_materials)) {
             Ok(blanks) => exercises = located(exercises, blanks),
             Err(_) => whole = false,
         }
@@ -595,6 +638,25 @@ mod page_tests {
         let kept = place(vec![marks], vec![gap(r#"{"number":"18","before":"patience and care.","after":"Join a Reading Club"}"#), other]);
         assert_eq!(rows(&kept[0])[0], "18|错|E||patience and care.|Join a Reading Club");
         assert!(BLANKS.contains("不做题") && BLANKS.contains("只抄") && BLANKS.contains("不要猜") && !PAGE.contains("before"));
+    }
+
+    // Ticket 871: a reading page photographed sideways, the answers written at the ends of the
+    // lines. Cut left to right, one part held the question numbers and the next the answers;
+    // the page gave no question at all and only the other passage was explained.
+    #[test]
+    fn fs_ticket_117_a_wide_page_cut_across_its_lines_is_read_again_in_bands() {
+        let numbers = r#"{"materials":[{"type":"阅读理解","title":"The little girl","items":[{"number":"24","first":"","red":"无"},{"number":"25","first":"","red":"无"}]}]}"#;
+        let answers = r#"好的 {"materials":[{"type":"阅读理解","title":"was standing","items":[{"number":"","first":"B","red":"斜线","final":"C"},{"number":null,"first":"C","red":"斜线","final":"A"},{"number":"","first":"","red":"无"}]}]}"#;
+        assert_eq!((stray_answers(numbers), stray_answers(answers), stray_answers("没有 JSON")), (0, 2, 0));
+        let read = |reply: &str| page_materials(reply).unwrap();
+        assert!(lines_cut(2, &[read(numbers), read(answers)]));
+        // No question with an answer or a mark anywhere is reason enough, strays or not.
+        assert!(lines_cut(0, &[read(numbers), vec![]]));
+        assert!(lines_cut(0, &[]));
+        // One question that has its answer, or its mark, is not; nor is a single stray row.
+        let one = |row: &str| read(&format!(r#"{{"materials":[{{"type":"完形填空","title":"A walk","items":[{row}]}}]}}"#));
+        assert!(!lines_cut(1, &[one(r#"{"number":"41","first":"A","red":"无"}"#)]));
+        assert!(!lines_cut(0, &[one(r#"{"number":"41","first":"","red":"勾"}"#)]));
     }
 
     // AA-195: read whole and at the service's default sampling, the same page gave a different
