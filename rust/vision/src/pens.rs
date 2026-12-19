@@ -122,7 +122,8 @@ pub fn exaggerate(image: &RgbImage) -> PhotoResult<RgbImage> {
 /// The lines around question `number` on the page at `path`, in those colours and enlarged.
 /// None where the page does not show which line the question begins on.
 pub fn question_lines(ocr: &mut PageOcr, path: &Path, number: u32) -> PhotoResult<Option<RgbImage>> {
-    let page = photos::thumbnail(&photos::load(path)?, 3000);
+    // The size `localized_print` reads pages at: its rows are then in the cache already.
+    let page = photos::thumbnail(&photos::load(path)?, 2500);
     let (_, page) = ocr.upright(&page)?;
     let rows = ocr.rows(&page, true, false)?;
     let Some([left, top, right, bottom]) = zone(&rows, number, page.dimensions()) else {
