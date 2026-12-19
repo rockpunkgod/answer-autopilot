@@ -151,6 +151,20 @@ pub(super) fn complete(
     if !advance(&tx, q, None, true)? {
         return Ok(false);
     }
+    // Nothing new to plan with. Planned again from the same words, "there are still two" once
+    // turned from two exercises into two blanks of the one explained before (ticket 916).
+    if found.is_empty()
+        && let Ok(plan) = serde_json::from_str::<Value>(s(q, "plan"))
+        && let Ok(mut context) = serde_json::from_str::<Value>(s(q, "context_plan"))
+        && plan.as_array().is_some_and(|tasks| !tasks.is_empty())
+        && context.is_object()
+    {
+        context["question_text_missing"] = true.into();
+        tx.execute(
+            "UPDATE questions SET status='CLASSIFIED',plan=?,context_plan=? WHERE id=?",
+            params![s(q, "plan"), context.to_string(), q["id"].as_i64()],
+        )?;
+    }
     let group = s(q, "group_name");
     let student = s(q, "student");
     let id = q["id"].as_i64();
@@ -339,6 +353,30 @@ mod tests {
             |r| r.get(0),
         )
         .unwrap()
+    }
+
+    /// Ticket 916 was planned right, and wrong after a search that found nothing.
+    #[test]
+    fn fs_read_167_a_search_without_result_keeps_the_plan() {
+        let stop = AtomicBool::new(false);
+        let plan = json!([{"type":"完形填空","targets":"41-55","images":[2]}]).to_string();
+        for (stored, nothing, status) in [(plan.as_str(), true, "CLASSIFIED"), (plan.as_str(), false, "READY"), ("[]", true, "READY")] {
+            let (dir, mut store, _) = fixture();
+            let db = store.connection_mut();
+            db.execute("UPDATE questions SET plan=?,context_plan=?", params![stored, r#"{"scope":"remaining_batch","catalog_ids":[7,8]}"#]).unwrap();
+            let q = row(db);
+            let found = if nothing { vec![] } else { found() };
+            assert!(complete(db, &q, &found, &mut Photos::default(), dir.path(), &stop).unwrap());
+            let now = row(db);
+            assert_eq!((&now["status"], &now["context_searched"], &now["ack_state"]), (&json!(status), &json!(1), &json!("SENT")));
+            if status == "CLASSIFIED" {
+                assert_eq!(now["plan"], plan);
+                let context: Value = serde_json::from_str(s(&now, "context_plan")).unwrap();
+                assert_eq!(context, json!({"scope":"remaining_batch","catalog_ids":[7,8],"question_text_missing":true}));
+            } else {
+                assert!(now["plan"].is_null() && now["context_plan"].is_null());
+            }
+        }
     }
 
     #[test]

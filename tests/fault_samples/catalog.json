@@ -5420,6 +5420,36 @@
       "historical_ref": "AA-206，2026-12-19 第 903 单第 3 张照片只找了一次原图；合成照片"
     },
     {
+      "case_id": "FS-TICKET-127",
+      "domain": "ticket",
+      "title": "一句“讲下这道题”之后又发来的题图也讲，补的任务按那张图的题型；点了题号或只发了续页的照旧",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::later::fs_ticket_127_pages_sent_after_the_request_are_explained_too",
+      "historical_ref": "AA-208，第 912 单三张题图只讲了一张；合成题面"
+    },
+    {
+      "case_id": "FS-READ-167",
+      "domain": "reading",
+      "title": "往前翻没找到新东西时沿用原规划，不重新规划",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::context::tests::fs_read_167_a_search_without_result_keeps_the_plan",
+      "historical_ref": "AA-208，第 916 单重新规划后把两道大题误成两个空；合成规划"
+    },
+    {
+      "case_id": "FS-VERIFY-046",
+      "domain": "verification",
+      "title": "没有红笔的页面，黑笔划掉、换彩色笔改写的字母，两次看清且与讲解不同才算订正",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "brain::marks::tests::fs_verify_046_a_letter_rewritten_with_another_pen_is_a_correction",
+      "historical_ref": "AA-207，第 903 单 31 题；合成读图结果"
+    },
+    {
       "case_id": "FS-VISION-090",
       "domain": "vision_text",
       "title": "昏暗偏色的照片上也能看出换了一支笔，只裁所问的那一题",

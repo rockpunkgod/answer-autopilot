@@ -84,7 +84,8 @@ fn stated_answer(words: &str) -> bool {
 }
 static MEANING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"什么意思|怎么翻译|翻译|单词|短语|词组|读音|发音").unwrap());
-fn exercise(p: &Value) -> bool {
+/// A page with questions to answer on it, not only a passage.
+pub(crate) fn exercise(p: &Value) -> bool {
     let text = s(&p["text"]);
     EXERCISE.is_match(text) || BLANK.is_match(text) || numbered_text(text, 1, 3) || option_rows(text)
 }
