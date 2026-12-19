@@ -7,13 +7,40 @@ pub fn visual(row:&Value)->Value{let v=&row["options"];if as_bank(v){return v.cl
  let mut bank=json!({});for(i,c)in labels.iter().enumerate(){bank[&c[1]]=json!(text[c.get(0).unwrap().end()..labels.get(i+1).map_or(text.len(),|m|m.get(0).unwrap().start())].trim());}if as_bank(&bank){bank}else{json!({})}}
 pub fn matches_visible_options(bank:&Value,fragments:&Value)->bool{let Some(o)=fragments.as_object()else{return false};if o.is_empty()||o.len()!=bank.as_object().map_or(0,|b|b.len()){return false}o.iter().all(|(k,v)|{let Some(raw)=v.as_str()else{return false};let Some(full)=bank[k].as_str()else{return false};if raw.contains("[…]")&&english(raw).len()<3{return false}let pat=raw.split("[…]").map(|p|english(p).iter().map(|w|format!("{} ",regex::escape(w))).collect::<String>()).collect::<Vec<_>>().join("(?:[^ ]+ )*");yes(&format!(r"^{pat}\z"),&format!("{} ",english(full).join(" ")))})}
 pub fn inference_paragraph(paras:&Value,stem:&str)->Option<(usize,String)>{let re=rx(r"(?i)^What can (?:we (?:learn|infer)|be inferred)\b[^?]{0,110}?\b(?:in|from) paragraph ([1-9][0-9]?)\s*\?\z");let m=re.captures(stem.trim()).ok()??;if words(r"(?i)\bparagraphs?\b",stem).len()!=1{return None}let i=m[1].parse::<usize>().ok()?;let p=list(paras).get(i-1)?.as_str()?;(!p.contains("[…]")).then(||(i,p.to_string()))}
-fn page_rows(text:&str)->Vec<(String,Value)>{let re=rx(r"(?m)(?:^\s*(?:第\s*)?|(?<=\s)(?=\d{1,3}[.．]\s*(?:Wh|How|According|Which)))(\d{1,3})\s*[.．、)]\s*");let label=rx(r"(?<![A-Za-z])([A-D])(?:[.．、]\s*|(?=To\s))");let section=rx(r"(?m)^\s*[A-D]\s*$");let marks=re.captures_iter(text).flatten().collect::<Vec<_>>();let mut prev=None;let mut tail=&text[..marks.first().map_or(text.len(),|m|m.get(0).unwrap().start())];let mut passage="";let mut out=Vec::new();
+const NUMBER:&str=r"(?m)(?:^\s*(?:第\s*)?|(?<=\s)(?=\d{1,3}[.．]\s*(?:Wh|How|According|Which)))(\d{1,3})\s*[.．、)]\s*";
+const HEADING:&str=r"(?m)^\s*[A-D]\s*$";
+/// What a page leaves open: the passage under its last heading, no question after it, and the
+/// number of the question before that heading.
+fn left_open(text: &str) -> Option<(Option<i64>, String)> {
+    let last = rx(NUMBER).captures_iter(text).flatten().last();
+    let (number, rest) = last.map_or((None, text), |m| {
+        (m[1].parse().ok(), &text[m.get(0).unwrap().end()..])
+    });
+    let heading = rx(HEADING).find_iter(rest).flatten().last()?;
+    let mut lines: Vec<&str> = rest[heading.end()..].trim().lines().collect();
+    // The line at the foot of the page: "高二英语 第3页（共17页）".
+    while lines.last().is_some_and(|line| english(line).is_empty()) {
+        lines.pop();
+    }
+    let passage = lines.join("\n");
+    (english(&passage).len() >= 8).then_some((number, passage))
+}
+/// Does the text at the top of a page, before question `first`, go on with that passage? Its
+/// questions are the next ones in the paper, or the page before stops in the middle of a sentence.
+fn goes_on(open: &(Option<i64>, String), first: i64, top: &str) -> bool {
+    open.0 == Some(first - 1)
+        || !yes(r#"[.!?]["'”’)]*\s*$"#, &open.1)
+            && top.trim_start().starts_with(|c: char| c.is_ascii_lowercase())
+}
+/// Each question of a page, and whether its passage starts at the top of the page, without a
+/// heading of its own.
+fn page_rows(text:&str)->Vec<(String,Value,bool)>{let re=rx(NUMBER);let label=rx(r"(?<![A-Za-z])([A-D])(?:[.．、]\s*|(?=To\s))");let section=rx(HEADING);let marks=re.captures_iter(text).flatten().collect::<Vec<_>>();let mut prev=None;let mut tail=&text[..marks.first().map_or(text.len(),|m|m.get(0).unwrap().start())];let mut passage="";let mut out=Vec::new();let mut top=false;
  for(i,m)in marks.iter().enumerate(){let raw=&text[m.get(0).unwrap().end()..marks.get(i+1).map_or(text.len(),|a|a.get(0).unwrap().start())];let sct=section.find(raw).ok().flatten();let original=&raw[..sct.as_ref().map_or(raw.len(),|m|m.start())];let mut block=original.to_string();let n=m[1].parse::<i64>().unwrap_or(0);
- if prev!=Some(n-1)||!tail.is_empty(){passage=tail[section.find_iter(tail).flatten().last().map_or(0,|a|a.end())..].trim()}prev=Some(n);tail=sct.map_or("",|m|&raw[m.end()..]);
+ if prev!=Some(n-1)||!tail.is_empty(){let heading=section.find_iter(tail).flatten().last();top=i==0&&heading.is_none();passage=tail[heading.map_or(0,|a|a.end())..].trim()}prev=Some(n);tail=sct.map_or("",|m|&raw[m.end()..]);
  {let labels=label.captures_iter(original).flatten().collect::<Vec<_>>();if labels.iter().map(|m|&m[1]).collect::<String>()=="BCD"{let pos=labels[0].get(0).unwrap().start();if let Some(front)=rx(r"^([\s\S]+?\?)[ \t]*\n([A-Z][a-z][A-Za-z ,\x27-]{0,100}[.!?])\s*\z").captures(&original[..pos]).ok().flatten(){block=format!("{}\nA. {} {}",&front[1],&front[2],&original[pos..]);}}}
  let labels=label.captures_iter(&block).flatten().collect::<Vec<_>>();if labels.iter().map(|l|&l[1]).collect::<String>()!="ABCD"{continue}
  let stem=block[..labels[0].get(0).unwrap().start()].trim();let stem=&stem[..stem.find('?').map_or(stem.len(),|i|i+1)];let mut opts=json!({});for(j,l)in labels.iter().enumerate(){opts[&l[1]]=json!(block[l.get(0).unwrap().end()..labels.get(j+1).map_or(block.len(),|m|m.get(0).unwrap().start())].split_whitespace().collect::<Vec<_>>().join(" "));}
- if (4..=90).contains(&english(stem).len())&&opts.as_object().unwrap().values().all(|v|(1..=75).contains(&english(v.as_str().unwrap()).len())){out.push((m[1].to_string(),json!({"stem":stem,"passage":passage,"options":opts})));}
+ if (4..=90).contains(&english(stem).len())&&opts.as_object().unwrap().values().all(|v|(1..=75).contains(&english(v.as_str().unwrap()).len())){out.push((m[1].to_string(),json!({"stem":stem,"passage":passage,"options":opts}),top));}
  }out
 }
 fn bank_diff(a:&Value,b:&Value)->bool{b.as_object().into_iter().flat_map(|o|o.iter()).any(|(k,v)|english(s(a,k))!=english(v.as_str().unwrap_or("")))}
@@ -23,11 +50,17 @@ pub fn reading_items(q:&Value,t:&Value,nums:&BTreeSet<String>,photos:&[&Value])-
  if truthy(&bank){verified[n]=sheet_row(sheet,i,&bank);}}
  if !truthy(&sheet["partial"])&&sheet["questions"].as_object().into_iter().flat_map(|o|o.values()).all(|i|truthy(&visual(i))){return Ok(verified)}}
  let mut items=json!({});let mut rows=HashMap::<String,Vec<Value>>::new();let mut ambiguous=HashSet::<String>::new();let cleaned=|p:&Value|list(&q["cleaned_images"]).iter().rev().find(|c|c["image"]==p["image_number"]).map_or("",|c|s(c,"text"));
- for p in photos{let mut seen=HashSet::new();for page in [s(p,"text"),cleaned(p)]{if !seen.insert(page)||page.is_empty(){continue}for(n,mut item)in page_rows(page){if !nums.contains(&n)||cropped.get(&n).is_some(){continue}
- rows.entry(n.clone()).or_default().push(item.clone());if english(s(&item,"passage")).len()<25{continue}
+ let mut open:Option<(Option<i64>,String)>=None;
+ for p in photos{let mut seen=HashSet::new();for page in [s(p,"text"),cleaned(p)]{if !seen.insert(page)||page.is_empty(){continue}let first=rx(NUMBER).captures(page).ok().flatten().and_then(|m|m[1].parse::<i64>().ok());let before=first.and_then(|first|open.as_ref().filter(|open|goes_on(open,first,page)));
+ for(n,mut item,top)in page_rows(page){if !nums.contains(&n)||cropped.get(&n).is_some(){continue}
+ rows.entry(n.clone()).or_default().push(item.clone());let before=before.filter(|_|top&&!s(&item,"passage").is_empty());
+ if english(s(&item,"passage")).len()+before.map_or(0,|open|english(&open.1).len())<25{continue}
  if page==s(p,"text"){let passage=printed_line_order(s(&item,"passage"),p);item["passage"]=json!(passage);}
+ // A passage that starts on the page before was judged by its second half (ticket 903, question 31).
+ if let Some(open)=before{item["passage"]=json!(format!("{}\n{}",open.1,s(&item,"passage")));}
  if let Some(old)=items.get(&n){if english(s(old,"stem"))!=english(s(&item,"stem"))||bank_diff(&old["options"],&item["options"]){ambiguous.insert(n);}}else{items[&n]=item}
- }}}
+ }}
+ open=left_open(s(p,"text")).map(|(n,passage)|(n,printed_line_order(&passage,p)));}
  let search=if let Some(text)=q["search_result"].as_str(){serde_json::from_str(text).map_err(|e|format!("搜题记录无法解析：{e}"))?}else{q["search_result"].clone()};
  for rec in list(&search["images"]){let Some(photo)=photos.iter().find(|p|p["image_number"]==rec["image"])else{continue};if !truthy(&rec["matches"]){continue}let found=list(&rec["matches"]).iter().map(|m|&m["candidate_id"]).collect::<Vec<_>>();let observed=if truthy(&rec["reading_transcript"]){s(rec,"reading_transcript")}else if truthy(&rec["matched_on"]){cleaned(photo)}else{s(photo,"text")};
  for cand in super::super::keys::candidates_for(rec,Some(t)){let passage=s(cand,"passage");let w=english(passage);if !found.contains(&&cand["hint_id"])||w.len()<25{continue}

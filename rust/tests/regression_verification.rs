@@ -1431,6 +1431,71 @@ fn fs_verify_047_another_pen_is_an_opinion_until_an_independent_solution_agrees(
     });
 }
 
+/// Ticket 903, question 31: passage C starts at the foot of one page and its questions stand on
+/// the next. Only the second half was handed to the judge and the quotation check.
+#[test]
+fn fs_verify_048_a_passage_started_on_the_page_before_is_whole() {
+    use answer_autopilot::answer_flow::evidence::{self, supporting_quote};
+    let bank = "A. The first choice here\nB. The second choice here\nC. The third choice here\nD. The fourth choice here";
+    let start = "Researchers found old bones beside a quiet river in the north. They cleaned every piece with care, and then the team";
+    let rest = "compared the marks with teeth kept in the museum. The marks came from two hunters, and the second one arrived after the first had left the place.";
+    let items = |before: &str, after: &str, images: Value| {
+        let q = json!({"image_catalog":[{"id":1,"image_number":2,"text":before},{"id":2,"image_number":4,"text":after}]});
+        let t = json!({"type":"阅读理解","targets":"28,29","images":images,"material":"old bones"});
+        evidence::material_items(&q, &t, &["28".into(), "29".into()].into()).unwrap()
+    };
+    let page = |number: u32, passage: &str| {
+        format!(
+            "{number}. What is the writer like according to the text?\n{bank}\nC\n{passage}\n高二英语 第3页（共17页）"
+        )
+    };
+    let next = |top: &str| {
+        format!(
+            "{top}\n28. What can we learn about the old bones?\n{bank}\n29. Which is the best title for the text?\n{bank}"
+        )
+    };
+    // The questions run on: both questions get the passage from its first word.
+    let whole = format!("{start}\n{rest}");
+    let found = items(&page(27, start), &next(rest), json!([2, 4]));
+    assert_eq!(found["28"]["passage"], json!(whole));
+    assert_eq!(found["29"]["passage"], json!(whole));
+    assert_eq!(found["29"].as_object().unwrap().len(), 3);
+    // A sentence copied from the first half is in the print now.
+    assert!(!supporting_quote(&found["29"], "old bones beside a quiet river").is_empty());
+    // A few lines at the top of the page are a passage too once the rest is known.
+    let found = items(
+        &page(27, start),
+        &next("compared the marks with teeth."),
+        json!([2, 4]),
+    );
+    assert!(
+        found["28"]["passage"]
+            .as_str()
+            .unwrap()
+            .starts_with("Researchers")
+    );
+    // The number before the heading misread: the sentence cut in two still ties the halves.
+    let found = items(&page(21, start), &next(rest), json!([2, 4]));
+    assert_eq!(found["28"]["passage"], json!(whole));
+    // Another passage altogether: other numbers and a finished sentence, or its own heading.
+    let closed =
+        "Researchers found old bones beside a quiet river in the north. They cleaned every piece.";
+    let other = "Walking to school is good for children, and many parents now agree with it. The town has built wide paths, so nobody has to cross a busy road any more.";
+    for (before, top) in [
+        (page(21, closed), other.to_owned()),
+        (page(21, start), other.to_owned()),
+        (page(21, closed), rest.to_owned()),
+        (page(27, start), format!("D\n{other}")),
+    ] {
+        let found = items(&before, &next(&top), json!([2, 4]));
+        let passage = found["28"]["passage"].as_str().unwrap();
+        assert!(!passage.contains("Researchers"), "{passage}");
+    }
+    // A page the task does not name is left alone.
+    let found = items(&page(27, start), &next(rest), json!([4]));
+    assert_eq!(found["28"]["passage"], json!(rest));
+}
+
 #[test]
 fn fs_verify_044_a_correction_read_twice_decides_and_a_misreading_is_dropped() {
     let q = json!({"image_catalog":[{"id":8,"image_number":1}],"grading":{"images":[{"message_id":8,"image":1,"status":"GRADED",
