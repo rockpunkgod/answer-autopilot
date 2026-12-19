@@ -229,7 +229,7 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
         if number_keys(&verdict).iter().all(|n|answer_fits(s(&ours,n),array_s(&verdict[n],0),grammar)){let settled=number_keys(&ours).iter().all(|n|truthy(&t["_picture_upheld"][n]));ctx.event(if settled{"INFO"}else{"WARN"},&format!("{head}；{name} 复核维持原答案：{ruled}"))?;return Ok(None)}
     }
     let mut fixed=json!({});for(n,a)in original.as_object().unwrap(){fixed[n]=verdict.get(n).cloned().unwrap_or_else(||json!([a,""]));}
-    for &n in &paper { fixed[n] = json!([red[n], "按卷面红笔订正，结合原文讲清理由。"]); }
+    for &n in &paper { fixed[n] = json!([red[n], "按卷面手写订正，结合原文讲清理由。"]); }
     if !semantic_numbers.is_empty()&&t["type"]=="七选五"{let mut counts=HashMap::<String,usize>::new();let mut initial=HashMap::<String,usize>::new();for(n,a)in original.as_object().unwrap(){*counts.entry(array_s(&fixed[n],0).into()).or_default()+=1;*initial.entry(a.as_str().unwrap_or("").into()).or_default()+=1;}if counts.iter().any(|(k,v)|*v>initial.get(k).copied().unwrap_or(0).max(1)){t["_verdict_issue"]=json!("复核改判会把同一选项填入两个空，保留原稿待核对");ctx.event("WARN",&format!("{head}；{}",s(t,"_verdict_issue")))?;return Ok(None)}}
     let basis = if paper.is_empty() { "判定" } else { "要求" };
     let mut after=json!({});

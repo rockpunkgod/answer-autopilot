@@ -6,6 +6,7 @@
 use super::*;
 
 const SYSTEM: &str = include_str!("../../resources/red_marks.txt");
+const PENS: &str = include_str!("../../resources/pen_marks.txt");
 /// Both readings found no rewritten letter beside the question.
 pub const NONE: &str = "-";
 
@@ -17,6 +18,37 @@ pub fn messages(numbers: &BTreeSet<u32>, t: &Value, mut content: Value) -> Vec<V
         first["text"] = format!("题型：{}。所在篇目：{material}。只读这一篇的这些题：{list}", s(&t["type"])).into();
     }
     vec![json!({"role":"system","content":SYSTEM}), json!({"role":"user","content":content})]
+}
+
+/// What to look at next: the pages of the task, or the lines around one question with the colour
+/// of every stroke exaggerated.
+pub enum Look {
+    Pages,
+    Lines(u32),
+}
+
+pub fn pen_messages(number: u32, lines: Value) -> Vec<Value> {
+    let content = json!([{"type":"text","text":format!("题号：{number}")}, lines]);
+    vec![json!({"role":"system","content":PENS}), json!({"role":"user","content":content})]
+}
+
+/// The letter that stands and the one it replaced, where that one was written in black or pencil
+/// and this one in a coloured pen. An answer changed before marking is changed with the pen in
+/// hand; another pen was taken to correct it. Of the rewritten letters on twenty pages the nine
+/// told apart like this, twice and in the same order, were all the right answer. One changed with
+/// the same pen was not (AA-207).
+fn other_pen(reply: &str) -> Option<(String, String)> {
+    let row: Value = serde_json::from_str(reply.get(reply.find('{')?..=reply.rfind('}')?)?).ok()?;
+    let letter = |key: &str| {
+        let letter = s(&row[key]).trim();
+        matches!(letter.as_bytes(), [b'A'..=b'G']).then(|| letter.to_owned())
+    };
+    let colour = |key: &str| s(&row[key]).trim().trim_end_matches('色');
+    let (first, last) = (letter("first")?, letter("final")?);
+    (first != last
+        && matches!(colour("first_colour"), "黑" | "灰")
+        && matches!(colour("final_colour"), "蓝" | "紫" | "红" | "绿"))
+    .then_some((last, first))
 }
 
 /// (the letter that stands, the letter it replaced, written in red)
@@ -45,17 +77,38 @@ fn parse(reply: &str, numbers: &BTreeSet<u32>) -> BTreeMap<u32, Seen> {
 
 /// For each question: the letter both readings give, [`NONE`], or "" when they differ.
 /// On a page the grading pass never saw (`unread`), only a red letter over the same
-/// crossed-out one counts; a student may also have changed an answer before marking.
-pub fn agreed(numbers: &BTreeSet<u32>, unread: &BTreeSet<u32>, mut read: impl FnMut() -> Result<String, String>) -> Result<Value, String> {
-    let a = parse(&read()?, numbers);
+/// crossed-out one counts; a student may also have changed an answer before marking. One in
+/// another colour counts where it is not the letter of `ours` and was written with another pen.
+pub fn agreed(
+    numbers: &BTreeSet<u32>,
+    unread: &BTreeSet<u32>,
+    ours: &Value,
+    mut look: impl FnMut(Look) -> Result<String, String>,
+) -> Result<Value, String> {
+    let a = parse(&look(Look::Pages)?, numbers);
+    let mut pens = json!({});
+    for n in unread {
+        let Some((last, first, red)) = a.get(n) else { continue };
+        let rewritten = last != NONE && matches!(first.as_bytes(), [b'A'..=b'G']) && first != last;
+        if *red || !rewritten || s(&ours[n.to_string()]) == last {
+            continue;
+        }
+        // A page that cannot be cut, or a reading that fails, proves nothing.
+        let mut same = || {
+            look(Look::Lines(*n)).ok().and_then(|reply| other_pen(&reply)).is_some_and(|(l, f)| l == *last && f == *first)
+        };
+        if same() && same() {
+            pens[n.to_string()] = last.as_str().into();
+        }
+    }
     // A second reading can only confirm. With no correction to check and no red
     // rewriting found by the first, it would change nothing.
     let candidate = |n: &u32| a.get(n).is_some_and(|x| x.2 && x.0 != NONE && !x.1.is_empty() && x.1 != x.0);
     if numbers.iter().all(|n| unread.contains(n) && !candidate(n)) {
-        return Ok(json!({}));
+        return Ok(pens);
     }
-    let b = parse(&read()?, numbers);
-    let mut out = json!({});
+    let b = parse(&look(Look::Pages)?, numbers);
+    let mut out = pens;
     for n in numbers {
         let same = a.get(n).zip(b.get(n)).filter(|(x, y)| x.0 == y.0);
         let letter = same.map_or("", |(x, _)| x.0.as_str());
@@ -82,19 +135,53 @@ mod tests {
         ]
         .into_iter();
         let none = BTreeSet::new();
-        let seen = agreed(&numbers, &none, || Ok(replies.next().unwrap().to_owned())).unwrap();
+        let seen = agreed(&numbers, &none, &json!({}), |_| Ok(replies.next().unwrap().to_owned())).unwrap();
         assert_eq!(seen, json!({"2":"C","3":NONE,"21":"","31":""}));
-        assert!(agreed(&numbers, &none, || Err("HTTP_500".into())).is_err());
+        assert!(agreed(&numbers, &none, &json!({}), |_| Err("HTTP_500".into())).is_err());
         // Nobody graded this page: only the same red letter over the same crossed-out one.
         let page = r#"{"2":{"first":"A","final":"C","colour":"红"},"3":{"first":"B","final":"D","colour":"黑"},"21":{"first":"","final":"A","colour":"红"},"31":{"first":"B","final":""}}"#;
-        assert_eq!(agreed(&numbers, &numbers, || Ok(page.to_owned())).unwrap(), json!({"2":"C"}));
+        assert_eq!(agreed(&numbers, &numbers, &json!({"3":"D"}), |_| Ok(page.to_owned())).unwrap(), json!({"2":"C"}));
         let mut reads = 0;
         let plain = r#"{"2":{"first":"A","final":""},"3":{"first":"B","final":"D","colour":"黑"}}"#;
-        let seen = agreed(&numbers, &numbers, || { reads += 1; Ok(plain.to_owned()) }).unwrap();
+        let seen = agreed(&numbers, &numbers, &json!({"3":"D"}), |_| { reads += 1; Ok(plain.to_owned()) }).unwrap();
         assert_eq!((seen, reads), (json!({}), 1), "one reading is enough when it finds nothing red");
         let task = json!({"type":"阅读理解","material":"Passage 9"});
         let sent = messages(&numbers, &task, json!([{"type":"text","text":""},{"type":"image_url"}]));
         assert_eq!(sent[1]["content"][0]["text"], "题型：阅读理解。所在篇目：Passage 9。只读这一篇的这些题：2、3、21、31");
         assert!(SYSTEM.contains("不做题"));
+    }
+
+    /// Ticket 903: B in black, crossed out, C beside it in blue. The page had no red on it, and
+    /// the answer A went unchallenged in three runs out of six.
+    #[test]
+    fn fs_verify_046_a_letter_rewritten_with_another_pen_is_a_correction() {
+        let page = r#"{"29":{"first":"C","final":"B","colour":"蓝"},"30":{"first":"","final":"B"},"31":{"first":"B","final":"C","colour":"黑"}}"#;
+        let numbers: BTreeSet<u32> = [29, 30, 31].into();
+        let pen = |first: &str, colour: &str, last: &str, other: &str| json!({"first":first,"first_colour":colour,"final":last,"final_colour":other}).to_string();
+        let run = |ours: &str, lines: Vec<String>| {
+            let (mut pages, mut asked, mut lines) = (0, vec![], lines.into_iter());
+            let seen = agreed(&numbers, &numbers, &json!({"29":"B","30":"B","31":ours}), |look| match look {
+                Look::Pages => { pages += 1; Ok(page.to_owned()) }
+                Look::Lines(n) => { asked.push(n); lines.next().ok_or_else(|| "HTTP_500".to_owned()) }
+            }).unwrap();
+            (seen, pages, asked)
+        };
+        let blue = || pen("B", "黑", "C", "蓝色");
+        // Only where it contradicts the answer, and only after two looks at those lines.
+        assert_eq!(run("A", vec![blue(), blue()]), (json!({"31":"C"}), 1, vec![31, 31]));
+        assert_eq!(run("C", vec![]), (json!({}), 1, vec![]));
+        // The same pen, the other order, another letter, no second look, no lines to look at.
+        for lines in [
+            vec![pen("B", "黑", "C", "灰")],
+            vec![pen("B", "蓝", "C", "蓝")],
+            vec![pen("C", "黑", "B", "蓝")],
+            vec![blue(), pen("B", "黑", "D", "蓝")],
+            vec![blue(), pen("B", "黑", "", "")],
+            vec![blue()],
+            vec![],
+        ] {
+            assert_eq!(run("A", lines.clone()).0, json!({}), "{lines:?}");
+        }
+        assert!(pen_messages(31, json!({"type":"image_url"}))[1]["content"][0]["text"] == "题号：31");
     }
 }

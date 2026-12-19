@@ -309,7 +309,12 @@ pub(super) fn one<T: Transport>(
                 doubted.extend(&unread);
                 if !doubted.is_empty() {
                     ctx.activity("看两遍原图上题旁改写的字母")?;
-                    match crate::brain::marks::agreed(&doubted, &unread, || teacher.marks(q, t, &doubted)) {
+                    use crate::brain::marks::{Look, agreed};
+                    let seen = agreed(&doubted, &unread, &chosen, |look| match look {
+                        Look::Pages => teacher.marks(q, t, &doubted),
+                        Look::Lines(n) => teacher.pens(q, t, n),
+                    });
+                    match seen {
                         Ok(seen) => t["_red_seen"] = seen,
                         Err(e) => {
                             // Not confirmed, the first reading stays an opinion.

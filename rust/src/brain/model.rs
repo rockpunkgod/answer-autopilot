@@ -56,6 +56,19 @@ impl<T:Transport> Teacher<'_,T>{
         let model=probes::vision_model(self.st);
         self.transport.complete(Request{model,json:true,timeout:300,attempts:2,max_tokens:None,purpose:"red_marks",effort:None},&marks::messages(numbers,t,content))
     }
+    /// The same beside one question, on the lines around it with the pens told apart by colour.
+    pub fn pens(&mut self,q:&Value,t:&Value,number:u32)->Result<String,String>{
+        let mut found=vec![];
+        for page in super::turns::selected(q,t){
+            let path=std::path::Path::new(s(&page["image_path"]));
+            // On two photos the number may belong to two passages.
+            if path.is_file()&&let Some(lines)=answer_vision::pens::question_lines(self.ocr,path,number).map_err(|e|e.to_string())?{found.push(lines);}
+        }
+        let [lines]=found.as_slice() else{return Err("题号所在的几行没有裁出来".into())};
+        let picture=answer_vision::photo_url::image_part(lines,2200).map_err(|e|e.to_string())?;
+        let model=probes::vision_model(self.st);
+        self.transport.complete(Request{model,json:true,timeout:300,attempts:2,max_tokens:None,purpose:"pen_marks",effort:None},&marks::pen_messages(number,picture))
+    }
 }
 impl<T:Transport> Models for Teacher<'_,T>{
     fn answer(&mut self,q:&Value,t:&mut Value,index:usize,total:usize)->Result<String,String>{
