@@ -33,6 +33,12 @@ struct MockWindow {
     erasures: Vec<usize>,
     typed: Vec<String>,
     sent_clicks: usize,
+    /// The window was resized, so the picture of the same draft is another one.
+    resized: bool,
+    /// The screen reads the draft with another punctuation mark.
+    misread: bool,
+    /// How many clicks on "send" find the window resized.
+    resizes: usize,
 }
 
 impl MockWindow {
@@ -62,6 +68,9 @@ impl MockWindow {
             erasures: vec![],
             typed: vec![],
             sent_clicks: 0,
+            resized: false,
+            misread: false,
+            resizes: 0,
         }
     }
 }
@@ -123,10 +132,13 @@ impl WindowDelivery for MockWindow {
         }))
     }
     fn draft_digest(&self) -> Option<String> {
-        (!self.missing_digest && !self.editor.is_empty()).then(|| format!("{:?}", self.editor))
+        (!self.missing_digest && !self.editor.is_empty())
+            .then(|| format!("{:?}{}", self.editor, self.resized))
     }
     fn draft_text_matches(&self, body: &str) -> bool {
-        !self.unreadable_draft && self.editor.iter().copied().eq(body.encode_utf16())
+        !self.unreadable_draft
+            && !self.misread
+            && self.editor.iter().copied().eq(body.encode_utf16())
     }
     fn draft_present(&self) -> Option<bool> {
         Some(!self.editor.is_empty())
@@ -137,6 +149,20 @@ impl WindowDelivery for MockWindow {
             self.paused = true;
         }
         Ok(self.draft_text_matches(body))
+    }
+    fn draft_is_ours(&self, body: &str) -> bool {
+        // The screen reads a comma of ours as a full stop: ours, but not word for word.
+        let seen = String::from_utf16_lossy(&self.editor).replace('。', "，");
+        !self.unreadable_draft
+            && seen
+                == body
+                    .replace("\r\n", "\n")
+                    .replace('\n', "\u{2028}")
+                    .replace('。', "，")
+    }
+    fn focus_own_draft_end(&mut self, body: &str) -> delivery::Result<bool> {
+        self.focus_editor()?;
+        Ok(self.draft_is_ours(body))
     }
     fn focus_editor(&mut self) -> delivery::Result<()> {
         if self.fail_on == Some("input") {
@@ -175,6 +201,11 @@ impl WindowDelivery for MockWindow {
         Ok(())
     }
     fn click_send(&mut self) -> delivery::Result<()> {
+        if self.resizes > 0 {
+            self.resizes -= 1;
+            self.resized = true;
+            return Err(Error::Navigation("WECOM_WINDOW_RESIZED：合成".into()));
+        }
         self.sent_clicks += 1;
         if self.fail_on == Some("click_send") {
             return Err(Error::Navigation("crash right after click_send".into()));
@@ -706,6 +737,306 @@ fn fs_delivery_025_resume_only_unchanged_draft_after_interrupted_click() {
         }
         assert_eq!(ui.typed.len(), 1);
         assert!(ui.erasures.is_empty());
+    }
+}
+
+/// Ticket 903, 2026-12-19 18:38: the window was maximised while a segment was being sent. The
+/// click missed the button; the draft stayed, its picture no longer matched and every retry
+/// for forty minutes asked a teacher to clear it. Someone sent it by hand, and the next retry
+/// typed the segment once more.
+#[test]
+fn fs_delivery_065_a_resized_window_neither_blocks_nor_doubles_a_segment() {
+    let group = "合成练习群";
+    let seed = || {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let q = seed_answered(
+            &store,
+            group,
+            "学生甲",
+            "ANSWERED",
+            "SENT",
+            "合成讲解第一句，第二句。",
+        );
+        (store, q)
+    };
+    let send = |store: &mut Store, ui: &mut MockWindow| {
+        delivery::send_due(store.connection_mut(), ui, group, &cfg(), None)
+            .map_err(|e| e.to_string())
+    };
+
+    // The click sees that the window changed and finds the button again.
+    let (mut store, q) = seed();
+    let mut ui = MockWindow::new(2000.0);
+    ui.resizes = 2;
+    ui.recovered.push_back(Some(true));
+    send(&mut store, &mut ui).unwrap();
+    assert_eq!(
+        (ui.typed.len(), ui.sent_clicks, ui.erasures.len()),
+        (1, 1, 0)
+    );
+    assert_eq!(recovered_status(&store, q), ("SENT".into(), 1));
+
+    // It keeps changing: nothing is clicked, and the draft stays for the next attempt.
+    let (mut store, q) = seed();
+    let mut ui = MockWindow::new(2000.0);
+    ui.resizes = 9;
+    assert!(
+        send(&mut store, &mut ui)
+            .unwrap_err()
+            .contains("WECOM_WINDOW_RESIZED")
+    );
+    assert_eq!((ui.sent_clicks, ui.editor.is_empty()), (0, false));
+    assert_eq!(recovered_status(&store, q), ("SENDING".into(), 0));
+
+    // Someone typing in the editor by then is not sent in our name.
+    let (mut store, _) = seed();
+    let mut ui = MockWindow::new(2000.0);
+    ui.resizes = 1;
+    ui.edit_on_inspect = Some(4);
+    assert!(
+        send(&mut store, &mut ui)
+            .unwrap_err()
+            .contains("WECOM_WINDOW_RESIZED")
+    );
+    assert_eq!((ui.sent_clicks, ui.erasures.len()), (0, 0));
+
+    // A click that missed all the same. Absent from the group twice: the draft is recognised
+    // although its picture changed and a comma reads differently, and taken back. The group is
+    // read twice more before the segment is typed again: sent by hand just before the
+    // Backspaces, it would have left the same empty editor.
+    for (misread, by_hand) in [(false, false), (true, false), (true, true)] {
+        let (mut store, q) = seed();
+        let mut ui = MockWindow::new(2000.0);
+        ui.fail_on = Some("click_send");
+        send(&mut store, &mut ui).unwrap_err();
+        (ui.fail_on, ui.sent_clicks, ui.resized, ui.misread) = (None, 0, true, misread);
+        ui.now += 5.0;
+        ui.recovered.extend([Some(false), Some(false)]);
+        assert!(
+            send(&mut store, &mut ui)
+                .unwrap_err()
+                .contains("发送结果待恢复")
+        );
+        ui.now += 21.0;
+        assert!(
+            send(&mut store, &mut ui)
+                .unwrap_err()
+                .contains("COMPOSER_DRAFT_CLEARED")
+        );
+        assert_eq!(ui.erasures, [ui.typed[0].encode_utf16().count()]);
+        assert!(ui.editor.is_empty() && ui.typed.len() == 1);
+        ui.now += 10.0;
+        if by_hand {
+            ui.recovered.push_back(Some(true));
+            send(&mut store, &mut ui).unwrap();
+            assert_eq!((ui.typed.len(), ui.sent_clicks), (1, 0));
+        } else {
+            ui.recovered.extend([Some(false), Some(false), Some(true)]);
+            assert!(
+                send(&mut store, &mut ui)
+                    .unwrap_err()
+                    .contains("发送结果待恢复")
+            );
+            assert_eq!(ui.typed.len(), 1);
+            ui.now += 21.0;
+            send(&mut store, &mut ui).unwrap();
+            assert_eq!((ui.typed.len(), ui.sent_clicks), (2, 1), "{misread}");
+        }
+        assert_eq!(
+            (ui.erasures.len(), recovered_status(&store, q)),
+            (1, ("SENT".into(), 1))
+        );
+    }
+
+    // Sent by hand in the seconds between the look at the editor and the attempt to send: the
+    // attempt stops at the empty editor, and the group is still read from the boundary taken
+    // while the draft was there.
+    let (mut store, q) = seed();
+    let key = journal::pending_key(q);
+    let mut ui = MockWindow::new(2000.0);
+    ui.fail_on = Some("click_send");
+    send(&mut store, &mut ui).unwrap_err();
+    (ui.fail_on, ui.sent_clicks, ui.resized, ui.unreadable_draft) = (None, 0, true, true);
+    ui.now += 5.0;
+    ui.recovered.extend([Some(false), Some(false), Some(false)]);
+    send(&mut store, &mut ui).unwrap_err();
+    ui.now += 21.0;
+    assert!(
+        send(&mut store, &mut ui)
+            .unwrap_err()
+            .contains("COMPOSER_DRAFT_PRESERVED")
+    );
+    let boundary = store.get(&key).unwrap().unwrap()["before"].clone();
+    ui.before["confirmed_edge"] = "合成新边界".into();
+    ui.send_on_inspect = Some(ui.inspections.len() + 2);
+    ui.now += 40.0;
+    assert!(
+        send(&mut store, &mut ui)
+            .unwrap_err()
+            .contains("草稿已移出")
+    );
+    assert_eq!(store.get(&key).unwrap().unwrap()["before"], boundary);
+    ui.now += 40.0;
+    ui.recovered.push_back(Some(true));
+    send(&mut store, &mut ui).unwrap();
+    assert_eq!(
+        (ui.typed.len(), ui.sent_clicks, recovered_status(&store, q)),
+        (1, 0, ("SENT".into(), 1))
+    );
+
+    // The same seconds right after the group was found twice without the segment.
+    let (mut store, q) = seed();
+    let mut ui = MockWindow::new(2000.0);
+    ui.fail_on = Some("click_send");
+    send(&mut store, &mut ui).unwrap_err();
+    (ui.fail_on, ui.sent_clicks, ui.resized) = (None, 0, true);
+    let boundary = store.get(&journal::pending_key(q)).unwrap().unwrap()["before"].clone();
+    ui.before["confirmed_edge"] = "合成新边界".into();
+    ui.now += 5.0;
+    ui.recovered.extend([Some(false), Some(false), Some(true)]);
+    send(&mut store, &mut ui).unwrap_err();
+    ui.now += 21.0;
+    ui.send_on_inspect = Some(ui.inspections.len() + 2);
+    assert!(
+        send(&mut store, &mut ui)
+            .unwrap_err()
+            .contains("草稿已移出")
+    );
+    assert_eq!(
+        store.get(&journal::pending_key(q)).unwrap().unwrap()["before"],
+        boundary
+    );
+    ui.now += 10.0;
+    send(&mut store, &mut ui).unwrap();
+    assert_eq!(
+        (ui.typed.len(), ui.sent_clicks, recovered_status(&store, q)),
+        (1, 0, ("SENT".into(), 1))
+    );
+
+    // The button went grey, so the editor passes for blank. Our text in it is taken back and
+    // never typed onto; a stray mark the screen reads there does not hold the segment for good.
+    for ours in [true, false] {
+        let (mut store, q) = seed();
+        let mut ui = MockWindow::new(2000.0);
+        ui.fail_on = Some("click_send");
+        send(&mut store, &mut ui).unwrap_err();
+        (ui.fail_on, ui.sent_clicks, ui.resized, ui.unreadable_draft) = (None, 0, true, true);
+        ui.now += 5.0;
+        ui.recovered.extend([Some(false), Some(false)]);
+        send(&mut store, &mut ui).unwrap_err();
+        ui.now += 21.0;
+        assert!(
+            send(&mut store, &mut ui)
+                .unwrap_err()
+                .contains("COMPOSER_DRAFT_PRESERVED")
+        );
+        (ui.unreadable_draft, ui.button_stuck) = (false, true);
+        if !ours {
+            ui.editor = "，".encode_utf16().collect();
+        }
+        ui.now += 40.0;
+        ui.recovered.extend([Some(false), Some(false)]);
+        let said = send(&mut store, &mut ui).unwrap_err();
+        if ours {
+            // The mock reports a stuck button as blank, so emptiness shows in the text alone.
+            assert!(said.contains("COMPOSER_DRAFT_CLEARED"), "{said}");
+            assert!(ui.editor.is_empty() && ui.erasures.len() == 1);
+        } else {
+            assert!(said.contains("发送结果待恢复"), "{said}");
+            assert!(ui.erasures.is_empty());
+        }
+        assert_eq!(
+            (ui.typed.len(), ui.sent_clicks, recovered_status(&store, q)),
+            (1, 0, ("SENDING".into(), 0))
+        );
+    }
+
+    // The student added something while the draft was stuck: the draft goes, the answer is made
+    // anew. Recorded as typed or not, whatever the picture says now.
+    for posted in [true, false] {
+        let (mut store, q) = seed();
+        let body = "合成讲解第一句，第二句。";
+        store
+            .connection()
+            .execute("UPDATE questions SET status='SENDING' WHERE id=?", [q])
+            .unwrap();
+        let mut ui = MockWindow::new(2000.0);
+        ui.editor = body.encode_utf16().collect();
+        let digest = if posted {
+            "draft_digest"
+        } else {
+            "retry_draft"
+        };
+        store.put(&journal::pending_key(q), &json!({"kind":"answer","index":0,"text":body,"phase":"prepared","composer_posted":posted,"at":1900.,digest:"另一个尺寸"})).unwrap();
+        store
+            .put(&format!("interrupt:{q}"), &json!({"at":1999.}))
+            .unwrap();
+        ui.misread = true;
+        send(&mut store, &mut ui).unwrap();
+        assert!(ui.editor.is_empty() && ui.typed.is_empty(), "{posted}");
+        assert_eq!(recovered_status(&store, q), ("COLLECTING".into(), 0));
+        assert!(store.get(&journal::pending_key(q)).unwrap().is_none());
+    }
+
+    // An acknowledgment given up after ten minutes does not stay in the way of the answer.
+    let (mut store, q) = seed();
+    store
+        .connection()
+        .execute(
+            "UPDATE questions SET ack_state='DUE',ack_at=NULL WHERE id=?",
+            [q],
+        )
+        .unwrap();
+    let mut ui = MockWindow::new(2000.0);
+    ui.fail_on = Some("click_send");
+    send(&mut store, &mut ui).unwrap_err();
+    (ui.fail_on, ui.resized) = (None, true);
+    assert!(!ui.editor.is_empty());
+    ui.now += 700.0;
+    send(&mut store, &mut ui).unwrap();
+    assert!(ui.editor.is_empty() && ui.typed.len() == 1);
+
+    // A teacher added words to the draft: it is theirs now and stays. Later it is gone from the
+    // editor. Sent by hand, the segment counts as sent and is not typed again; deleted, it is
+    // typed again, but only after the group was read twice.
+    for by_hand in [true, false] {
+        let (mut store, q) = seed();
+        let mut ui = MockWindow::new(2000.0);
+        ui.fail_on = Some("click_send");
+        send(&mut store, &mut ui).unwrap_err();
+        (ui.fail_on, ui.sent_clicks, ui.resized) = (None, 0, true);
+        ui.editor.extend("老师补一句".encode_utf16());
+        ui.now += 5.0;
+        ui.recovered.extend([Some(false), Some(false), Some(false)]);
+        send(&mut store, &mut ui).unwrap_err();
+        for _ in 0..2 {
+            ui.now += 21.0;
+            assert!(
+                send(&mut store, &mut ui)
+                    .unwrap_err()
+                    .contains("COMPOSER_DRAFT_PRESERVED")
+            );
+        }
+        assert!(ui.erasures.is_empty() && ui.typed.len() == 1);
+        ui.editor.clear();
+        ui.now += 300.0;
+        if by_hand {
+            ui.recovered.push_back(Some(true));
+            send(&mut store, &mut ui).unwrap();
+            assert_eq!((ui.typed.len(), ui.sent_clicks), (1, 0));
+        } else {
+            ui.recovered.extend([Some(false), Some(false), Some(true)]);
+            assert!(
+                send(&mut store, &mut ui)
+                    .unwrap_err()
+                    .contains("发送结果待恢复")
+            );
+            assert_eq!(ui.typed.len(), 1);
+            ui.now += 21.0;
+            send(&mut store, &mut ui).unwrap();
+            assert_eq!((ui.typed.len(), ui.sent_clicks), (2, 1));
+        }
+        assert_eq!(recovered_status(&store, q), ("SENT".into(), 1), "{by_hand}");
     }
 }
 

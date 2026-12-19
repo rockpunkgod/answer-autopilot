@@ -89,6 +89,15 @@ pub trait WindowDelivery {
     fn focus_draft_end(&mut self, _body: &str) -> Result<bool> {
         Ok(false)
     }
+    /// Whether the editor holds what was typed for `body`, as far as the screen can tell:
+    /// enough to take it back, never enough to send it.
+    fn draft_is_ours(&self, _body: &str) -> bool {
+        false
+    }
+    /// Puts the caret after such a draft. False when it is not ours or its end is not clear.
+    fn focus_own_draft_end(&mut self, _body: &str) -> Result<bool> {
+        Ok(false)
+    }
     fn focus_editor(&mut self) -> Result<()>;
     fn type_text(&mut self, body: &str) -> Result<()>;
     fn erase_typed(&mut self, _count: usize) -> Result<()> {
@@ -249,6 +258,10 @@ fn recorded_evidence(
                 ),
                 row,
             )?;
+            // Left in the editor, it would hold up every paragraph after it.
+            if ui.inspect(group, true).is_ok_and(|state| !state.blank) {
+                let _ = clear_own_draft(db, ui, group, q, body);
+            }
             queue::yielded(db, group, 0.0, ui.now())?;
         }
         Recovery::Retry => {
@@ -280,15 +293,34 @@ fn advance(db: &mut Connection, q: i64, intent: &mut Value, which: Advance) -> R
 fn submit(
     db: &mut Connection,
     ui: &mut impl WindowDelivery,
-    group: &str,
-    q: i64,
+    row: &Value,
     body: &str,
     intent: &mut Value,
     posted: &mut bool,
+    held: bool,
 ) -> Result<()> {
+    let group = s(row, "group_name");
+    let q = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
     let mut state = ui.inspect(group, true)?;
-    if *posted && state.blank && ui.draft_present() != Some(true) {
+    // With the button still grey the editor looks blank; text of ours in it is not gone.
+    if (*posted || held)
+        && state.blank
+        && (ui.draft_present() != Some(true) || held && !ui.draft_is_ours(body))
+    {
         return Err(nav("已记录输入的草稿已移出，等待目标群气泡回读"));
+    }
+    // A draft this ticket left behind is sent as it stands only if it still reads exactly as
+    // typed. Otherwise it is taken back: the picture of the editor changes with the window, and
+    // the screen reads two drafts in five with another space or comma. It is not typed again
+    // in the same breath. Someone may have sent it just before the Backspaces, which then find
+    // an empty editor too, so the next attempt reads the group first.
+    let left = *posted || intent["retry_draft"].as_str().is_some_and(|s| !s.is_empty());
+    if left
+        && (!state.blank || held)
+        && !(ui.draft_text_matches(body) && (*posted || ui.draft_digest().as_deref() == intent["retry_draft"].as_str()))
+        && clear_own_draft(db, ui, group, q, body)?
+    {
+        return Err(nav("COMPOSER_DRAFT_CLEARED：已清掉上次没发出去的草稿，核对群里没有后重新输入"));
     }
     let mut reuse = None;
     if !*posted && !state.blank && state.enabled
@@ -349,7 +381,60 @@ fn submit(
         return Err(nav("发送已暂停，保留输入框"));
     }
     advance(db, q, intent, Advance::Submitting(ui.draft_digest()))?;
+    for _ in 0..3 {
+        match ui.click_send() {
+            // Nothing was clicked. Find the button again in the window as it is now, as long as
+            // it would still send this draft; the title is checked on the way.
+            Err(Error::Navigation(message)) if message.starts_with("WECOM_WINDOW_RESIZED") => {
+                ui.wait(400);
+                if ui.paused() || !ui.inspect(group, false)?.enabled || !ui.draft_is_ours(body) {
+                    return Err(Error::Navigation(message));
+                }
+            }
+            result => return result,
+        }
+    }
     ui.click_send()
+}
+
+/// Takes back a draft an earlier attempt of this ticket typed and could not send. Backspaces from its end erase as much as was typed and no more, so words someone put in
+/// front of it stay, and the draft then counts as theirs. True once the editor is empty.
+fn clear_own_draft(
+    db: &mut Connection,
+    ui: &mut impl WindowDelivery,
+    group: &str,
+    q: i64,
+    body: &str,
+) -> Result<bool> {
+    if ui.paused() || !ui.draft_is_ours(body) || !ui.focus_own_draft_end(body)? {
+        return Ok(false);
+    }
+    ui.inspect(group, false)?;
+    if ui.paused() || !ui.draft_is_ours(body) {
+        return Ok(false);
+    }
+    let units = body.replace("\r\n", "\n").replace('\n', "\u{2028}").encode_utf16().count();
+    ui.erase_typed(units)?;
+    let deadline = ui.now() + 3.0 + body.chars().count() as f64 / 150.0;
+    loop {
+        let state = ui.inspect(group, false)?;
+        if state.blank && ui.draft_present() != Some(true) {
+            break;
+        }
+        if ui.now() >= deadline {
+            return Ok(false);
+        }
+        ui.wait(200);
+    }
+    let row = json!({"id": q, "group_name": group});
+    event(
+        db,
+        &ui.now_iso(),
+        "INFO",
+        &format!("{group}：#{q} 已清掉上次没发出去的这段草稿"),
+        &row,
+    )?;
+    Ok(true)
 }
 
 /// Before any click the caret is still at the end of what this attempt typed, so
@@ -459,7 +544,10 @@ fn withdraw_interrupted_draft<W: WindowDelivery>(
 ) -> Result<()> {
     let q = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
     let group = s(row, "group_name");
-    if pending["composer_posted"] == true {
+    let typed = [&pending["draft_digest"], &pending["retry_draft"]]
+        .into_iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()));
+    if pending["composer_posted"] == true || typed.is_some() {
         let body = s(pending, "text");
         let clear = |ui: &mut W| -> Result<bool> {
             let state = ui.inspect(group, true)?;
@@ -469,12 +557,19 @@ fn withdraw_interrupted_draft<W: WindowDelivery>(
             let Some(digest) = ui.draft_digest().filter(|s| !s.is_empty()) else {
                 return Ok(false);
             };
-            if !state.enabled
-                || pending["draft_digest"].as_str() != Some(digest.as_str())
-                || ui.paused()
-                || !ui.focus_draft_end(body)?
-                || !ui.inspect(group, false)?.enabled
-                || ui.draft_digest() != Some(digest)
+            if !state.enabled || typed.is_none() || ui.paused() {
+                return Ok(false);
+            }
+            // Unchanged to the pixel, or ours as far as the screen reads (see `submit`).
+            let verified = if typed == Some(digest.as_str()) && ui.focus_draft_end(body)? {
+                ui.inspect(group, false)?.enabled && ui.draft_digest() == Some(digest)
+            } else {
+                ui.draft_is_ours(body)
+                    && ui.focus_own_draft_end(body)?
+                    && ui.inspect(group, false)?.enabled
+                    && ui.draft_is_ours(body)
+            };
+            if !verified
                 || kv(db, &journal::pending_key(q))?.as_ref() != Some(pending)
                 || !journal::interrupted(db, q)?
             {
@@ -710,9 +805,19 @@ pub fn send_due(
     let mut found = Some(false);
     let mut posted =
         existing && pending["phase"] == "prepared" && pending["composer_posted"] == true;
-    if posted {
+    // This segment's draft was still in the editor when the last attempt gave up. If it is gone
+    // now, whoever was asked to clear it may have sent it instead: the group is read before it
+    // is typed again (ticket 903 had the segment twice).
+    let left = existing
+        && pending["phase"] == "prepared"
+        && !posted
+        && pending["retry_draft"].as_str().is_some_and(|s| !s.is_empty());
+    if posted || left {
         found = ui.recover(group, &body, &pending["before"])?;
-        if found != Some(true) && ui.inspect(group, true)?.blank && ui.draft_present() != Some(true) {
+        if found != Some(true)
+            && ui.inspect(group, true)?.blank
+            && (ui.draft_present() != Some(true) || left && !ui.draft_is_ours(&body))
+        {
             // The draft could have been sent or cleared while we were away.
             // Check reader evidence and require the usual retry settlement.
             match recorded_evidence(db, ui, row, &body, &pending, found, repeated)? {
@@ -745,6 +850,18 @@ pub fn send_due(
             }
         }
     }
+    // The draft is still in the editor: nobody has sent it since the boundary of the last
+    // attempt, which therefore stays the one to look behind. So it is when the group was just
+    // found twice without the segment after a click that missed.
+    let held = found != Some(true)
+        && if left {
+            expected.is_some()
+        } else {
+            !posted
+                && expected.is_none()
+                && pending["composer_posted"] == true
+                && ui.inspect(group, true).is_ok_and(|state| !state.blank)
+        };
     let clicked = found != Some(true);
     if clicked {
         if answer && journal::interrupted(db, q)? {
@@ -755,7 +872,7 @@ pub fn send_due(
             queue::yielded(db, group, 0.0, ui.now())?;
             return Ok(());
         }
-        let before = if posted && pending["before"].as_object().is_some_and(|o| !o.is_empty()) {
+        let before = if (posted || held) && pending["before"].as_object().is_some_and(|o| !o.is_empty()) {
             pending["before"].clone()
         } else {
             ui.read_boundary(group, &body, db)?
@@ -813,7 +930,7 @@ pub fn send_due(
         else {
             return Ok(());
         };
-        let sent = submit(db, ui, group, q, &body, &mut intent, &mut posted);
+        let sent = submit(db, ui, row, &body, &mut intent, &mut posted, held);
         match sent {
             Err(Error::Withdrawn(status)) => {
                 clean_withdrawn_draft(db, ui, row, group, &body, posted)?;

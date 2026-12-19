@@ -155,8 +155,6 @@ pub struct DesktopDelivery<N> {
     pub stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
-// Only use the last complete OCR line of the draft. The crop excludes
-// the toolbar, send button and lower controls. Do not guess on a cut line.
 fn draft_end(
     area: Rect,
     rows: &[answer_vision::detector::Row],
@@ -166,6 +164,33 @@ fn draft_end(
     if visible.is_empty() || visible != body.replace(['\r', '\n', '\u{2028}'], "") {
         return None;
     }
+    caret_after(area, rows)
+}
+
+/// Whether what the editor shows is `body`, or the end of it where the editor has scrolled.
+/// Read back from the screen, 432 segments sent in December differed from what was sent in 39%
+/// of cases, by a space or a punctuation mark, and never in more than 2% of their letters; so
+/// a draft of ours is not asked to read back character for character. It has to end as `body`
+/// does, and begin as it does when all of it shows: words someone added there are not ours.
+fn typed_for(visible: &str, body: &str) -> bool {
+    use super::fingerprint::{similar, text_key};
+    let (seen, whole) = (text_key(visible), text_key(body));
+    let (n, all) = (seen.chars().count(), whole.chars().count());
+    let end = |s: &str, k: usize| s.chars().skip(s.chars().count().saturating_sub(k)).collect::<String>();
+    let begin = |s: &str, k: usize| s.chars().take(k).collect::<String>();
+    if n < 12.min(all) || all == 0 || end(&seen, 6) != end(&whole, 6) {
+        return false;
+    }
+    if n * 100 >= all * 97 {
+        begin(&seen, 6) == begin(&whole, 6) && similar(&seen, &whole) >= 0.97
+    } else {
+        n >= 40 && similar(&seen, &end(&whole, n)) >= 0.97
+    }
+}
+
+// Only use the last complete OCR line of the draft. The crop excludes
+// the toolbar, send button and lower controls. Do not guess on a cut line.
+fn caret_after(area: Rect, rows: &[answer_vision::detector::Row]) -> Option<controls::Point> {
     let [left, top, right, bottom] = rows.last()?.0;
     let width = area.right - area.left;
     let height = area.bottom - area.top;
@@ -233,6 +258,26 @@ fn fs_delivery_049_draft_caret_requires_complete_text_and_clear_trailing_space()
         rows[1].0 = last;
         assert!(draft_end(area, &rows, body).is_none());
     }
+}
+
+/// Ticket 903: our own draft was not recognised, and the segment waited forty minutes.
+#[test]
+fn fs_delivery_066_our_draft_is_recognised_as_the_screen_reads_it() {
+    let body = "合成讲解第一句：这一页后半部分的印刷字同样小得看不清，第29题的题干和A到D四个选项都要再核对一遍。第二句说明，这两题先不猜答案，等确认清楚再讲。";
+    // Another colon, a lost space, a comma read as a full stop.
+    let read = body.replace('：', ":").replace('，', ", ").replacen('。', ".", 1);
+    assert!(typed_for(body, body) && typed_for(&read, body));
+    // One letter in ninety misread; the lines joined by spaces.
+    assert!(typed_for(&body.replace("核对", "校对"), body));
+    // Scrolled: the editor shows only the end of a long segment.
+    let long = format!("{}{body}", "前面还有很长的一段合成讲解，编辑框里放不下。".repeat(8));
+    assert!(typed_for(body, &long));
+    assert!(!typed_for("等确认清楚再讲。", &long), "too little to tell");
+    // Words added at either end, another segment, or an unfinished one are not ours.
+    for other in [format!("{body}老师补一句"), format!("老师补一句{body}"), body.chars().take(40).collect(), "另一段合成讲解，内容完全不同，也有四十个字以上，用来确认不会被当成同一段草稿。".into(), String::new()] {
+        assert!(!typed_for(&other, body), "{other}");
+    }
+    assert!(typed_for("＠学生甲 收到", "＠学生甲 收到") && !typed_for("", ""));
 }
 
 impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
@@ -339,6 +384,22 @@ impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
     fn focus_draft_end(&mut self, body: &str) -> Result<bool> {
         let Some((area, rows)) = self.draft_rows() else { return Ok(false) };
         let Some(point) = draft_end(area, &rows, body) else { return Ok(false) };
+        let Some((frame, _)) = self.desktop.current.as_ref() else { return Ok(false) };
+        self.desktop.window.click(frame, point, false)
+            .map_err(|e| Error::Navigation(e.into()))?;
+        Ok(true)
+    }
+    fn draft_is_ours(&self, body: &str) -> bool {
+        self.draft_rows().is_some_and(|(_, rows)| {
+            typed_for(&rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join(" "), body)
+        })
+    }
+    fn focus_own_draft_end(&mut self, body: &str) -> Result<bool> {
+        let Some((area, rows)) = self.draft_rows() else { return Ok(false) };
+        if !typed_for(&rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join(" "), body) {
+            return Ok(false);
+        }
+        let Some(point) = caret_after(area, &rows) else { return Ok(false) };
         let Some((frame, _)) = self.desktop.current.as_ref() else { return Ok(false) };
         self.desktop.window.click(frame, point, false)
             .map_err(|e| Error::Navigation(e.into()))?;

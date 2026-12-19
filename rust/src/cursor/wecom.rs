@@ -207,6 +207,9 @@ impl Drop for CaptureResources {
     }
 }
 
+/// Nothing was clicked: the window is no longer the size the point was found at.
+pub(super) const WINDOW_RESIZED: &str = "WECOM_WINDOW_RESIZED：企业微信窗口大小刚变过，重新定位后再点";
+
 pub struct Frame {
     pub window: WindowId,
     pub pixels: Pixels,
@@ -388,6 +391,14 @@ impl Window {
             if GetClientRect(hwnd, &mut client) == 0 || client.right <= 0 || client.bottom <= 0 {
                 return Err("CAPTURE_PIXELS_UNAVAILABLE");
             }
+            // The picture and the client size have to be of one and the same window size.
+            let mut after = RECT::default();
+            if GetWindowRect(hwnd, &mut after) == 0 {
+                return Err("WECOM_NOT_RUNNING");
+            }
+            if (after.right - after.left, after.bottom - after.top) != (w, h) {
+                return Err(WINDOW_RESIZED);
+            }
             self.bound(Some(id))?;
             Ok(Frame {
                 window: id,
@@ -411,14 +422,32 @@ impl Window {
         }
     }
 
+    /// A point found on `frame` is where it was only while the window keeps its size. Someone
+    /// maximised the window between the capture and the click on "send": the click landed
+    /// beside the button and the draft stayed in the editor (ticket 903).
+    fn same_size(&self, frame: &Frame) -> Result<()> {
+        let hwnd = self.bound(Some(frame.window))?;
+        let mut client = RECT::default();
+        // SAFETY: a read-only query on the bound window into initialized storage.
+        if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+            return Err("WECOM_NOT_RUNNING");
+        }
+        if frame.pixels.client() == (client.right, client.bottom) {
+            Ok(())
+        } else {
+            Err(WINDOW_RESIZED)
+        }
+    }
+
     pub fn click(&mut self, frame: &Frame, point: (f64, f64), double: bool) -> Result<()> {
         self.allow_read_step()?;
-        self.bound(Some(frame.window))?;
+        self.same_size(frame)?;
         let lp = frame.pixels.click_lparam(point);
         self.post(WM_MOUSEMOVE, 0, lp)?;
         wait(20);
         // Once down, always send the matching up before yielding.
         self.allow_read_step()?;
+        self.same_size(frame)?;
         self.post(WM_LBUTTONDOWN, 1, lp)?;
         wait(30);
         self.post(WM_LBUTTONUP, 0, lp)?;

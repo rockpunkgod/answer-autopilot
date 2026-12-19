@@ -4956,6 +4956,25 @@
       "historical_ref": "AA-181 合成聊天行；第 835 单第 1/8 段被撤回后，讲解 46 分钟内重试 12 次都报发送回读未确认最新位置"
     },
     {
+      "case_id": "FS-DELIVERY-065",
+      "domain": "delivery",
+      "title": "点发送时窗口尺寸变了：没点中不算已发，自己的草稿能认出并清掉，草稿不见时先回读群，不卡住也不重复发",
+      "reproducible_offline": true,
+      "suite": "regression_delivery",
+      "test_name": "fs_delivery_065_a_resized_window_neither_blocks_nor_doubles_a_segment",
+      "historical_ref": "AA-205，2026-12-19 18:38 第 903 单第 16 段卡了 40 分钟，被人手动发出后程序又发一遍；合成窗口"
+    },
+    {
+      "case_id": "FS-DELIVERY-066",
+      "domain": "delivery",
+      "title": "输入框里的草稿按读屏实际误差认定是不是自己打的，首尾被人加过字的不算",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::desktop::fs_delivery_066_our_draft_is_recognised_as_the_screen_reads_it",
+      "historical_ref": "AA-205，432 段已发讲解读回后逐字相同的只有 61%；合成讲解"
+    },
+    {
       "case_id": "FS-VISION-067",
       "domain": "vision_text",
       "title": "重复短语、缩写、残句及谓语分歧不得本机确认",

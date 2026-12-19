@@ -56,6 +56,12 @@ impl Pixels {
         })
     }
 
+    /// The client size of the window when it was captured.
+    pub fn client(&self) -> (i32, i32) {
+        let size = |pixels: usize, scale: f64| (pixels as f64 * scale).round() as i32;
+        (size(self.width, self.scale_x), size(self.height, self.scale_y))
+    }
+
     pub fn click_lparam(&self, point: (f64, f64)) -> isize {
         let x = (point.0 * self.scale_x)
             .round_ties_even()
