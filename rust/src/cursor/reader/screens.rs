@@ -24,7 +24,6 @@ pub struct Shown {
 fn outlines(messages: &[ChatMessage]) -> Vec<Outline> {
     messages
         .iter()
-        .filter(|m| m.side != "center")
         .map(|m| Outline {
             side: m.side,
             kind: m.kind,
@@ -37,7 +36,11 @@ fn outlines(messages: &[ChatMessage]) -> Vec<Outline> {
 impl Shown {
     /// `seen` is what the screen was parsed into, `kept` the rows handed on from it.
     pub fn new(seen: &[ChatMessage], visible: Rect) -> Self {
-        Self { visible, seen: outlines(seen), kept: vec![] }
+        // The time labels between the messages come and go with the recognition: two screens
+        // are not told apart by one, but one that both hand on is theirs in common.
+        let mut seen = outlines(seen);
+        seen.retain(|m| m.side != "center");
+        Self { visible, seen, kept: vec![] }
     }
     pub fn keeping(mut self, kept: &[ChatMessage]) -> Self {
         self.kept = outlines(kept);
@@ -183,6 +186,18 @@ mod tests {
         let mut world = WORLD;
         world[1].1 = "乙";
         assert!(!screen(&world, 979, 0).continues(&newer, Some(139)));
+        // A notice in the middle of the chat that both screens show whole is a message in common:
+        // put one after the other they would count it twice. 测试1群, 2026-12-19, "14:11".
+        let label = |up: i32| {
+            let mut m = screen(&WORLD, up, 0);
+            let y = -590 + up;
+            m.kept.extend(outlines(&[ChatMessage {
+                side: "center", sender: String::new(), kind: "text", text: "14:11".into(), bounds: [750, y, 790, y + 11],
+                thumb: None, fingerprint: "14:11".into(), cut: false, sender_cut: false, extra: json!({}),
+            }]));
+            m
+        };
+        assert!(!label(979).continues(&label(840), Some(139)));
         // Nothing but a time label on either screen.
         assert!(!screen(&[], 979, 0).continues(&screen(&[], 840, 0), Some(139)));
     }

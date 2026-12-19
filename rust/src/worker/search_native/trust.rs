@@ -668,7 +668,8 @@ mod tests {
         let cfg = config();
         let photo = image(home, "asked.png", 10);
         let snap = json!({"attachments":[{"path":photo["path"],"sha256":photo["sha256"]}]});
-        let notice = "【登录提醒】\n亲爱的用户，请【先在个人中心登录】后再使用相关功能";
+        // As it really arrives (ticket 899): the words alone, without the tags, were not enough.
+        let notice = "【<strong><font color='red'>登录提醒</font></strong>】<br/>亲爱的用户，请【<strong><font color='red'>先在个人中心登录</font></strong>】后再使用相关功能，以获得最佳的使用体验。<br/><font color='red'>※</font>以上为提示信息，非正式题目。";
         let cache = home.join("zyb-search");
         // An answer saved before the notice was recognised.
         let bytes = fs::read(text(&photo, "path")).unwrap();

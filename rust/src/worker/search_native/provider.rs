@@ -48,7 +48,11 @@ pub(super) fn waiting()->bool{RATE_UNTIL.lock().unwrap_or_else(|e|e.into_inner()
 pub(super) const LOGIN_REQUIRED:&str="ZYB_LOGIN_REQUIRED";
 fn login_required(data:&Value)->bool{
     match data{
-        Value::String(s)=>s.contains("【登录提醒】"),
+        // The reply is a piece of a web page, with tags inside the brackets of its heading.
+        Value::String(s)=>s.contains("登录")&&{
+            let shown=projection::ANY_TAG.replace_all(s,"");
+            shown.contains("【登录提醒】")&&shown.contains("个人中心登录")
+        },
         Value::Array(v)=>v.iter().any(login_required),
         Value::Object(v)=>v.values().any(login_required),
         _=>false,

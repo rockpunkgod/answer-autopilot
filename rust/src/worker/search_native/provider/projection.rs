@@ -9,7 +9,7 @@ static NUMBER:LazyLock<Regex>=LazyLock::new(||Regex::new(r"(?m)^\s*(?:\((\d{1,3}
 static OPTION:LazyLock<Regex>=LazyLock::new(||Regex::new(r"([A-G])[.、．:：)]\s*").unwrap());
 static BLANK:LazyLock<Regex>=LazyLock::new(||Regex::new(r"_{2,}").unwrap());
 static TAG:LazyLock<Regex>=LazyLock::new(||Regex::new(r"<[^>]+>").unwrap());
-static ANY_TAG:LazyLock<Regex>=LazyLock::new(||Regex::new(r"<[^>]*>").unwrap());
+pub(super) static ANY_TAG:LazyLock<Regex>=LazyLock::new(||Regex::new(r"<[^>]*>").unwrap());
 static SPACE:LazyLock<Regex>=LazyLock::new(||Regex::new(r"[ \t]+").unwrap());
 #[derive(Default)]
 struct Html{parts:RefCell<String>,ignored:Cell<usize>,image:Cell<bool>}

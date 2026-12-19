@@ -1196,6 +1196,23 @@ mod tests {
             assert!(matches!(&error, Error::Viewport(s) if s == GAP), "{error}");
         }
 
+        // A time label is the only thing both screens show whole: it is one label.
+        let label = || message("center", "14:11");
+        let moved = |index: usize, rows: Vec<ChatMessage>, y: i32| {
+            let mut rows = page(rows, index);
+            for m in &mut rows {
+                let m = std::sync::Arc::make_mut(&mut m.message);
+                (m.bounds[1], m.bounds[3]) = (y, y + 11);
+            }
+            rows
+        };
+        let mut case = ReaderCase::new(SEEN);
+        case.history.above = vec![screen(through(0), 2, true), Older { rows: moved(1, vec![label()], 339), shift: Some(139), apart: false, at: AT.into() }];
+        let mut latest = moved(0, vec![label()], 200);
+        latest.extend(page(vec![photo(2)], 0));
+        let rows = case.read(&latest, 1).unwrap();
+        assert_eq!(rows.iter().map(|m| m.side).collect::<Vec<_>>(), ["center", "left"]);
+
         // The same picture sent twice stays two messages.
         let mut case = ReaderCase::new(SEEN);
         case.history.above = above(true);
