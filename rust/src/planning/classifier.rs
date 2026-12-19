@@ -788,10 +788,12 @@ impl Planner<'_> {
                 &current,
             )?
         }
+        let before = selected(&tasks);
         tasks = tasks
             .iter()
             .map(|t| printed_choices::bind_gap_options(q, t))
             .collect();
+        let mut spilled = &selected(&tasks) - &before;
         if !batch(scope) && !truthy(resend) {
             let revised = photo::respect_numbered_questions(q, &tasks, verified);
             if revised != tasks {
@@ -845,7 +847,9 @@ impl Planner<'_> {
             }
             sources.extend(associate(&selected(&tasks)));
         }
+        let before = selected(&tasks);
         gap::complete_option_banks(&mut tasks, catalog, &q["id"]);
+        spilled.extend(&selected(&tasks) - &before);
         sources.extend(pointer_source);
         if makeup {
             tasks = remaining::subtract(tasks, prev, catalog)?;
@@ -862,11 +866,14 @@ impl Planner<'_> {
             && !truthy(&read["asks_meaning"])
         {
             let mut coverage = v["coverage"].take();
-            later::left_out(q, &mut tasks, &mut coverage, &words, |prompt| {
+            let found = later::left_out(q, &mut tasks, &mut coverage, &spilled, &words, |prompt| {
                 messages.push(json!({"role":"assistant","content":initial}));
                 messages.push(json!({"role":"user","content":prompt}));
                 chat(&messages, 180, Some("later_pages"))
             })?;
+            if found {
+                v["context_missing"] = false.into();
+            }
             v["coverage"] = coverage;
         }
         if late {

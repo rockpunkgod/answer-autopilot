@@ -143,9 +143,10 @@ pub fn attach(q: &Value, tasks: &mut [Value], ctx: &mut Value) -> Vec<String> {
                     .is_some_and(|id| assigned_ids.contains(&id))
                 && !items(&ctx["coverage"]).iter().any(|c| {
                     c["image"] == p["image_number"]
-                        && ["重复", "重发"]
-                            .iter()
-                            .any(|word| s(&c["note"]).contains(word))
+                        && (c["skipped"] == true
+                            || ["重复", "重发"]
+                                .iter()
+                                .any(|word| s(&c["note"]).contains(word)))
                 })
         })
         .collect();

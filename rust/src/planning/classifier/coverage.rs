@@ -133,7 +133,7 @@ fn complete(
                 .any(|t| text.contains(t))
             || items(&plan["context_plan"]["coverage"]).iter().any(|c| {
                 c["image"] == image
-                    && (s(&c["note"]).contains("重复") || s(&c["note"]).contains("重发"))
+                    && (c["skipped"] == true || s(&c["note"]).contains("重复") || s(&c["note"]).contains("重发"))
             })
             || !seen.insert(id)
             || catalog

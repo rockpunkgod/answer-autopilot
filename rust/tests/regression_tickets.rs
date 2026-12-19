@@ -721,6 +721,11 @@ fn fs_ticket_063_unassigned_passage_joins_only_a_clear_match() {
         assert!(notes[0].starts_with(&format!("图片{number}{action}")));
     };
     check(&pages, &tasks, true);
+    // Left alone once the planner has looked at the page and set it aside (AA-208).
+    let mut ctx = json!({"scope":"specific","source_question_ids":[7],"coverage":[{"image":3,"note":"未讲：参考答案","skipped":true}]});
+    let mut planned = tasks.clone();
+    let q = json!({"id":7,"image_catalog":pages});
+    assert!(attach(&q, &mut planned, &mut ctx).is_empty() && planned == tasks);
 
     let mut headings = pages.clone();
     headings[1]["text"] = "The Atlas. The Atlas. Copper and tin. Copper and tin.".into();
