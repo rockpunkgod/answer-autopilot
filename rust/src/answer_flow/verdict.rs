@@ -20,7 +20,8 @@ pub fn corrections(q:&Value,t:&Value,verified_only:bool)->Value{
     // Two more readings of the page: their letter replaces the first reading, and a
     // correction neither of them found is dropped.
     for(n,l)in t["_red_seen"].as_object().into_iter().flatten(){match l.as_str(){Some(crate::brain::marks::NONE)=>{out.as_object_mut().unwrap().shift_remove(n);},Some(l)if !l.is_empty()=>out[n]=json!(l),_=>{}}}
-    for(n,l)in t["_pen_seen"].as_object().into_iter().flatten(){if out.get(n).is_none(){out[n]=l.clone();}}
+    // A change of pen is an opinion for the judge, never a verified correction (AA-207).
+    if !verified_only{for(n,l)in t["_pen_seen"].as_object().into_iter().flatten(){if out.get(n).is_none(){out[n]=l.clone();}}}
     if !targets.is_empty(){out.as_object_mut().unwrap().retain(|n,_|targets.contains(n))}out
 }
 fn task_grading<'a>(q:&'a Value,t:&Value)->Value{
@@ -163,16 +164,19 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     let any_picture=semantic_numbers.iter().any(|n|pictured(n)&&!twice(n));
     let evidence=json!(evidence);let votes=if settled||asked.as_object().is_none_or(|m|m.is_empty()){0}else{3};let mut ballots:Vec<Value>=vec![];let mut errors=vec![];let mut all=vec![];
     let upheld=|ballots:&[Value],n:&str|ballots.iter().filter(|b|alike(&b[n][0],&ours[n],grammar)).count()>=2;
-    for i in 0..votes{if i>0&&number_keys(&asked).iter().all(|n|strict(n)&&all.iter().any(|b:&Value|!alike(&b[n.as_str()][0],other(n),grammar))){break}if i==2&&if any_picture{number_keys(&asked).iter().all(|n|pictured(n)&&upheld(&ballots,n))}else{!number_keys(&asked).iter().any(|n|strict(n))&&settled_by_two(&all[0],&all[1],&asked)}{break}match model.verdict(q,&ballot_task,&asked,&evidence,&analysis,name){Ok(mut v)=>{
+    // A vote thrown out for its form is no vote against: one is cast again (tickets 744, 844).
+    let mut again=1;let mut i=0;
+    while i<votes{if i>0&&number_keys(&asked).iter().all(|n|strict(n)&&all.iter().any(|b:&Value|!alike(&b[n.as_str()][0],other(n),grammar))){break}if i==2&&if any_picture{number_keys(&asked).iter().all(|n|pictured(n)&&upheld(&ballots,n))}else{!number_keys(&asked).iter().any(|n|strict(n))&&settled_by_two(&all[0],&all[1],&asked)}{break}match model.verdict(q,&ballot_task,&asked,&evidence,&analysis,name){Ok(mut v)=>{
         if let Some(m) = v.as_object_mut() {
             if let Some(dropped) = m.shift_remove("_dropped") {
                 errors.extend(list(&dropped).iter().filter_map(Value::as_str).map(str::to_owned));
             }
             m.retain(|n, row| ours.get(n).is_some() && !array_s(row, 0).is_empty());
             if !m.is_empty() { ballots.push(v.clone()); }
+            else if again>0 { again-=1; continue }
         }
         all.push(v)
-    },Err(e)=>{errors.push(e);all.push(Value::Null);}}}
+    },Err(e)=>{errors.push(e);all.push(Value::Null);}}i+=1;}
     let mut verdict=json!({});let mut tally=vec![];
     for n in number_keys(&ours){let answers:Vec<_>=ballots.iter().filter_map(|v|v.get(&n)).collect();let mut best=None;let mut count=0;
         for p in &answers{let similarity=answers.iter().filter(|v|answer_same(array_s(p,0),array_s(v,0))).count();if similarity>count{best=Some(*p);count=similarity}}

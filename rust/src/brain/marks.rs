@@ -7,6 +7,7 @@ use super::*;
 
 const SYSTEM: &str = include_str!("../../resources/red_marks.txt");
 const PENS: &str = include_str!("../../resources/pen_marks.txt");
+const FRESH: &str = include_str!("../../resources/fresh_answer.txt");
 /// Both readings found no rewritten letter beside the question.
 pub const NONE: &str = "-";
 
@@ -30,6 +31,40 @@ pub enum Look {
 pub fn pen_messages(number: u32, lines: Value) -> Vec<Value> {
     let content = json!([{"type":"text","text":format!("题号：{number}")}, lines]);
     vec![json!({"role":"system","content":PENS}), json!({"role":"user","content":content})]
+}
+
+/// Question `number` from its print alone: no draft, no photo, nothing the student wrote.
+pub fn fresh_messages(number: u32, print: &str) -> Vec<Value> {
+    // A letter written behind the stem is read along with it: "best title for the text? BC".
+    static WRITTEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)([?？])[ \t]*[A-G]{1,3}[ \t]*$").unwrap());
+    let print = WRITTEN.replace_all(print, "$1");
+    vec![
+        json!({"role":"system","content":FRESH}),
+        json!({"role":"user","content":format!("{print}\n\n只答第 {number} 题。")}),
+    ]
+}
+
+/// Which letters of another pen stand. The paper cannot tell a correction copied from the key from
+/// a change of mind: both leave the same marks. What can is an answer that owes nothing to the
+/// student. Solved twice from the print alone, the question has to give that very letter both
+/// times; a student's wrong letter and two wrong solutions would hardly be the same one. Asked
+/// for an explanation by the course's method, the model gave the title question of ticket 903 as
+/// A in half the runs, and as C in six fresh solutions out of six.
+pub fn confirmed(pens: &Value, mut solve: impl FnMut(u32) -> Result<String, String>) -> Value {
+    let mut firm = json!({});
+    for (n, letter) in pens.as_object().into_iter().flatten() {
+        let Ok(number) = n.parse::<u32>() else { continue };
+        let mut same = || {
+            solve(number)
+                .ok()
+                .and_then(|reply| serde_json::from_str::<Value>(reply.get(reply.find('{')?..=reply.rfind('}')?)?).ok())
+                .is_some_and(|row| s(&row[n.as_str()]).trim() == s(letter))
+        };
+        if same() && same() {
+            firm[n.as_str()] = letter.clone();
+        }
+    }
+    firm
 }
 
 /// The letter that stands and the one it replaced, where that one was written in black or pencil
@@ -82,7 +117,8 @@ fn parse(reply: &str, numbers: &BTreeSet<u32>) -> BTreeMap<u32, Seen> {
 ///
 /// The second value holds the letters that go against `ours` and were written with another pen. A
 /// student who did the page in pencil and then in ink has such letters too, right or wrong, and
-/// where our answer differs theirs is the wrong one often enough: they are an opinion.
+/// where our answer differs theirs is the wrong one often enough: they are an opinion, unless
+/// [`confirmed`].
 pub fn agreed(
     numbers: &BTreeSet<u32>,
     unread: &BTreeSet<u32>,
@@ -201,6 +237,23 @@ mod tests {
         assert_eq!(read("A", "蓝", "蓝"), (json!({}), json!({"31":"C"})));
         assert_eq!(read("C", "黑", "黑"), (json!({"31":"C"}), json!({})));
         assert_eq!(read("A", "红", "红"), (json!({"31":"C"}), json!({})));
+        // Firm only where the print alone, solved twice, gives that letter too.
+        let solve = |replies: &[Result<&str, &str>]| {
+            let mut left = replies.iter();
+            let firm = confirmed(&json!({"31":"C"}), |n| {
+                assert_eq!(n, 31);
+                left.next().unwrap().map(str::to_owned).map_err(str::to_owned)
+            });
+            (firm, left.len())
+        };
+        assert_eq!(solve(&[Ok(r#"{"31":"C"}"#), Ok(r#"答案 {"31":"C"}"#)]), (json!({"31":"C"}), 0));
+        assert_eq!(solve(&[Ok(r#"{"31":"A"}"#), Ok("")]), (json!({}), 1));
+        assert_eq!(solve(&[Ok(r#"{"31":"C"}"#), Ok(r#"{"31":"A"}"#)]).0, json!({}));
+        assert_eq!(solve(&[Ok(r#"{"31":"C"}"#), Err("HTTP_500")]).0, json!({}));
+        assert_eq!(solve(&[Ok(r#"{"29":"C"}"#), Ok("")]).0, json!({}));
+        let sent = fresh_messages(31, "A sea cow was eaten.\n第31题 What is the best title? BC\nA. Clues | B. A Puzzle | C. Shark");
+        let text = sent[1]["content"].as_str().unwrap();
+        assert!(text.contains("best title?\nA. Clues") && text.ends_with("只答第 31 题。"), "{text}");
         assert!(pen_messages(31, json!({"type":"image_url"}))[1]["content"][0]["text"] == "题号：31");
     }
 }

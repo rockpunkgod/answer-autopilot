@@ -730,7 +730,9 @@ fn fs_verify_020_semantic_quote() {
         );
         with_review(|ctx| {
             let dispute = json!({"39":{"letter":"C","reason":"灯仍然亮着。","quote":printed}});
-            let mut failed = MockModels::new(vec![Ok(missing)], vec![]);
+            // Thrown out twice, it leaves the answer alone and says why.
+            let mut failed =
+                MockModels::new(vec![Ok(missing.clone()), Ok(missing.clone())], vec![]);
             assert!(
                 verdict::check(
                     ctx,
@@ -745,7 +747,31 @@ fn fs_verify_020_semantic_quote() {
                 .is_none()
             );
             assert!(warning(ctx).contains("复核没给出判定（缺原文引文）"));
-            assert_eq!((failed.verdict_calls, failed.answer_calls), (1, 0));
+            assert_eq!((failed.verdict_calls, failed.answer_calls), (2, 0));
+            // Thrown out once, it is cast again: three valid votes still have to agree.
+            let against = json!({"39":["B","灯早就灭了。",printed]});
+            for (last, calls, changed) in [(valid.clone(), 4, true), (against, 4, false)] {
+                let mut model = MockModels::new(
+                    vec![
+                        Ok(missing.clone()),
+                        Ok(valid.clone()),
+                        Ok(valid.clone()),
+                        Ok(last),
+                    ],
+                    vec![Ok("应选 C。\n【汇总】39 C".into())],
+                );
+                let out = verdict::check(
+                    ctx,
+                    &mut model,
+                    &json!({}),
+                    &mut t.clone(),
+                    "选 B。",
+                    "39 B",
+                    &dispute,
+                )
+                .unwrap();
+                assert_eq!((model.verdict_calls, out.is_some()), (calls, changed));
+            }
             let mut model = MockModels::new(
                 vec![Ok(valid.clone()), Ok(valid.clone()), Ok(valid)],
                 vec![Ok("应选 C。\n【汇总】39 C".into())],
@@ -828,7 +854,7 @@ fn fs_verify_027_vote_number_and_source_are_independent_requirements() {
     let wrong_number = ballot(json!({"3、9":row}));
     with_review(|ctx| {
         let dispute = json!({"39":{"letter":"C","reason":"鸟群向南飞。","quote":printed}});
-        let mut model = MockModels::new(vec![Ok(wrong_number)], vec![]);
+        let mut model = MockModels::new(vec![Ok(wrong_number.clone()), Ok(wrong_number)], vec![]);
         assert!(
             verdict::check(
                 ctx,
@@ -842,7 +868,7 @@ fn fs_verify_027_vote_number_and_source_are_independent_requirements() {
             .unwrap()
             .is_none()
         );
-        assert_eq!((model.verdict_calls, model.answer_calls), (1, 0));
+        assert_eq!((model.verdict_calls, model.answer_calls), (2, 0));
         let message = warning(ctx);
         assert!(message.contains("复核没给出判定（缺所问题号）"));
         assert!(!message.contains("synthetic_reason"));
@@ -1346,6 +1372,65 @@ fn fs_verify_041_a_readable_red_word_questions_a_grammar_answer() {
 
 // AA-194, tickets 592, 609 and 781: the grading pass reads a crossed-out letter as the
 // correction about as often as the real one. Two further readings of the page decide.
+/// Ticket 903, question 31: B in black crossed out, C in blue beside it, no red on the page. The
+/// letter is an opinion for the judge; confirmed by solving the question from its print alone, it
+/// stands like a red one. Either way a red letter or the judge can overrule it.
+#[test]
+fn fs_verify_047_another_pen_is_an_opinion_until_an_independent_solution_agrees() {
+    let q = json!({"image_catalog":[{"id":8,"image_number":1}],"grading":{"images":[]}});
+    let task = |seen: Value, pens: Value| json!({"type":"阅读理解","targets":"31","images":[1],"_red_seen":seen,"_pen_seen":pens});
+    let vote = |letter: &str| Ok(json!({"31":[letter,"这一句给出了依据。"]}));
+    let rewritten = || vec![Ok("这题选 C。\n【汇总】31 C".to_owned())];
+    with_review(|ctx| {
+        // Confirmed: no vote, the explanation follows the paper.
+        let mut t = task(json!({"31":"C"}), json!({}));
+        let mut model = MockModels::new(vec![], rewritten());
+        let out = verdict::check(
+            ctx,
+            &mut model,
+            &q,
+            &mut t,
+            "这题选 A。",
+            "31 A",
+            &json!({}),
+        );
+        assert!(out.unwrap().is_some());
+        assert_eq!((model.verdict_calls, model.answer_calls), (0, 1));
+        // An opinion: one vote for our answer ends it, and only three against change it. The
+        // student is not told that they corrected it.
+        for (votes, calls, changed) in [
+            (vec!["A"], 1, false),
+            (vec!["C", "A"], 2, false),
+            (vec!["C", "C", "C"], 3, true),
+        ] {
+            let mut t = task(json!({}), json!({"31":"C"}));
+            let mut model = MockModels::new(votes.iter().map(|l| vote(l)).collect(), rewritten());
+            let out = verdict::check(
+                ctx,
+                &mut model,
+                &q,
+                &mut t,
+                "这题选 A。",
+                "31 A",
+                &json!({}),
+            );
+            assert_eq!(
+                (model.verdict_calls, out.unwrap().is_some()),
+                (calls, changed),
+                "{votes:?}"
+            );
+            assert!(model.last_evidence.to_string().contains("换了另一支笔"));
+            assert!(t["_paper_conflicts"].is_null());
+        }
+        // It is never among the verified corrections, and a red letter goes before it.
+        let t = task(json!({"31":"D"}), json!({"31":"C"}));
+        assert_eq!(verdict::corrections(&q, &t, false), json!({"31":"D"}));
+        let t = task(json!({}), json!({"31":"C"}));
+        assert_eq!(verdict::corrections(&q, &t, true), json!({}));
+        assert_eq!(verdict::corrections(&q, &t, false), json!({"31":"C"}));
+    });
+}
+
 #[test]
 fn fs_verify_044_a_correction_read_twice_decides_and_a_misreading_is_dropped() {
     let q = json!({"image_catalog":[{"id":8,"image_number":1}],"grading":{"images":[{"message_id":8,"image":1,"status":"GRADED",

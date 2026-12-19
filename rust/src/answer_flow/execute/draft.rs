@@ -319,7 +319,13 @@ pub(super) fn one<T: Transport>(
                         Look::Lines(n) => teacher.pens(q, t, n),
                     });
                     match seen {
-                        Ok((seen, pens)) => {
+                        Ok((mut seen, mut pens)) => {
+                            let firm = crate::brain::marks::confirmed(&pens, |n| teacher.fresh(t, n));
+                            for (n, letter) in firm.as_object().into_iter().flatten() {
+                                ctx.event("INFO", &format!("第{n}题旁的字母是换了一支笔改成 {letter} 的，只看印刷题面独立做两遍也是 {letter}，按卷面订正处理"))?;
+                                seen[n.as_str()] = letter.clone();
+                                pens.as_object_mut().unwrap().shift_remove(n);
+                            }
                             t["_red_seen"] = seen;
                             t["_pen_seen"] = pens;
                         }
