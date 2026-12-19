@@ -127,6 +127,14 @@ fn advance(db: &Connection, q: &Value, retry: Option<f64>, replace_plan: bool) -
 /// Nothing new to plan with. Planned again from the same words, "there are still two" once turned
 /// from two exercises into two blanks of the one explained before (ticket 916).
 fn keep_plan(tx: &rusqlite::Transaction<'_>, q: &Value) -> Result<()> {
+    // A file that was still downloading is read when the ticket is planned: plan it again.
+    let files = tx
+        .prepare("SELECT text FROM messages WHERE question_id=?")?
+        .query_map([q["id"].as_i64()], |r| r.get::<_, Option<String>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if files.iter().flatten().any(|text| documents::unresolved(text).is_some()) {
+        return Ok(());
+    }
     if let Ok(plan) = serde_json::from_str::<Value>(s(q, "plan"))
         && let Ok(mut context) = serde_json::from_str::<Value>(s(q, "context_plan"))
         && plan.as_array().is_some_and(|tasks| !tasks.is_empty())
@@ -384,6 +392,17 @@ mod tests {
                 assert!(now["plan"].is_null() && now["context_plan"].is_null());
             }
         }
+        // A file still downloading then is read by now: the ticket is planned again with it.
+        let (dir, mut store, _) = fixture();
+        let db = store.connection_mut();
+        db.execute("UPDATE questions SET plan=?,context_plan='{}'", [&plan]).unwrap();
+        let q = row(db);
+        db.execute(
+            "INSERT INTO messages(group_name,kind,role,question_id,text) VALUES('合成群','text','student',?,'（学生发来了文件《月考.docx》，21 KB，程序没拿到文件内容）')",
+            [q["id"].as_i64()],
+        ).unwrap();
+        assert!(complete(db, &q, &[], &mut Photos::default(), dir.path(), &stop).unwrap());
+        assert_eq!(row(db)["status"], "READY");
         // Nor is it made again where the search failed twice.
         let (_dir, mut store, _) = fixture();
         let db = store.connection_mut();

@@ -1422,6 +1422,84 @@ fn fs_verify_047_another_pen_is_an_opinion_until_an_independent_solution_agrees(
             assert!(model.last_evidence.to_string().contains("换了另一支笔"));
             assert!(t["_paper_conflicts"].is_null());
         }
+        // The matched original key says C as well: its ordinary majority is enough. Where it backs
+        // our answer, the judge is told so.
+        let keyed = |letter: &str| {
+            let mut q = q.clone();
+            q["answer_keys"] = json!([{"image":1,"key":"1.B；2.X","student_key":{"31":letter},"passage":"a synthetic passage"}]);
+            q
+        };
+        for (votes, changed) in [(["C", "C", "A"], true), (["C", "A", "A"], false)] {
+            let mut t = task(json!({}), json!({"31":"C"}));
+            let mut model = MockModels::new(votes.iter().map(|l| vote(l)).collect(), rewritten());
+            let out = verdict::check(
+                ctx,
+                &mut model,
+                &keyed("C"),
+                &mut t,
+                "这题选 A。",
+                "31 A",
+                &json!({}),
+            );
+            assert_eq!(out.unwrap().is_some(), changed, "{votes:?}");
+        }
+        let mut t = task(json!({}), json!({"31":"C"}));
+        let mut model = MockModels::new(vec![vote("A")], vec![]);
+        verdict::check(
+            ctx,
+            &mut model,
+            &keyed("A"),
+            &mut t,
+            "这题选 A。",
+            "31 A",
+            &json!({}),
+        )
+        .unwrap();
+        assert!(model.last_evidence.to_string().contains("原题第31题也是 A"));
+        // Two opinions in one ballot: the question it lost is asked again, what it said on the
+        // other is kept, and a failed call in between loses neither.
+        let pair = |a: &str, b: &str| {
+            Ok(json!({"30":[a,"这一句给出了依据。"],"31":[b,"这一句给出了依据。"]}))
+        };
+        let lost =
+            || Ok(json!({"30":["D","这一句给出了依据。"],"_dropped":["引文在原文里找不到"]}));
+        for (votes, calls, want) in [
+            (
+                vec![lost(), pair("B", "C"), pair("D", "C"), pair("D", "C")],
+                4,
+                "30 D，31 C",
+            ),
+            (
+                vec![
+                    lost(),
+                    Err("HTTP_500".into()),
+                    pair("D", "C"),
+                    pair("D", "C"),
+                ],
+                4,
+                "30 D，31 A",
+            ),
+        ] {
+            let mut t = json!({"type":"阅读理解","targets":"30,31","images":[1],"_pen_seen":{"30":"D","31":"C"}});
+            let mut model = MockModels::new(votes, vec![Ok(format!("讲解。\n【汇总】{want}"))]);
+            verdict::check(
+                ctx,
+                &mut model,
+                &q,
+                &mut t,
+                "讲解。",
+                "30 B，31 A",
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(model.verdict_calls, calls);
+            let fixed = format!(
+                "30 {}，31 {}",
+                model.last_fixed["30"][0].as_str().unwrap(),
+                model.last_fixed["31"][0].as_str().unwrap()
+            );
+            assert_eq!(fixed, want);
+        }
         // It is never among the verified corrections, and a red letter goes before it.
         let t = task(json!({"31":"D"}), json!({"31":"C"}));
         assert_eq!(verdict::corrections(&q, &t, false), json!({"31":"D"}));
@@ -1491,6 +1569,53 @@ fn fs_verify_048_a_passage_started_on_the_page_before_is_whole() {
         let passage = found["28"]["passage"].as_str().unwrap();
         assert!(!passage.contains("Researchers"), "{passage}");
     }
+    // The student's letter beside the last question is no heading, and its options no passage.
+    let marked = format!(
+        "{bank}\n26. Why did the author leave the city?\nC\n{bank}\n高二英语 第3页（共17页）"
+    );
+    let found = items(&marked, &next("高二英语 第4页（共17页）"), json!([2, 4]));
+    assert!(
+        found.get("28").is_none() && found.get("27").is_none(),
+        "{found}"
+    );
+    let marked = marked.replace("26. Why", "27. Why");
+    assert!(
+        items(&marked, &next("高二英语 第4页"), json!([2, 4]))
+            .get("28")
+            .is_none()
+    );
+    // Both cut a sentence in two, but the numbers say otherwise: sent in reverse, the same page
+    // again, a page left out between them.
+    for (last, sure) in [(31, false), (29, false), (21, true)] {
+        let before = match sure {
+            true => format!("{}. What is it?\n{bank}\n{}", last - 1, page(last, start)),
+            false => page(last, start),
+        };
+        let found = items(&before, &next(rest), json!([2, 4]));
+        assert_eq!(found["28"]["passage"], json!(rest), "{last}");
+    }
+    // With a line or two on its own page the question waits for a better source: the cleaned
+    // text of the same page reads an option differently, and neither is thrown out for it.
+    let q = json!({"image_catalog":[{"id":1,"image_number":2,"text":page(27, start)},{"id":2,"image_number":4,"text":next("compared the marks with teeth.")}],
+        "cleaned_images":[{"image":4,"text":next("compared the marks with teeth.").replace("first choice", "flrst choice")}]});
+    let t = json!({"type":"阅读理解","targets":"28","images":[2,4],"material":"old bones"});
+    let found = evidence::material_items(&q, &t, &["28".into()].into()).unwrap();
+    assert!(
+        found["28"]["passage"]
+            .as_str()
+            .unwrap()
+            .starts_with("Researchers")
+    );
+    // The number of the first question was not read: 27, then 29.
+    let found = items(
+        &format!("26. What is it?\n{bank}\n{}", page(27, start)),
+        &next(rest).replace("28. What", "What"),
+        json!([2, 4]),
+    );
+    assert!(
+        found["29"]["passage"].as_str().unwrap().starts_with(&whole),
+        "{found}"
+    );
     // A page the task does not name is left alone.
     let found = items(&page(27, start), &next(rest), json!([4]));
     assert_eq!(found["28"]["passage"], json!(rest));

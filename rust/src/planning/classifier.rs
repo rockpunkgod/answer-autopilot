@@ -856,11 +856,12 @@ impl Planner<'_> {
             && !truthy(resend)
             && !clarifying
             && points.is_empty()
-            && !is_writing(kind)
+            && is_objective(kind)
             && !truthy(&read["find_wrong"])
             && !truthy(&read["explain"])
+            && !truthy(&read["asks_meaning"])
         {
-            tasks.extend(later::left_out(q, &tasks, &words)?);
+            later::left_out(q, &mut tasks, &v["coverage"], &words)?;
         }
         if late {
             tasks = found::keep(q, tasks)?;

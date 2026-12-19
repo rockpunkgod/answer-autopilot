@@ -33,15 +33,45 @@ pub fn pen_messages(number: u32, lines: Value) -> Vec<Value> {
     vec![json!({"role":"system","content":PENS}), json!({"role":"user","content":content})]
 }
 
+/// The printed question without the letters a student wrote into it. They are read along with the
+/// print: behind a stem or an option (31 of 523 questions), in a blank ("____ BC They also help").
+pub fn unwritten(item: &Value) -> Value {
+    static END: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"([?？!！.。:：_＿"”)）])\s*(?:\d{1,2}\s*)?[A-G]{1,3}\s*$|\s[A-G]{2,3}\s*$"#).unwrap()
+    });
+    static FRONT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*[A-G]{1,3}\s+((?:What|Which|Why|How|Who|Where|When|According|The|In)\b)").unwrap());
+    static BLANK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)(_{2,}|\b\d{2})[ \t]*[A-G]{1,3}\.?([ \t]+[A-Z]|[ \t]*$)").unwrap());
+    static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)([?？])[ \t]*[A-G]{1,3}[ \t]*$").unwrap());
+    let end = |text: &str| END.replace(text, "$1").trim_end().to_owned();
+    let mut item = item.clone();
+    item["stem"] = FRONT.replace(&end(s(&item["stem"])), "$1").into_owned().into();
+    for option in item["options"].as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
+        *option = end(s(option)).into();
+    }
+    item["passage"] = LINE.replace_all(&BLANK.replace_all(s(&item["passage"]), "$1$2"), "$1").into_owned().into();
+    item
+}
+
 /// Question `number` from its print alone: no draft, no photo, nothing the student wrote.
 pub fn fresh_messages(number: u32, print: &str) -> Vec<Value> {
-    // A letter written behind the stem is read along with it: "best title for the text? BC".
-    static WRITTEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)([?？])[ \t]*[A-G]{1,3}[ \t]*$").unwrap());
-    let print = WRITTEN.replace_all(print, "$1");
     vec![
         json!({"role":"system","content":FRESH}),
         json!({"role":"user","content":format!("{print}\n\n只答第 {number} 题。")}),
     ]
+}
+
+/// The letters of another pen worth solving the question for. One the photo itself has settled (the
+/// sentence meant stands under another option) is no opinion any more and goes. One option in two
+/// blanks of a gap-fill cannot be right twice: the judge looks at both.
+pub fn to_solve(pens: &mut Value, disputes: &Value, kind: &str, chosen: &Value) -> Value {
+    pens.as_object_mut().unwrap().retain(|n, _| disputes[n.as_str()]["direct"] != true);
+    let mut alone = pens.clone();
+    alone.as_object_mut().unwrap().retain(|n, letter| {
+        kind != "七选五" || !chosen.as_object().into_iter().flatten().any(|(m, l)| m != n && l == letter)
+    });
+    alone
 }
 
 /// Which letters of another pen stand. The paper cannot tell a correction copied from the key from
@@ -251,9 +281,33 @@ mod tests {
         assert_eq!(solve(&[Ok(r#"{"31":"C"}"#), Ok(r#"{"31":"A"}"#)]).0, json!({}));
         assert_eq!(solve(&[Ok(r#"{"31":"C"}"#), Err("HTTP_500")]).0, json!({}));
         assert_eq!(solve(&[Ok(r#"{"29":"C"}"#), Ok("")]).0, json!({}));
-        let sent = fresh_messages(31, "A sea cow was eaten.\n第31题 What is the best title? BC\nA. Clues | B. A Puzzle | C. Shark");
-        let text = sent[1]["content"].as_str().unwrap();
-        assert!(text.contains("best title?\nA. Clues") && text.ends_with("只答第 31 题。"), "{text}");
+        // Settled by the photo, or already the answer of another blank: not solved again.
+        let (pens, chosen) = (json!({"36":"C","38":"D"}), json!({"36":"A","37":"C","38":"B"}));
+        let ask = |disputes: Value, kind: &str| {
+            let mut left = pens.clone();
+            let alone = to_solve(&mut left, &disputes, kind, &chosen);
+            (left, alone)
+        };
+        assert_eq!(ask(json!({}), "七选五"), (pens.clone(), json!({"38":"D"})));
+        assert_eq!(ask(json!({}), "阅读理解"), (pens.clone(), pens.clone()));
+        let settled = json!({"36":{"letter":"C","picture":true,"direct":true},"38":{"letter":"D"}});
+        assert_eq!(ask(settled, "阅读理解"), (json!({"38":"D"}), json!({"38":"D"})));
+        let sent = fresh_messages(31, "A sea cow was eaten.");
+        assert!(sent[1]["content"].as_str().unwrap().ends_with("eaten.\n\n只答第 31 题。"));
+        // What the student wrote into the print goes; the print stays.
+        let clean = |stem: &str, option: &str, passage: &str| {
+            let item = unwritten(&json!({"stem":stem,"options":{"A":option,"B":"Vitamin C"},"passage":passage}));
+            (s(&item["stem"]).to_owned(), s(&item["options"]["A"]).to_owned(), s(&item["passage"]).to_owned(), s(&item["options"]["B"]).to_owned())
+        };
+        for (stem, option, passage, want) in [
+            ("What is the best title? BC", "A clue. D", "It is old. A new one came.", ("What is the best title?", "A clue.", "It is old. A new one came.")),
+            ("The word \"it\" refers to ______. BC", "Crisis AC", "____ BC They also help.", ("The word \"it\" refers to ______.", "Crisis", "____ They also help.")),
+            ("C What can we learn", "He left. 17 C", "Read more. 37 F\nIt works. ____ A Then rest.", ("What can we learn", "He left.", "Read more. 37\nIt works. ____ Then rest.")),
+            ("A study shows that", "Plan B", "In 2010 A was first.", ("A study shows that", "Plan B", "In 2010 A was first.")),
+        ] {
+            let (a, b, c, other) = clean(stem, option, passage);
+            assert_eq!((a.as_str(), b.as_str(), c.as_str(), other.as_str()), (want.0, want.1, want.2, "Vitamin C"));
+        }
         assert!(pen_messages(31, json!({"type":"image_url"}))[1]["content"][0]["text"] == "题号：31");
     }
 }

@@ -60,7 +60,7 @@ impl<T:Transport> Teacher<'_,T>{
     pub fn fresh(&mut self,t:&Value,number:u32)->Result<String,String>{
         let item=&t["_semantic_items"][number.to_string()];
         if s(&item["passage"]).is_empty()||item["options"].as_object().is_none_or(|o|o.len()<2){return Err("这题的印刷题面不全".into())}
-        let print=evidence::source_text(&json!({number.to_string():item}));
+        let print=evidence::source_text(&json!({number.to_string():marks::unwritten(item)}));
         let model=s(&self.st.values["answer_model"]);
         self.transport.complete(Request{model,json:true,timeout:300,attempts:2,max_tokens:None,purpose:"fresh_answer",effort:None},&marks::fresh_messages(number,&print))
     }

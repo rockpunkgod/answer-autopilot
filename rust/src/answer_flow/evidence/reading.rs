@@ -9,13 +9,19 @@ pub fn matches_visible_options(bank:&Value,fragments:&Value)->bool{let Some(o)=f
 pub fn inference_paragraph(paras:&Value,stem:&str)->Option<(usize,String)>{let re=rx(r"(?i)^What can (?:we (?:learn|infer)|be inferred)\b[^?]{0,110}?\b(?:in|from) paragraph ([1-9][0-9]?)\s*\?\z");let m=re.captures(stem.trim()).ok()??;if words(r"(?i)\bparagraphs?\b",stem).len()!=1{return None}let i=m[1].parse::<usize>().ok()?;let p=list(paras).get(i-1)?.as_str()?;(!p.contains("[…]")).then(||(i,p.to_string()))}
 const NUMBER:&str=r"(?m)(?:^\s*(?:第\s*)?|(?<=\s)(?=\d{1,3}[.．]\s*(?:Wh|How|According|Which)))(\d{1,3})\s*[.．、)]\s*";
 const HEADING:&str=r"(?m)^\s*[A-D]\s*$";
-/// What a page leaves open: the passage under its last heading, no question after it, and the
-/// number of the question before that heading.
-fn left_open(text: &str) -> Option<(Option<i64>, String)> {
-    let last = rx(NUMBER).captures_iter(text).flatten().last();
-    let (number, rest) = last.map_or((None, text), |m| {
-        (m[1].parse().ok(), &text[m.get(0).unwrap().end()..])
-    });
+/// What a page leaves open: the passage under its last heading, no question after it.
+struct Open {
+    /// The number of the question before that heading, and whether the one before it fits.
+    last: Option<i64>,
+    certain: bool,
+    passage: String,
+}
+fn left_open(text: &str) -> Option<Open> {
+    let numbers = rx(NUMBER).captures_iter(text).flatten().collect::<Vec<_>>();
+    let number = |back: usize| numbers.iter().rev().nth(back).and_then(|m| m[1].parse::<i64>().ok());
+    let last = number(0);
+    let certain = last.is_some() && number(1) == last.map(|n| n - 1);
+    let rest = numbers.last().map_or(text, |m| &text[m.get(0).unwrap().end()..]);
     let heading = rx(HEADING).find_iter(rest).flatten().last()?;
     let mut lines: Vec<&str> = rest[heading.end()..].trim().lines().collect();
     // The line at the foot of the page: "高二英语 第3页（共17页）".
@@ -23,14 +29,30 @@ fn left_open(text: &str) -> Option<(Option<i64>, String)> {
         lines.pop();
     }
     let passage = lines.join("\n");
-    (english(&passage).len() >= 8).then_some((number, passage))
+    // Under a letter the student wrote beside the last question stand its options, not a passage.
+    if yes(r"(?m)^\s*[A-D]\s*[.．、]", &passage) || english(&passage).len() < 8 {
+        return None;
+    }
+    Some(Open { last, certain, passage })
 }
 /// Does the text at the top of a page, before question `first`, go on with that passage? Its
-/// questions are the next ones in the paper, or the page before stops in the middle of a sentence.
-fn goes_on(open: &(Option<i64>, String), first: i64, top: &str) -> bool {
-    open.0 == Some(first - 1)
-        || !yes(r#"[.!?]["'”’)]*\s*$"#, &open.1)
+/// questions are the next ones in the paper. Where a number was misread, or every passage counts
+/// from 1, the sentence cut in two tells; but not against numbers that say otherwise: pages sent
+/// in reverse, the same page again, or a page left out between them, which skips the three or
+/// more questions of a passage. One or two numbers are easily lost (ticket 914: 27, then 29).
+fn goes_on(open: &Open, first: i64, top: &str) -> bool {
+    open.last == Some(first - 1)
+        || (first == 1 || open.last.is_none_or(|last| first > last && (!open.certain || first <= last + 3)))
+            && !yes(r#"[.!?]["'”’)]*\s*$"#, &open.passage)
             && top.trim_start().starts_with(|c: char| c.is_ascii_lowercase())
+}
+/// Do the first questions of a page belong to a passage that starts on the page before?
+pub fn runs_on(before: &str, page: &str) -> bool {
+    let Some(first) = rx(NUMBER).captures(page).ok().flatten() else { return false };
+    let top = &page[..first.get(0).unwrap().start()];
+    !yes(HEADING, top)
+        && (english(top).len() < 25
+            || left_open(before).is_some_and(|open| first[1].parse().is_ok_and(|n| goes_on(&open, n, page))))
 }
 /// Each question of a page, and whether its passage starts at the top of the page, without a
 /// heading of its own.
@@ -50,17 +72,19 @@ pub fn reading_items(q:&Value,t:&Value,nums:&BTreeSet<String>,photos:&[&Value])-
  if truthy(&bank){verified[n]=sheet_row(sheet,i,&bank);}}
  if !truthy(&sheet["partial"])&&sheet["questions"].as_object().into_iter().flat_map(|o|o.values()).all(|i|truthy(&visual(i))){return Ok(verified)}}
  let mut items=json!({});let mut rows=HashMap::<String,Vec<Value>>::new();let mut ambiguous=HashSet::<String>::new();let cleaned=|p:&Value|list(&q["cleaned_images"]).iter().rev().find(|c|c["image"]==p["image_number"]).map_or("",|c|s(c,"text"));
- let mut open:Option<(Option<i64>,String)>=None;
+ let mut open:Option<Open>=None;let mut short=HashMap::<String,Value>::new();
  for p in photos{let mut seen=HashSet::new();for page in [s(p,"text"),cleaned(p)]{if !seen.insert(page)||page.is_empty(){continue}let first=rx(NUMBER).captures(page).ok().flatten().and_then(|m|m[1].parse::<i64>().ok());let before=first.and_then(|first|open.as_ref().filter(|open|goes_on(open,first,page)));
  for(n,mut item,top)in page_rows(page){if !nums.contains(&n)||cropped.get(&n).is_some(){continue}
  rows.entry(n.clone()).or_default().push(item.clone());let before=before.filter(|_|top&&!s(&item,"passage").is_empty());
- if english(s(&item,"passage")).len()+before.map_or(0,|open|english(&open.1).len())<25{continue}
+ if english(s(&item,"passage")).len()+before.map_or(0,|open|english(&open.passage).len())<25{continue}let few=english(s(&item,"passage")).len()<25;
  if page==s(p,"text"){let passage=printed_line_order(s(&item,"passage"),p);item["passage"]=json!(passage);}
  // A passage that starts on the page before was judged by its second half (ticket 903, question 31).
- if let Some(open)=before{item["passage"]=json!(format!("{}\n{}",open.1,s(&item,"passage")));}
+ if let Some(open)=before{item["passage"]=json!(format!("{}\n{}",open.passage,s(&item,"passage")));}
+ // Only a line or two of it stand here: another photo, the search or the layout comes first.
+ if few{short.entry(n).or_insert(item);continue}
  if let Some(old)=items.get(&n){if english(s(old,"stem"))!=english(s(&item,"stem"))||bank_diff(&old["options"],&item["options"]){ambiguous.insert(n);}}else{items[&n]=item}
  }}
- open=left_open(s(p,"text")).map(|(n,passage)|(n,printed_line_order(&passage,p)));}
+ open=left_open(s(p,"text")).map(|open|Open{passage:printed_line_order(&open.passage,p),..open});}
  let search=if let Some(text)=q["search_result"].as_str(){serde_json::from_str(text).map_err(|e|format!("搜题记录无法解析：{e}"))?}else{q["search_result"].clone()};
  for rec in list(&search["images"]){let Some(photo)=photos.iter().find(|p|p["image_number"]==rec["image"])else{continue};if !truthy(&rec["matches"]){continue}let found=list(&rec["matches"]).iter().map(|m|&m["candidate_id"]).collect::<Vec<_>>();let observed=if truthy(&rec["reading_transcript"]){s(rec,"reading_transcript")}else if truthy(&rec["matched_on"]){cleaned(photo)}else{s(photo,"text")};
  for cand in super::super::keys::candidates_for(rec,Some(t)){let passage=s(cand,"passage");let w=english(passage);if !found.contains(&&cand["hint_id"])||w.len()<25{continue}
@@ -78,6 +102,7 @@ pub fn reading_items(q:&Value,t:&Value,nums:&BTreeSet<String>,photos:&[&Value])-
  let blocks=if !witnesses.is_empty()||set(&t["images"]).len()>=2&&items.as_object().unwrap().values().any(|i|s(i,"stem").contains("have in common?")){reading_blocks(q,t)?}else{vec![]};
  let mut bound=HashMap::<String,Vec<Value>>::new();for block in &blocks{for(n,printed)in block["questions"].as_object().into_iter().flat_map(|o|o.iter()){for witness in witnesses.get(n).into_iter().flatten(){if same_stem(printed.as_str().unwrap_or(""),s(witness,"stem")){bound.entry(n.clone()).or_default().push(json!({"passage":block["text"],"stem":witness["stem"],"options":witness["options"]}));}}}}
  for(n,values)in bound{if values.iter().any(|v|v!=&values[0]){continue}if items.get(&n).is_some()&&bank_diff(&items[&n]["options"],&values[0]["options"]){ambiguous.insert(n);}else{items[&n]=values[0].clone();}}
+ for(n,item)in short{if items.get(&n).is_none()&&!ambiguous.contains(&n){items[&n]=item;}}
  items.as_object_mut().unwrap().retain(|n,_|!ambiguous.contains(n)&&verified.get(n).is_none());
  compared_biographies(&mut items,photos,&blocks,t);items.as_object_mut().unwrap().extend(verified.as_object().unwrap().clone());Ok(items)
 }

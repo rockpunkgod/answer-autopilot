@@ -140,6 +140,7 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     let mut key_backed:BTreeSet<String>=BTreeSet::new();
     for (img,check) in &checks{let wrong=list(&check["wrong"]);key_backed.extend(list(&check["pairs"]).iter().filter(|p|!wrong.contains(p)).map(|p|p[0].to_string()).filter(|n|img.is_none_or(|i|!differing.contains(&(i,n.clone())))));}
     backed.extend(key_backed.iter().cloned());
+    for n in pens.intersection(&key_backed){red_lines.push(format!("作业帮找到的原题第{n}题也是 {}，和已有答案相同。",s(&ours,n)));}
     for n in backed.iter().filter(|n|!sourced.contains(*n)){if disputed.as_object_mut().is_some_and(|m|m.shift_remove(n).is_some()){t["_picture_upheld"][n]="source".into();}}
     if lines.is_empty()&&red_lines.is_empty()&&!truthy(&disputed){return Ok(None)}
     let keyed=!lines.is_empty();let semantic_only=truthy(&disputed)&&lines.is_empty()&&red_lines.is_empty();let mut evidence=red_lines;if analysis.is_empty()||checks.iter().any(|(_,f)|truthy(&f["wrong"])){evidence.extend(lines)}
@@ -159,24 +160,29 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     // The judge is asked only what the page has not already answered.
     let mut asked=ours.clone();asked.as_object_mut().unwrap().retain(|n,_|!twice(n)&&!(firm.contains(n)&&!key_backed.contains(n)));
     // These change only when every vote backs the other answer, so one vote against ends the count.
-    let strict=|n:&String|unsure.contains(n)||semantic_numbers.contains(n)&&!pictured(n);
+    // An opinion the matched original key shares is no longer alone: the key's majority is enough.
+    let shared=|n:&String|unsure.contains(n)&&checks.iter().any(|(img,c)|img.is_none_or(|i|!differing.contains(&(i,n.clone())))&&list(&c["wrong"]).iter().any(|p|p[0].to_string()==*n&&answer_same(array_s(p,2),s(&red,n))));
+    let strict=|n:&String|unsure.contains(n)&&!shared(n)||semantic_numbers.contains(n)&&!pictured(n);
     let other=|n:&String|if unsure.contains(n){&red[n.as_str()]}else{&disputed[n.as_str()]["letter"]};
     let any_picture=semantic_numbers.iter().any(|n|pictured(n)&&!twice(n));
     let evidence=json!(evidence);let votes=if settled||asked.as_object().is_none_or(|m|m.is_empty()){0}else{3};let mut ballots:Vec<Value>=vec![];let mut errors=vec![];let mut all=vec![];
     let upheld=|ballots:&[Value],n:&str|ballots.iter().filter(|b|alike(&b[n][0],&ours[n],grammar)).count()>=2;
     // A vote thrown out for its form is no vote against: one is cast again (tickets 744, 844).
-    let mut again=1;let mut i=0;
+    // So is one that lost a question which needs every vote; what it did say is kept.
+    let mut again=1;let mut i=0;let mut held=json!({});
     while i<votes{if i>0&&number_keys(&asked).iter().all(|n|strict(n)&&all.iter().any(|b:&Value|!alike(&b[n.as_str()][0],other(n),grammar))){break}if i==2&&if any_picture{number_keys(&asked).iter().all(|n|pictured(n)&&upheld(&ballots,n))}else{!number_keys(&asked).iter().any(|n|strict(n))&&settled_by_two(&all[0],&all[1],&asked)}{break}match model.verdict(q,&ballot_task,&asked,&evidence,&analysis,name){Ok(mut v)=>{
         if let Some(m) = v.as_object_mut() {
-            if let Some(dropped) = m.shift_remove("_dropped") {
-                errors.extend(list(&dropped).iter().filter_map(Value::as_str).map(str::to_owned));
-            }
+            let dropped = m.shift_remove("_dropped");
+            errors.extend(dropped.iter().flat_map(list).filter_map(Value::as_str).map(str::to_owned));
             m.retain(|n, row| ours.get(n).is_some() && !array_s(row, 0).is_empty());
+            m.extend(held.as_object().unwrap().clone());
+            let lacks = dropped.is_some() && number_keys(&asked).iter().any(|n| strict(n) && m.get(n).is_none());
+            if again>0 && (m.is_empty() || lacks) { again-=1; held=v; continue }
+            held=json!({});
             if !m.is_empty() { ballots.push(v.clone()); }
-            else if again>0 { again-=1; continue }
         }
         all.push(v)
-    },Err(e)=>{errors.push(e);all.push(Value::Null);}}i+=1;}
+    },Err(e)=>{errors.push(e);if truthy(&held){ballots.push(held.clone());all.push(held);held=json!({});}else{all.push(Value::Null);}}}i+=1;}
     let mut verdict=json!({});let mut tally=vec![];
     for n in number_keys(&ours){let answers:Vec<_>=ballots.iter().filter_map(|v|v.get(&n)).collect();let mut best=None;let mut count=0;
         for p in &answers{let similarity=answers.iter().filter(|v|answer_same(array_s(p,0),array_s(v,0))).count();if similarity>count{best=Some(*p);count=similarity}}
@@ -186,7 +192,7 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
         else if pictured(&n){
             if let Some(v)=best&&count==votes&&alike(&v[0],&disputed[&n]["letter"],grammar)&&!array_s(v,1).trim().is_empty(){verdict[&n]=v.clone();}
             else if upheld(&ballots,&n){verdict[&n]=ballots.iter().find(|b|alike(&b[&n][0],&ours[&n],grammar)).unwrap()[&n].clone();t["_picture_upheld"][&n]=json!(true);}
-        }else if let Some(v)=best&&count*2>quorum&&(!unsure.contains(&n)||count==votes||alike(&v[0],&ours[&n],grammar))&&(!semantic_numbers.contains(&n)||!array_s(v,1).trim().is_empty()&&(v[0]==ours[&n]||count==votes&&v[0]==disputed[&n]["letter"]&&!supporting_quote(&t["_semantic_items"][&n],array_s(v,2)).is_empty())){verdict[&n]=v.clone();}
+        }else if let Some(v)=best&&count*2>quorum&&(!unsure.contains(&n)||shared(&n)||count==votes||alike(&v[0],&ours[&n],grammar))&&(!semantic_numbers.contains(&n)||!array_s(v,1).trim().is_empty()&&(v[0]==ours[&n]||count==votes&&v[0]==disputed[&n]["letter"]&&!supporting_quote(&t["_semantic_items"][&n],array_s(v,2)).is_empty())){verdict[&n]=v.clone();}
         tally.push(format!("第{n}题 {}",answers.iter().map(|v|array_s(v,0)).collect::<Vec<_>>().join("/")));
     }
     let tally=tally.join("；");
