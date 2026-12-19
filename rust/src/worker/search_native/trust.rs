@@ -118,6 +118,22 @@ pub(super) struct Recheck<'a> {
 }
 
 impl Recheck<'_> {
+    /// The service refused a live search outright. The saved state says so instead of
+    /// repeating an older verdict on its results.
+    pub fn refused(&self, reason: &str) {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = load(self.home);
+        let now = wall_now();
+        state["verdict"] = "unknown".into();
+        state["reason"] = reason.into();
+        state["checked_at"] = now.into();
+        if !crate::config::truthy(&state["since"]) {
+            state["since"] = now.into();
+        }
+        append_history(&mut state, json!({"at":now,"verdict":"unknown","longest":0,"reason":reason}));
+        let _ = save(self.home, &state);
+    }
+
     pub fn remember(&self, mut reference: Value, live_run: Option<usize>) {
         let _ = self.remember_at(&mut reference, live_run, wall_now());
     }
@@ -639,5 +655,41 @@ mod tests {
         let (_, proof) =
             journal::call_once(&cache, bytes, false, |b| Ok(response(b, &printed()))).unwrap();
         assert_eq!(proof["reused"], false);
+    }
+
+    /// 2026-12-19: the service began to answer "sign in first" in place of a question, sometimes
+    /// beside made-up ones. It was reported as untrustworthy results, the notice was kept as a
+    /// candidate question, and every photo was still uploaded, with two probes after it.
+    #[test]
+    fn fs_infra_087_a_login_notice_is_a_refusal_and_not_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db = db();
+        let cfg = config();
+        let photo = image(home, "asked.png", 10);
+        let snap = json!({"attachments":[{"path":photo["path"],"sha256":photo["sha256"]}]});
+        let notice = "【登录提醒】\n亲爱的用户，请【先在个人中心登录】后再使用相关功能";
+        let cache = home.join("zyb-search");
+        // An answer saved before the notice was recognised.
+        let bytes = fs::read(text(&photo, "path")).unwrap();
+        journal::call_once(&cache, &bytes, false, |b| Ok(response(b, notice))).unwrap();
+        let read = |cached_only| provider::search_originals(&snap, &cfg, &cache, None, cached_only, false).unwrap()["images"][0].clone();
+        let old = read(true);
+        assert_eq!((&old["status"], &old["error"]), (&json!("UNAVAILABLE"), &json!(provider::LOGIN_REQUIRED)));
+        assert!(old["question_candidates"].is_null());
+        // It is not replayed once the service answers again.
+        assert_eq!(read(true)["error"], "ZYB_RESULT_NOT_CACHED");
+
+        let check = Recheck { home, db: &db, config: &cfg };
+        save(home, &json!({"verdict":"degraded","checked_at":1000.,"since":900.,"reference":photo})).unwrap();
+        check.refused(provider::LOGIN_REQUIRED);
+        let state = load(home);
+        assert_eq!((&state["verdict"], &state["since"], &state["reference"]), (&json!("unknown"), &json!(900.), &photo));
+        let shown = crate::service::health::search_status(&json!({"status":"ok","protocolVersion":"14.53.0"}), &state);
+        assert!(shown["ok"] == false && shown["online"] == true && text(&shown, "message").contains("要求登录"), "{shown}");
+        // An ordinary page is still read.
+        let send = |_: &provider::ZybConfig, b: &[u8]| Ok(response(b, &printed()));
+        let page = provider::search_originals(&snap, &cfg, &cache, Some(&send), false, false).unwrap();
+        assert!(page["images"][0]["error"].is_null() && !page["images"][0]["question_candidates"].as_array().unwrap().is_empty());
     }
 }

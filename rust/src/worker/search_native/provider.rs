@@ -41,6 +41,19 @@ pub fn http_error(status:u16,body:&[u8])->String{
     format!("ZYB_HTTP_{status}")
 }
 pub(super) fn waiting()->bool{RATE_UNTIL.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|t|Instant::now()<t)}
+/// What the service answers in place of a question once it no longer serves a client without
+/// an account (2026-12-19: 24 of 29 photos, some beside made-up questions). The local service
+/// has no account to sign in with, and nothing here works round the limit: the photo counts as
+/// not searched, and no other is uploaded for an hour.
+pub(super) const LOGIN_REQUIRED:&str="ZYB_LOGIN_REQUIRED";
+fn login_required(data:&Value)->bool{
+    match data{
+        Value::String(s)=>s.contains("【登录提醒】"),
+        Value::Array(v)=>v.iter().any(login_required),
+        Value::Object(v)=>v.values().any(login_required),
+        _=>false,
+    }
+}
 fn rate_limit(status:u16,error:&str,header:Option<&str>){
     if status!=429 && error!="ZYB_UPSTREAM_HTTP_429"{return}
     let seconds=(status==429).then_some(header).flatten().and_then(|s|{
@@ -48,6 +61,9 @@ fn rate_limit(status:u16,error:&str,header:Option<&str>){
         if !s.is_empty() && s.bytes().all(|b|b.is_ascii_digit()){s.parse::<f64>().ok().filter(|x|x.is_finite())}
         else{DateTime::parse_from_rfc2822(s).ok().map(|dt|(dt.timestamp() as f64-wall_now()).max(0.))}
     }).unwrap_or(600.);
+    pause(seconds);
+}
+fn pause(seconds:f64){
     let now=Instant::now();
     let next=Duration::try_from_secs_f64(seconds).ok().and_then(|d|now.checked_add(d)).unwrap_or(now+Duration::from_secs(86400*365*100));
     let mut until=RATE_UNTIL.lock().unwrap_or_else(|e|e.into_inner());*until=Some(until.map_or(next,|x|x.max(next)));
@@ -67,10 +83,13 @@ pub fn post_search(config:&ZybConfig,image:&[u8])->Result<Value,String>{
     }
     response.take(journal::MAX_RESPONSE as u64+1).read_to_end(&mut body).map_err(|_|"ZYB_RESPONSE_UNAVAILABLE")?;
     if body.len()>journal::MAX_RESPONSE{return Err("ZYB_RESPONSE_TOO_LARGE".into())}
-    serde_json::from_slice::<Value>(&body).ok().filter(Value::is_object).ok_or_else(||"ZYB_RESPONSE_UNAVAILABLE".into())
+    let data=serde_json::from_slice::<Value>(&body).ok().filter(Value::is_object).ok_or("ZYB_RESPONSE_UNAVAILABLE")?;
+    if login_required(&data){pause(3600.);return Err(LOGIN_REQUIRED.into())}
+    Ok(data)
 }
 pub fn project(record:&mut Value,data:&Value,hash:&str)->Result<(),String>{
     journal::validate(data,hash)?;
+    if login_required(&data["decoded"]){return Err(LOGIN_REQUIRED.into())}
     let count=data["summary"]["matchCount"].as_u64().ok_or("ZYB_MATCH_COUNT_INVALID")?;
     let (full,hints,keys,analyses)=if count>0{projection::extract(&data["decoded"])}else{(vec![],vec![],json!({}),json!({}))};
     let mut sorted=data.clone();sorted.sort_all_objects();
@@ -150,7 +169,10 @@ fn search_files(
                     record["persistent_search"]=proof;data
                 }
             };
-            project(&mut record,&data,&hash)
+            let read=project(&mut record,&data,&hash);
+            // Answers saved before the notice was known must not be replayed for good.
+            if read.as_ref().is_err_and(|e|e==LOGIN_REQUIRED){let _=journal::forget(dir,&hash);}
+            read
         })();
         if let Err(e)=attempt{record["status"]=json!("UNAVAILABLE");record["error"]=json!(e)}
         records.push(record);

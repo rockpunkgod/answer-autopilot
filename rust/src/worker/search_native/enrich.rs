@@ -382,6 +382,9 @@ pub fn collect_sources(
             let data = &response["images"][0];
             if !data["error"].is_null() {
                 record["error"] = data["error"].clone();
+                if data["error"] == provider::LOGIN_REQUIRED {
+                    recheck.refused(provider::LOGIN_REQUIRED);
+                }
             }
             let mut candidates = items(&data["question_candidates"]).to_vec();
             let mut answer_keys = data["answer_keys"].as_object().cloned().unwrap_or_default();
@@ -717,7 +720,11 @@ pub fn collect_sources(
         note.push_str("，本机原卷库不可用，保留本轮其他题面继续作答");
     }
     if unavailable > 0 {
-        note.push_str(&format!("，{unavailable} 张搜题服务不可用，按原图继续"));
+        let login = records.iter().any(|r| r["error"] == provider::LOGIN_REQUIRED);
+        note.push_str(&format!(
+            "，{unavailable} 张搜题服务不可用{}，按原图继续",
+            if login { "（上游要求登录，一小时内不再上传）" } else { "" }
+        ));
     }
     let degraded = records.iter().filter(|r| r["status"] == "DEGRADED").count();
     if degraded > 0 {

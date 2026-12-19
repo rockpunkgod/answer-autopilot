@@ -85,6 +85,9 @@ pub(crate) fn search_status(service: &Value, state: &Value) -> Value {
         } else {
             String::new()
         };
+        if reason == "ZYB_LOGIN_REQUIRED" {
+            return json!({"ok":false,"online":true,"message":format!("本机服务在线，但上游从 {} 起要求登录才给搜题结果，本机服务没有登录入口（最近一次 {last}）。答疑照常按原图进行。", hm(&state["since"]))});
+        }
         return json!({"ok":false,"online":true,"message":format!("本机服务在线，{prefix}{last} 原题复查失败（{reason}）。搜题时按间隔复查。")});
     }
     json!({"ok":true,"online":true,"message":"搜题服务连接正常"})

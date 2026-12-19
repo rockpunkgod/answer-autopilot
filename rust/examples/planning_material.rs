@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             attempts: 0,
             purpose: "classify",
             effort: None,
+            temperature: None,
         };
         let prepared = completion::prepare(&opts, &messages)?;
         println!(

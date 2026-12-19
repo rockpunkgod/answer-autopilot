@@ -68,6 +68,23 @@ fn append_writing(
     Ok((clean, start, end))
 }
 
+/// Tells a method task which questions the other tasks of the ticket explain.
+fn name_questions_elsewhere(tasks: &mut [Value]) {
+    let numbers = tasks
+        .iter()
+        .filter(|t| crate::planning::is_objective(s(t, "type")) && photo_number_request(t).is_none())
+        .filter_map(|t| question_numbers(s(t, "targets")).ok())
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    if numbers.is_empty() {
+        return;
+    }
+    let numbers = numbers.iter().map(ToString::to_string).collect::<Vec<_>>().join("、");
+    for t in tasks.iter_mut().filter(|t| t["type"] == "客观题方法") {
+        t["_elsewhere"] = numbers.as_str().into();
+    }
+}
+
 fn current(ctx: &Review) -> Result<bool> {
     ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM questions WHERE id=? AND updated_at IS ? AND status='ANSWERING')",
         params![ctx.row["id"].as_i64(),ctx.row["updated_at"].as_f64()], |r|r.get(0))
@@ -100,6 +117,7 @@ pub fn run<T: Transport>(
             .collect();
         q["batch_draft_ids"] = json!(draft_ids);
     }
+    name_questions_elsewhere(&mut tasks);
     let total = tasks.len();
     let mut bodies = Vec::new();
     let mut summaries = Vec::new();
@@ -300,4 +318,32 @@ mod tests {
         assert_eq!(blocks[1], (false, boundary.to_owned()));
         assert_eq!(blocks[3], (true, "Dear Amy,\nLi Hua".into()));
     }
+}
+
+/// Ticket 881: a student asked about question 24 and, separately, how to find the main idea
+/// of a paragraph. The answer to the second part explained question 24 all over again.
+#[test]
+fn fs_ticket_120_a_method_answer_leaves_the_questions_to_their_own_part() {
+    let mut tasks = vec![
+        json!({"type":"阅读理解","targets":"24,26","images":[1],"focus":"词义"}),
+        json!({"type":"客观题方法","targets":"全部","images":[1],"focus":"怎样概括段落大意"}),
+        json!({"type":"应用文","targets":"66","images":[2]}),
+        json!({"type":"七选五","targets":"36","images":[2],"clarify_photo_number":true}),
+    ];
+    name_questions_elsewhere(&mut tasks);
+    let prompt = |task: &Value, index: usize, total: usize| {
+        let mut out = String::new();
+        crate::brain::turns::instructions(&mut out, &json!({"parts":[{"kind":"image"}]}), task, s(task, "type"), s(task, "targets"), index, total, false);
+        out
+    };
+    let method = prompt(&tasks[1], 2, 2);
+    assert!(method.contains("第 24、26 题由同一条回复的其他部分讲") && method.contains("不要再称呼同学"), "{method}");
+    assert!(!method.contains("若学生还明确要求做题"));
+    assert!(tasks[0].get("_elsewhere").is_none());
+    // Alone, or beside another method question, it still works the questions it is asked to.
+    let mut alone = vec![tasks[1].clone(), tasks[1].clone()];
+    for t in &mut alone { t.as_object_mut().unwrap().remove("_elsewhere"); }
+    name_questions_elsewhere(&mut alone);
+    let method = prompt(&alone[0], 1, 1);
+    assert!(method.contains("若学生还明确要求做题") && !method.contains("不要再称呼同学"));
 }

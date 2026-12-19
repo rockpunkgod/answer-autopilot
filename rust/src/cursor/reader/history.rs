@@ -96,7 +96,18 @@ fn retry_unconfirmed<T>(
 pub struct Older {
     pub rows: Vec<Bubble>,
     pub shift: Option<i32>,
+    /// This screen continues the one below it, and the two have no whole message in common
+    /// (`screens::Shown::continues`). Its rows then all go before those already read.
+    pub apart: bool,
     pub at: String,
+}
+impl Older {
+    fn onto(&self, prior: &[Bubble], all: &[Bubble]) -> Option<Vec<Bubble>> {
+        if self.apart {
+            return Some([self.rows.as_slice(), all].concat());
+        }
+        sequence::fresh_join(self.rows.clone(), prior, all, self.shift)
+    }
 }
 pub trait History {
     fn reactions(&self) -> Option<[crate::cursor::controls::Rect; 2]> {
@@ -217,8 +228,11 @@ fn fresh(
             // A verified clipped edge below is independent evidence.
             let need_overlap = (r.expected > sequence::counted(&all) || count.is_none())
                 && older.rows.iter().chain(&all).any(incoming_photo);
-            let connected = sequence::fresh_join(older.rows.clone(), &prior, &all, older.shift)
-                .filter(|rows| !need_overlap || rows.len() < older.rows.len() + all.len())
+            let connected = older
+                .onto(&prior, &all)
+                .filter(|rows| {
+                    !need_overlap || older.apart || rows.len() < older.rows.len() + all.len()
+                })
                 .or_else(|| {
                     matched.filter(|_| all.len() == latest.len()).map(|j| {
                         let mut out = older.rows[..=j].to_vec();
@@ -599,7 +613,7 @@ fn select_view(
                 &format!("{g}：查找已读位置，第 {pages}/{limit} 屏"),
             )?;
             times.push(page.at.clone());
-            let older = page.rows;
+            let older = &page.rows;
             // A permissive history join can concatenate disconnected pages or
             // collapse two copies of one photo. Check the path to the anchor
             // even if the latest page already satisfied the badge.
@@ -609,12 +623,11 @@ fn select_view(
             let mut connected_count = None;
             if !gap && (filling || verify) {
                 let pool = if filling { &unread_pool } else { &all };
-                if let Some(joined) =
-                    sequence::fresh_join(older.clone(), &last_page, pool, page.shift)
-                {
+                if let Some(joined) = page.onto(&last_page, pool) {
                     // A measured shift alone can concatenate two disjoint
-                    // screens. A batch of images needs an overlapping slot.
-                    if verify && joined.len() < older.len() + pool.len() {
+                    // screens. A batch of images needs an overlapping slot, whole
+                    // or cut by the screen edge.
+                    if verify && (page.apart || joined.len() < older.len() + pool.len()) {
                         connected_count = Some(sequence::counted(&joined));
                     }
                     if filling {
@@ -625,19 +638,23 @@ fn select_view(
                 }
             }
             let prev_len = all.len();
-            all = sequence::join(older.clone(), &all, page.shift);
+            all = if page.apart {
+                [older.as_slice(), &all].concat()
+            } else {
+                sequence::join(older.clone(), &all, page.shift)
+            };
             photo_gap = verify && connected_count != Some(sequence::counted(&all));
             if photo_gap && r.expected >= 2
                 || all.len() == prev_len + older.len()
-                    && sequence::shared_slot(&older, &last_page, page.shift)
+                    && sequence::shared_slot(older, &last_page, page.shift)
             {
                 h.restore()?;
                 return Err(Error::Viewport(GAP.into()));
             }
             if pages <= 15 {
-                replay.push(json!({"rows":state::observations(&sequence::records(&older),&page.at,pages),"overlap":older.len()+prev_len-all.len()}))
+                replay.push(json!({"rows":state::observations(&sequence::records(older),&page.at,pages),"overlap":older.len()+prev_len-all.len()}))
             }
-            last_page = older;
+            last_page = page.rows;
         }
         let visible = sequence::records(&all);
         let mut candidate_changes = read_anchor::Changes::default();
@@ -880,6 +897,8 @@ mod tests {
     #[derive(Default)]
     struct Pages {
         older: Option<Older>,
+        /// Further screens, the next one last.
+        above: Vec<Older>,
         calls: usize,
         restores: usize,
     }
@@ -887,7 +906,7 @@ mod tests {
     impl History for Pages {
         fn next(&mut self) -> Result<Option<Older>> {
             self.calls += 1;
-            Ok(self.older.take())
+            Ok(self.older.take().or_else(|| self.above.pop()))
         }
         fn restore(&mut self) -> Result<()> {
             self.restores += 1;
@@ -1078,6 +1097,7 @@ mod tests {
             case.history.older = Some(Older {
                 rows: page(through(6), 1),
                 shift: None,
+                apart: false,
                 at: AT.into(),
             });
             case.retry(&latest, expected, GAP);
@@ -1089,6 +1109,7 @@ mod tests {
             case.history.older = Some(Older {
                 rows: older.clone(),
                 shift: Some(shift),
+                apart: false,
                 at: AT.into(),
             });
             if shift == delta {
@@ -1111,6 +1132,7 @@ mod tests {
                 case.history.older = Some(Older {
                     rows: page(through(5), 1),
                     shift,
+                    apart: false,
                     at: AT.into(),
                 });
                 case.retry(&latest, expected, GAP);
@@ -1121,6 +1143,7 @@ mod tests {
             case.history.older = Some(Older {
                 rows: older,
                 shift: Some(delta),
+                apart: false,
                 at: AT.into(),
             });
             assert_photos(&case.read(&latest, expected).unwrap(), 8);
@@ -1135,10 +1158,49 @@ mod tests {
         case.history.older = Some(Older {
             rows: page(through(5), 1),
             shift: Some(520),
+            apart: false,
             at: AT.into(),
         });
         case.retry(&latest, 8, GAP);
         assert_eq!(case.history.calls, 1);
+    }
+
+    #[test]
+    fn fs_read_165_tall_photos_cut_on_every_screen_do_not_stop_the_search() {
+        // 测试1群, 2026-12-19: between two photos taller than half the chat there are screens
+        // with no whole message. Two such screens lie between the photos here, then comes the
+        // screen with the read position.
+        let screen = |rows: Vec<ChatMessage>, index: usize, apart: bool| Older {
+            rows: page(rows, index),
+            shift: Some(139),
+            apart,
+            at: AT.into(),
+        };
+        let above = |apart: bool| {
+            let last = screen(through(0), 5, true);
+            vec![last, screen(vec![], 4, true), screen(vec![photo(1)], 3, apart),
+                screen(vec![], 2, apart), screen(vec![], 1, true)]
+        };
+        let latest = page(vec![photo(2)], 0);
+        for (seen, expected) in [(SEEN, 2), (SEEN, 1), (SEEN, 0), ("2026-01-15T08:59:59+09:00", 2)] {
+            let mut case = ReaderCase::new(seen);
+            case.history.above = above(true);
+            let (rows, first) = case.look(&latest, expected).unwrap().0.unwrap();
+            assert_photos(&rows, 2);
+            assert_eq!((first, case.history.calls), (seen != SEEN, 5), "{seen} {expected}");
+
+            // Screens that were not shown to follow each other still keep the position.
+            let mut case = ReaderCase::new(seen);
+            case.history.above = above(false);
+            let error = case.look(&latest, expected).unwrap().0.err().unwrap();
+            assert!(matches!(&error, Error::Viewport(s) if s == GAP), "{error}");
+        }
+
+        // The same picture sent twice stays two messages.
+        let mut case = ReaderCase::new(SEEN);
+        case.history.above = above(true);
+        let rows = case.read(&page(vec![photo(1)], 0), 2).unwrap();
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]
@@ -1157,7 +1219,7 @@ mod tests {
             above.extend([question(1), question(2)]);
             let older = page(above, 1);
             let shift = older.last().unwrap().bounds[1] - latest[0].bounds[1];
-            (latest, Older { rows: older, shift: Some(shift), at: AT.into() })
+            (latest, Older { rows: older, shift: Some(shift), apart: false, at: AT.into() })
         };
         let case = |note: Option<Value>, position: bool| {
             let mut case = ReaderCase::new(EXPIRED);
@@ -1224,6 +1286,7 @@ mod tests {
             case.history.older = Some(Older {
                 rows: page(older, 1),
                 shift: Some(-1),
+                apart: false,
                 at: AT.into(),
             });
             let rows = case.read(&latest, expected).unwrap();

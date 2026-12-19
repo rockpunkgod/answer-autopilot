@@ -1596,6 +1596,7 @@ mod paging {
             Ok(self.older.pop().map(|rows| Older {
                 rows,
                 shift: self.shift,
+                apart: false,
                 at: "2026-01-01T00:50:00+09:00".into(),
             }))
         }

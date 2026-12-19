@@ -87,6 +87,7 @@ mod replay {
                 Ok(Some(Older {
                     rows: bubbles(&v["rows"], self.i),
                     shift: v["shift"].as_i64().map(|v| v as i32),
+                    apart: v["apart"] == true,
                     at: self.at.into(),
                 }))
             } else {

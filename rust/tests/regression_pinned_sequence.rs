@@ -412,6 +412,7 @@ fn first_view_recovers_only_the_selected_photo_author_or_preserves_it_unattribut
             page: available.then(|| Older {
                 rows,
                 shift,
+                apart: false,
                 at: at.into(),
             }),
             reads: 0,

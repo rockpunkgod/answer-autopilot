@@ -448,7 +448,18 @@ pub fn instructions(
         if !focus.is_empty() {
             current.push_str(&format!("学生的疑问：{focus}。"))
         }
-        current.push_str("按学生原话解释方法，必要时取同篇一处印刷例句演示。纯方法问答的【汇总】写“无”。若学生还明确要求做题，按所问范围讲并汇总相应题号。");
+        current.push_str("按学生原话解释方法，必要时取同篇一处印刷例句演示。");
+        // Ticket 881: told to work the questions the student also asked about, this part
+        // explained question 24 once more, right after the part that was about it.
+        let elsewhere = s(&task["_elsewhere"]);
+        current.push_str(&if elsewhere.is_empty() {
+            "纯方法问答的【汇总】写“无”。若学生还明确要求做题，按所问范围讲并汇总相应题号。".to_owned()
+        } else {
+            format!("第 {elsewhere} 题由同一条回复的其他部分讲，这里不要再讲，也不要报答案，举例避开这些题。【汇总】写“无”。")
+        });
+        if index > 1 {
+            current.push_str("这是同一条回复的后续部分，不要再称呼同学，开头用一句话接到这个方法上。");
+        }
     } else {
         if total > 1 {
             current.push_str(&format!("\n\n学生这次问了好几部分，已经拆成 {total} 个讲解任务，一个一个讲。现在只写第 {index} 个任务：{kind}，第 {targets} 题{where_}"));

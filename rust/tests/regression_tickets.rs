@@ -445,6 +445,46 @@ fn fs_ticket_067_auto_remaining_batch_test_mode() {
     );
 }
 
+/// Ticket 875: the student went through the seven cloze questions they had wrong, and a
+/// misread mark on the page added two they had right.
+#[test]
+fn fs_ticket_119_a_listed_question_is_not_joined_by_every_mark_on_the_page() {
+    use answer_autopilot::service::question_review::bind_marked_tasks;
+    let added = |words: &str, explain: Value, targets: &str| {
+        let photo = json!({"kind":"image","role":"student","question_id":7,"id":10,"image_number":1,"text":"synthetic page"});
+        let q = json!({"id":7,"reading":{"find_wrong":true,"explain":explain},"image_catalog":[photo],
+            "parts":[photo,{"id":12,"kind":"text","role":"student","text":words}],
+            "grading":{"images":[{"status":"GRADED","image":1,"message_id":10,"materials":[{"type":"完形填空","material":"A quiet attic",
+                "items":[{"number":"41","mark":"错"},{"number":"43","mark":"错"},{"number":"48","mark":"错"},{"number":"49","mark":"对"}]}]}]}});
+        let tasks = [
+            json!({"type":"完形填空","material":"A quiet attic（完形填空）","targets":targets,"images":[1],"focus":"合成追问"}),
+        ];
+        let out = bind_marked_tasks(&q, &tasks, &Default::default(), None);
+        assert_eq!(out.len(), 1);
+        out[0]["targets"].as_str().unwrap().to_owned()
+    };
+    let listed = "完形错了三个，第41个我选的C，43不知道意思，49为什么是褒义";
+    assert_eq!(added(listed, json!([41, 43, 49]), "41,43,49"), "41,43,49");
+    // The plan missed one the student named, and the page has it wrong.
+    assert_eq!(added(listed, json!([41, 43, 49]), "41,49"), "41,43,49");
+    // No list, a general request beside it, or a plan that goes well beyond the list: the
+    // marked questions still join, so that none is left out.
+    assert_eq!(added("老师帮我看看哪里错了", json!([]), "41"), "41,43,48");
+    for words in [
+        "错的题讲一下，尤其是41",
+        "看看哪里错了，41不太懂",
+        "做错了的讲一下，还有41",
+        "错在哪，41",
+        "打叉那几道，比如41",
+    ] {
+        assert_eq!(added(words, json!([41]), "41"), "41,43,48", "{words}");
+    }
+    assert_eq!(
+        added("讲一下这些，还有41为什么", json!([41]), "41,42,44"),
+        "41,42,43,44,48"
+    );
+}
+
 #[cfg(feature = "native-ocr")]
 #[test]
 fn fs_ticket_066_review_whole_batch_without_confirmed_wrong_numbers() {

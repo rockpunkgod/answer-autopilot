@@ -221,7 +221,7 @@ fn blank_materials(reply: &str) -> Option<Vec<Value>> {
 
 /// Bumped whenever the same page would be read differently: the prompts and the number of
 /// parts are in the cache key already, how the parts are cut and joined is not.
-const READER: &str = "parts-6";
+const READER: &str = "parts-7";
 
 /// An exercise on a page, put together from the parts it was read in.
 struct Exercise {
@@ -272,14 +272,153 @@ fn continues(exercise: &Exercise, material: &Value) -> bool {
     })
 }
 
-/// The exercises of a page from the marks readings of its parts. A question on a cut is read
-/// in two parts: it is wrong if either reading says so, and right if one saw a tick.
-fn joined(parts: Vec<Vec<Value>>) -> Vec<Exercise> {
+/// Adds one reading of a question to an exercise that may already hold another.
+fn absorb(rows: &mut BTreeMap<u32, Value>, number: u32, item: Value) {
     let rank = |item: &Value| match item["mark"].as_str() {
         Some("错") => 2,
         Some("对") => 1,
         _ => 0,
     };
+    let Some(old) = rows.remove(&number) else {
+        rows.insert(number, item);
+        return;
+    };
+    let (mut keep, other) = if rank(&item) > rank(&old) { (item, old) } else { (old, item) };
+    // What one part could not see of the answer, the other may have.
+    for field in ["student", "correction", "hint"] {
+        if keep[field].as_str().is_none_or(str::is_empty) {
+            keep[field] = other[field].clone();
+        }
+    }
+    rows.insert(number, keep);
+}
+
+/// Where the recognised text of a page has the words an exercise was named by: the first run
+/// of 14 letters of the name it contains, so that a word cut or misread at either end of the
+/// name does not matter.
+fn printed_at(text: &str, title: &Value) -> Option<std::ops::Range<usize>> {
+    let letters = |s: &str| s.char_indices().filter(|(_, c)| c.is_alphabetic()).map(|(i, c)| (i + c.len_utf8(), c.to_ascii_lowercase())).collect::<Vec<_>>();
+    let (page, name) = (letters(text), letters(title.as_str()?));
+    name.windows(14).find_map(|run| {
+        let at = page.windows(14).position(|w| w.iter().zip(run).all(|(a, b)| a.1 == b.1))?;
+        Some(page[at].0..page[at + 13].0)
+    })
+}
+
+/// A seven-choice passage has five gaps, numbered in a row: two readings with none in common
+/// that fit into one such row are halves of it. Columns set side by side are recognised line by
+/// line across both, so there the page text cannot say what comes first (ticket 880).
+fn one_of_five(a: &Exercise, b: &Exercise) -> bool {
+    let all: BTreeSet<_> = a.rows.keys().chain(b.rows.keys()).collect();
+    a.kind == "七选五" && b.kind == a.kind && all.len() == a.rows.len() + b.rows.len() && all.first().zip(all.last()).is_some_and(|(x, y)| *y - *x < 5)
+}
+
+/// Two exercises of one type on a page that are one in print. Each part names an exercise by
+/// the first words it can see, so the part that begins halfway down a passage names it by the
+/// middle of a sentence; where the two parts also disagree on a number under handwriting,
+/// `continues` takes them for two. The planner then added a task for the second, and the
+/// student was told about the same questions twice (tickets 875 and 877). The page text
+/// settles it: between the beginnings of two exercises stand the questions of the first, its
+/// last one among them, and as a rule a Chinese heading; between two places in one passage
+/// neither does. Two exercises that share several numbers also differ in their answers. Only
+/// numbered blanks: reading passages set side by side have no question between their
+/// beginnings either. Gaps that lie among another exercise's and repeat none of them are its
+/// own, unless the text shows that other one to have ended before they begin; five gaps in a
+/// row are always those of one seven-choice passage.
+fn one_in_print(text: &str, a: &Exercise, b: &Exercise) -> bool {
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\d+").unwrap());
+    if a.kind != b.kind || !a.kind.as_str().is_some_and(|kind| GAPPED.contains(&kind)) {
+        return false;
+    }
+    let ends = |e: &Exercise| e.rows.keys().next().copied().zip(e.rows.keys().next_back().copied());
+    let (Some((a0, a1)), Some((b0, b1))) = (ends(a), ends(b)) else { return false };
+    let disjoint = !a.rows.keys().any(|n| b.rows.contains_key(n));
+    if one_of_five(a, b) {
+        return true;
+    }
+    let nested = disjoint && (a0 < b0 && b1 < a1 || b0 < a0 && a1 < b1);
+    let (Some(at), Some(bt)) = (printed_at(text, &a.title), printed_at(text, &b.title)) else { return nested };
+    let (first, last, between) = if at.start <= bt.start { (a, a1, text.get(at.end..bt.start)) } else { (b, b1, text.get(bt.end..at.start)) };
+    let between = between.unwrap_or_default();
+    let passed: BTreeSet<u32> = NUMBER.find_iter(between).filter_map(|m| m.as_str().parse().ok()).filter(|n| first.rows.contains_key(n)).collect();
+    if passed.contains(&last) {
+        return false;
+    }
+    let (shared, apart) = compared(&a.rows, &b.rows, 0);
+    (nested || (shared < 2 || apart * 2 <= shared) && passed.len() * 2 <= first.rows.len()) && between.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).count() <= 8
+}
+
+/// Of the questions both readings have an answer for, how many there are and how many of the
+/// answers differ; the numbers of `low` are `up` too small.
+fn compared(low: &BTreeMap<u32, Value>, high: &BTreeMap<u32, Value>, up: u32) -> (usize, usize) {
+    let answer = |item: &Value| item["student"].as_str().map(str::trim).unwrap_or_default().to_lowercase();
+    let both: Vec<_> = low
+        .iter()
+        .filter_map(|(n, item)| Some((answer(item), answer(high.get(&(n + up))?))))
+        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+        .collect();
+    (both.len(), both.iter().filter(|(a, b)| a != b).count())
+}
+
+/// The exercises of a page, those that are one in print put together. A column of answers in
+/// the margin carries no printed numbers, and the reader counts them from 1: they are the
+/// answers of the passage beside it, whose own numbering starts after a multiple of five.
+fn printed_once(mut exercises: Vec<Exercise>, text: &str) -> Vec<Exercise> {
+    let mut i = 0;
+    while i < exercises.len() {
+        let Some(j) = (i + 1..exercises.len()).find(|&j| one_in_print(text, &exercises[i], &exercises[j])) else {
+            i += 1;
+            continue;
+        };
+        let mut other = exercises.remove(j);
+        let at = |e: &Exercise| printed_at(text, &e.title);
+        let inner = other.rows.keys().next() < exercises[i].rows.keys().next();
+        // Columns recognised across each other put the halves in no order; the numbers do.
+        let mixed = |gap: Option<&str>| one_of_five(&exercises[i], &other) && gap.is_some_and(|g| g.contains(|c: char| c.is_ascii_digit()));
+        if match (at(&exercises[i]), at(&other)) {
+            (Some(a), Some(b)) if !mixed(text.get(a.end.min(b.end)..a.start.max(b.start))) => b.start < a.start,
+            _ => inner,
+        } {
+            std::mem::swap(&mut exercises[i].title, &mut other.title);
+        }
+        if inner {
+            std::mem::swap(&mut exercises[i].rows, &mut other.rows);
+        }
+        // `one` has the lower numbers now, `other` the higher ones.
+        let one = &mut exercises[i];
+        let (low, high) = (one.rows.keys().copied().collect::<Vec<_>>(), other.rows.keys().copied().collect::<Vec<_>>());
+        if let (Some(&1), Some(&top), Some(&from), Some(&to)) = (low.first(), low.last(), high.first(), high.last())
+            && one.kind.as_str().is_some_and(|kind| GAPPED.contains(&kind))
+            && low.len() >= 3
+            && top < from
+        {
+            let skipped = (from - 1) / 5 * 5;
+            let column = std::mem::take(&mut one.rows);
+            let (shared, apart) = compared(&column, &other.rows, skipped);
+            // More answers than the passage has questions, or others than it shows beside the
+            // same questions: which belongs to which is lost, and the page has no question 1
+            // for the record to list.
+            if skipped + top <= to.div_ceil(5) * 5 && apart * 2 <= shared {
+                one.rows = column
+                    .into_iter()
+                    .map(|(n, mut item)| {
+                        item["number"] = (n + skipped).to_string().into();
+                        (n + skipped, item)
+                    })
+                    .collect();
+            }
+        }
+        for (number, item) in other.rows {
+            absorb(&mut one.rows, number, item);
+        }
+        one.part = one.part.max(other.part);
+        one.parts.extend(other.parts);
+    }
+    exercises
+}
+/// The exercises of a page from the marks readings of its parts. A question on a cut is read
+/// in two parts: it is wrong if either reading says so, and right if one saw a tick.
+fn joined(parts: Vec<Vec<Value>>) -> Vec<Exercise> {
     let mut exercises: Vec<Exercise> = Vec::new();
     for (part, materials) in parts.into_iter().enumerate() {
         for material in materials {
@@ -298,21 +437,7 @@ fn joined(parts: Vec<Vec<Value>>) -> Vec<Exercise> {
             }
             for item in items(&material["items"]) {
                 let Some(number) = item["number"].as_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-                match slot.rows.get_mut(&number) {
-                    None => {
-                        slot.rows.insert(number, item.clone());
-                    }
-                    Some(old) => {
-                        let (mut keep, other) = if rank(item) > rank(old) { (item.clone(), old.clone()) } else { (old.clone(), item.clone()) };
-                        // What one part could not see of the answer, the other may have.
-                        for field in ["student", "correction", "hint"] {
-                            if keep[field].as_str().is_none_or(str::is_empty) {
-                                keep[field] = other[field].clone();
-                            }
-                        }
-                        *old = keep;
-                    }
-                }
+                absorb(&mut slot.rows, number, item.clone());
             }
         }
     }
@@ -455,7 +580,7 @@ fn read_page(ocr: &mut PageOcr, settings: &Settings, usage: &Usage, page: &Value
             (parts, readings) = (bands, again);
         }
     }
-    let mut exercises = joined(readings);
+    let mut exercises = printed_once(joined(readings), page["text"].as_str().unwrap_or_default());
     let mut whole = true;
     if exercises.iter().any(|e| e.kind.as_str().is_some_and(|kind| GAPPED.contains(&kind))) {
         // Without the blanks the marks still stand; the page is read again next time.
@@ -638,6 +763,83 @@ mod page_tests {
         let kept = place(vec![marks], vec![gap(r#"{"number":"18","before":"patience and care.","after":"Join a Reading Club"}"#), other]);
         assert_eq!(rows(&kept[0])[0], "18|错|E||patience and care.|Join a Reading Club");
         assert!(BLANKS.contains("不做题") && BLANKS.contains("只抄") && BLANKS.contains("不要猜") && !PAGE.contains("before"));
+    }
+
+    // Tickets 875 and 877: the lower part of a page named the passage by the middle of a
+    // sentence, the record listed one cloze as two exercises, and the planner gave the second
+    // one a task of its own: the student was told about the same blanks twice.
+    #[test]
+    fn fs_ticket_118_one_printed_passage_read_in_parts_is_one_exercise() {
+        let part = |rows: &str| page_materials(&format!(r#"{{"materials":[{rows}]}}"#)).unwrap();
+        let exercise = |kind: &str, title: &str, rows: &[(u32, &str, &str, &str)]| {
+            let rows: Vec<_> = rows.iter().map(|(n, first, red, last)| format!(r#"{{"number":"{n}","first":"{first}","red":"{red}","final":"{last}"}}"#)).collect();
+            format!(r#"{{"type":"{kind}","title":"{title}","items":[{}]}}"#, rows.join(","))
+        };
+        let page = |parts: Vec<Vec<Value>>, text: &str| record(printed_once(joined(parts), text));
+        let marks = |m: &Value| items(&m["items"]).iter().map(|i| format!("{}{}{}{}", i["number"].as_str().unwrap(), i["student"].as_str().unwrap(), i["mark"].as_str().unwrap(), i["correction"].as_str().unwrap())).collect::<Vec<_>>();
+
+        // The two parts read the number under the student's writing differently.
+        let gaps = "阅读下面短文，选出最佳选项。\nRainy days are not always dull. We often meet people who complain about every cloud, while others go outside. 36 Being ready matters.\nWhy is this hard? 37 Instead of waiting we may walk. 38\n39 When it pours we can read. 40 After all, rain stops.";
+        let upper = part(&exercise("七选五", "Rainy days are not always", &[(37, "E", "无", ""), (39, "C", "无", ""), (40, "G", "划掉", "A")]));
+        let lower = part(&exercise("七选五", "eople who complain about every", &[(36, "A", "改写", "D"), (37, "F", "改写", "G")]));
+        let one = page(vec![upper.clone(), lower.clone()], gaps);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0]["material"], "Rainy days are not always");
+        assert_eq!(marks(&one[0]), ["36A错D", "37F错G", "39C未批改", "40G错A"]);
+        // The beginning of the passage names it, whichever of the two is listed first.
+        let listed = part(&[exercise("七选五", "eople who complain about every", &[(36, "A", "改写", "D")]), exercise("七选五", "Rainy days are not always", &[(37, "", "无", ""), (39, "C", "无", "")])].join(","));
+        assert_eq!(page(vec![listed], gaps)[0]["material"], "Rainy days are not always");
+        // Without the page text nothing says that the two are one.
+        assert_eq!(page(vec![upper, lower], "").len(), 2);
+
+        // A column of answers in the margin has no numbers in print; counted from 1 they are
+        // the answers of the cloze beside it.
+        let cloze = "Like most quiet children, I loved the attic as a boy. Dark and dusty, it made me feel as if all the noise of the world had 41 at the door. 42 43 44 45";
+        let table = part(&exercise("完形填空", "Like most quiet children", &[(41, "", "无", ""), (42, "A", "勾", ""), (43, "B", "叉", ""), (44, "", "无", ""), (45, "A", "勾", "")]));
+        let column = part(&exercise("完形填空", "ark and dusty, it made me feel", &[(1, "C", "划掉", "B"), (2, "A", "无", ""), (3, "D", "无", ""), (4, "D", "斜线", "A"), (5, "A", "无", "")]));
+        let one = page(vec![table.clone(), column.clone()], cloze);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0]["material"], "Like most quiet children");
+        assert_eq!(marks(&one[0]), ["41C错B", "42A对", "43B错", "44D错A", "45A对"]);
+
+        // Read as more answers than the passage has questions, the column says nothing.
+        let long: Vec<_> = (1..=7).map(|n| (n, "C", "划掉", "B")).collect();
+        let one = page(vec![table.clone(), part(&exercise("完形填空", "ark and dusty, it made me feel", &long))], cloze);
+        assert_eq!((one.len(), marks(&one[0])), (1, vec!["41未批改".into(), "42A对".into(), "43B错".into(), "44未批改".into(), "45A对".into()]));
+
+        // So does one whose answers are not those beside the questions: the lower half of a column
+        // that began above the cut.
+        let lower = part(&exercise("完形填空", "ark and dusty, it made me feel", &[(1, "C", "划掉", "B"), (2, "D", "无", ""), (3, "A", "无", ""), (5, "C", "无", "")]));
+        assert_eq!(marks(&page(vec![table.clone(), lower], cloze)[0]), ["41未批改", "42A对", "43B错", "44未批改", "45A对"]);
+
+        // The gaps of one passage named by three of its paragraphs.
+        let three = part(&[exercise("七选五", "Perhaps the hardest piece of advice", &[(39, "B", "叉", "")]), exercise("七选五", "It is a familiar evening", &[(36, "A", "勾", ""), (37, "C", "叉", ""), (40, "D", "无", "")]),
+            exercise("七选五", "Why does this happen", &[(38, "E", "勾", "")])].join(","));
+        let one = page(vec![three.clone()], "");
+        assert_eq!(page(vec![three.clone()], "It is a familiar evening. 36 We wait. 37 Why does this happen so often? 38 Perhaps the hardest piece of advice is this. 39 So 40 we go."), one);
+        assert_eq!(page(vec![three], "Perhaps the hardest piece of advice is this. 39 It is a familiar evening. 36 We wait. 40 So 37 we go. Why does this happen so often? 38"), one);
+        // Blanks of a cloze among another's: one passage, unless the text shows that one ended.
+        let inner = part(&[exercise("完形填空", "It is a familiar evening", &[(41, "A", "勾", ""), (43, "B", "叉", "")]), exercise("完形填空", "Why does this happen so often", &[(42, "C", "勾", "")])].join(","));
+        assert_eq!(page(vec![inner.clone()], "It is a familiar evening. 41 We wait. Why does this happen so often? 42 So 43 we go.").len(), 1);
+        assert_eq!(page(vec![inner], "It is a familiar evening. 41 We wait. 43 So we go. Why does this happen so often? 42").len(), 2);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0]["material"].as_str().unwrap(), marks(&one[0])), ("It is a familiar evening", vec!["36A对".into(), "37C错".into(), "38E对".into(), "39B错".into(), "40D未批改".into()]));
+
+        // Two exercises in print stay two: the questions of the first, or a heading, stand
+        // between their beginnings.
+        let drills = |middle: &str| format!("My brother repairs old radios at home. {middle} The village market opens early on Sundays. 1 2 3");
+        let first = exercise("语法填空", "My brother repairs old radios", &[(1, "is", "勾", ""), (2, "an", "叉", ""), (3, "to go", "勾", "")]);
+        let second = exercise("语法填空", "The village market opens", &[(1, "was", "叉", ""), (2, "which", "勾", ""), (3, "made", "叉", "")]);
+        // The last one: two columns read across, where nothing of the first stands between, but
+        // the answers under the same numbers differ.
+        for middle in ["He 1 (be) busy. It is 2 hour away. I want 3 (go).", "请用括号内单词的适当形式填空，每空一词。", ""] {
+            assert_eq!(page(vec![part(&first), part(&second)], &drills(middle)).len(), 2, "{middle}");
+        }
+        // Reading passages whose numbers follow one another, and exercises of another type.
+        let reading = part(&[exercise("阅读理解", "My brother repairs old radios", &[(21, "A", "勾", ""), (22, "B", "叉", "")]), exercise("阅读理解", "The village market opens", &[(24, "A", "勾", ""), (25, "B", "叉", "")])].join(","));
+        assert_eq!(page(vec![reading.clone()], &drills("21. What does he do? 22. Why?")).len(), 2);
+        assert_eq!(page(vec![reading], &drills("")).len(), 2);
+        assert_eq!(page(vec![table, part(&exercise("语法填空", "ark and dusty, it made me feel", &[(1, "C", "划掉", "B")]))], cloze).len(), 2);
     }
 
     // Ticket 871: a reading page photographed sideways, the answers written at the ends of the

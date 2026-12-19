@@ -150,7 +150,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8770/api/pause -Body '{"paused":
 | `DEEPSEEK_API_KEY_MISSING` / `HTTP_401` / `HTTP_402` | `rust/src/completion.rs`、`service/probes.rs` | 工作台设置页检查 Key 与余额，保存后自动重试 |
 | `GROUP_NOT_FOUND` / `GROUP_CHANGED_*` | `rust/src/cursor/sidebar.rs`、`delivery.rs` | 核对企业微信窗口可见性与群名完全一致；有人切窗口时程序自动等待 |
 | `COMPOSER_DRAFT_PRESERVED` / `MESSAGE_STILL_IN_COMPOSER` | `rust/src/cursor/delivery.rs` | 查 `delivery_pending:{id}` 与原群回读记录，避免覆盖人工草稿 |
-| `搜题结果不可信` / `搜题服务不可用` | `rust/src/worker/search_native/`、`service/keeper.rs` | 查 `zyb-search-check.json`、`search-service.log` 及进程是否误带代理变量 |
+| `搜题结果不可信` / `搜题服务不可用` | `rust/src/worker/search_native/`、`service/keeper.rs` | 查 `zyb-search-check.json`、`search-service.log` 及进程是否误带代理变量；提示“上游要求登录”时是上游不再给匿名搜题结果，程序停一小时再试，不绕过，答疑按原图照常进行 |
 | `工作进程意外退出` / 心跳超时 | `rust/src/service/supervisor.rs` | 查 `autopilot.log` 退出前日志与 `events` 表 |
 | 主服务异常退出或自动接管 | `rust/src/service/standby.rs` | 查 `autopilot.log` 的 standby 记录、旧 PID、exit 和新工作台 PID，再核对心跳及发送账本 |
 | 工作台访问中断 | `rust/src/service/listener.rs` | 查 local listener failed/restored，区分工作台重绑和答疑进程退出 |

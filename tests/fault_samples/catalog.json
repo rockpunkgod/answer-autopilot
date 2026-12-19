@@ -5381,6 +5381,16 @@
       "historical_ref": "AA-200，2026-12-18 22:12 27S 3群三张竖长照片一小时没收进来，23:09 测试1群同样的照片也卡住；合成滚动画面，真实读屏帧只在本机重放、不入库"
     },
     {
+      "case_id": "FS-READ-165",
+      "domain": "reading",
+      "title": "两张照片都高过半屏，翻到中间时每张都只露出一部分，靠可见边缘和实测位移接上两屏，继续往上找读位",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::reader::history::tests::fs_read_165_tall_photos_cut_on_every_screen_do_not_stop_the_search",
+      "historical_ref": "AA-201，2026-12-19 14:11 测试1群两张 681 像素高的照片（聊天区 981 像素）之间有空屏，每次重读都报两屏未能连上；合成版面，真实读屏帧只在本机重放、不入库"
+    },
+    {
       "case_id": "FS-VISION-086",
       "domain": "vision_text",
       "title": "只有一行字的长条截图能和缓存里的原图对上，同样形状、别的文字的气泡不会被当成图片",
@@ -5439,6 +5449,35 @@
       "historical_ref": "AA-195，工单 871：阅读页转正后宽 3196 高 1424，左右切三段后一道题都没读出，只讲了另一篇；合成读图回复"
     },
     {
+      "case_id": "FS-TICKET-118",
+      "domain": "ticket",
+      "title": "同一篇完形或七选五被分段读成两篇时合成一篇，题旁从 1 数起的答案栏对回原题号；真正的两篇仍分开",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::grade::page_tests::fs_ticket_118_one_printed_passage_read_in_parts_is_one_exercise",
+      "historical_ref": "AA-202，工单 875、877：第二篇得到一个自动补的任务，同几个空讲了两遍；合成读图回复与合成题面"
+    },
+    {
+      "case_id": "FS-TICKET-119",
+      "domain": "ticket",
+      "title": "学生自己列了要问的题号时，卷面误读出的错题不再并进来；笼统问错题时照旧全部并入",
+      "reproducible_offline": true,
+      "suite": "regression_tickets",
+      "test_name": "fs_ticket_119_a_listed_question_is_not_joined_by_every_mark_on_the_page",
+      "historical_ref": "AA-202，工单 875：学生列了七个空，程序又加讲两个做对的空；合成工单"
+    },
+    {
+      "case_id": "FS-TICKET-120",
+      "domain": "ticket",
+      "title": "同一条回复里方法问答不重复讲由其他部分负责的题",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "answer_flow::execute::fs_ticket_120_a_method_answer_leaves_the_questions_to_their_own_part",
+      "historical_ref": "AA-203，工单 881：第 24 题在自己的部分讲完后，方法部分又讲了一遍；合成任务"
+    },
+    {
       "case_id": "FS-VISION-087",
       "domain": "vision_text",
       "title": "批改页沿长边切成互相重叠的几段，横拍的页左右切",
@@ -5446,6 +5485,16 @@
       "suite": "vision_lib",
       "test_name": "choice_visual::part_tests::fs_vision_087_a_page_is_cut_along_its_longer_side_into_overlapping_parts",
       "historical_ref": "AA-195，合成页面尺寸"
+    },
+    {
+      "case_id": "FS-INFRA-087",
+      "domain": "infrastructure",
+      "title": "搜题上游改为要求登录时按服务不可用处理，不把登录提示当题目，一小时内不再上传照片",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::search_native::trust::tests::fs_infra_087_a_login_notice_is_a_refusal_and_not_a_question",
+      "historical_ref": "AA-204，2026-12-19 12:11 起上游对多数题图只返回登录提示；合成回复"
     },
     {
       "case_id": "FS-INFRA-GAP-003",

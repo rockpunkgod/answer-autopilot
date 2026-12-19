@@ -435,6 +435,11 @@ pub fn bind_marked_tasks(
         .filter(|p| p["status"] == "GRADED")
         .filter_map(|p| Some((p["message_id"].as_i64()?, parts(&p["materials"]))))
         .collect();
+    let chosen: BTreeSet<_> = parts(&q["reading"]["explain"]).iter().filter_map(parse_number).collect();
+    let everything = matched(
+        "其他|其它|其余|剩下|别的|还有(?:哪些|什么)|都讲|都看|全部|所有|错题|错的|错了的|错哪|错在|[哪那][里儿些]错|[做答选]错|打叉|标红|红笔|圈出|尤其|特别|重点|主要",
+        &text,
+    );
     let mut out = tasks.to_vec();
     let mut seen = HashSet::new();
     let mut reviewed_titles: HashMap<usize, String> = HashMap::new();
@@ -546,7 +551,13 @@ pub fn bind_marked_tasks(
                 }
             } else if !matched("全部|整篇|所有", s(t, "targets")) {
                 let mut more = numbers(s(t, "targets"));
-                more.extend(wrong);
+                // A student who lists the questions has chosen them: the plan follows the list,
+                // and a mark misread on the page must not add one they got right (ticket 875).
+                let listed = reviewed.is_empty()
+                    && whole_batch.is_none()
+                    && !everything
+                    && more.intersection(&chosen).count() * 2 >= more.len().max(1);
+                more.extend(wrong.iter().filter(|n| !listed || chosen.contains(n)));
                 t["targets"] = json!(list(&more));
             }
         }
