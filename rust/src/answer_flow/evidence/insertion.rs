@@ -16,7 +16,7 @@ pub fn checked_gap_reasoning(sheet:&Value,items:&Value)->Value{
 }
 fn token_words(t:&str)->String{let value=rx(r"[（(][^()（）]*[\u4e00-\u9fff][^()（）]*[)）]").replace_all(t," ");words(r"[A-Za-z]+",&value).join(" ")}
 fn original_digest(p:&Value)->Option<String>{let digest=fingerprint(p)?;if list(&SHEETS).iter().any(|s|list(&s["photos"]).iter().any(|p|p==&digest)){return Some(digest)}
- let path=s(p,"image_path");let (w,h)=image::image_dimensions(path).ok()?;let sizes=[format!("{w}x{h}:"),format!("{h}x{w}:")];let known=list(&SHEETS).iter().flat_map(|s|s["pixels"].as_object().into_iter().flat_map(|o|o.iter()));if known.clone().any(|(_,v)|v.as_str().is_some_and(|v|sizes.iter().any(|s|v.starts_with(s)))){let bytes=std::fs::read(path).ok()?;
+ let path=s(p,"image_path");let (w,h)=image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()?;let sizes=[format!("{w}x{h}:"),format!("{h}x{w}:")];let known=list(&SHEETS).iter().flat_map(|s|s["pixels"].as_object().into_iter().flat_map(|o|o.iter()));if known.clone().any(|(_,v)|v.as_str().is_some_and(|v|sizes.iter().any(|s|v.starts_with(s)))){let bytes=std::fs::read(path).ok()?;
  #[cfg(feature="native-ocr")]let image=answer_vision::photos::decode(&bytes).ok()?;
  #[cfg(not(feature="native-ocr"))]let image={use image::{ImageDecoder,ImageReader};let mut decoder=ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_decoder().ok()?;let direction=decoder.orientation().ok()?;let mut frame=image::DynamicImage::from_decoder(decoder).ok()?;frame.apply_orientation(direction);frame.into_rgb8()};
  let signature=format!("{}x{}:{:x}",image.width(),image.height(),Sha256::digest(image.as_raw()));for(k,v)in known{if v.as_str()==Some(&signature){return Some(k.clone());}}}

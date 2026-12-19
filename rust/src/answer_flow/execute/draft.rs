@@ -403,7 +403,7 @@ pub(super) fn one<T: Transport>(
         if cleaned != body.trim() {
             body = cleaned;
             if body.is_empty() && unclear.is_none() {
-                body = "这道题我还不能确定答案。".into();
+                body = super::UNDECIDED.into();
             }
         }
     }

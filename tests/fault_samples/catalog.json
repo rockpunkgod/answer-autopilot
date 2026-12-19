@@ -4214,7 +4214,7 @@
     {
       "case_id": "FS-DELIVERY-048",
       "domain": "delivery",
-      "title": "补图后撤回未提交旧稿，保留未核实的草稿和原记录",
+      "title": "补图后撤回未提交旧稿，点发送前就中断的也能撤回；保留未核实的草稿和原记录",
       "reproducible_offline": true,
       "suite": "regression_delivery",
       "test_name": "fs_delivery_048_supplement_keeps_unverified_draft_and_releases_a_verified_old_draft",
@@ -4958,7 +4958,7 @@
     {
       "case_id": "FS-DELIVERY-065",
       "domain": "delivery",
-      "title": "点发送时窗口尺寸变了：没点中不算已发，自己的草稿能认出并清掉，草稿不见时先回读群，不卡住也不重复发",
+      "title": "点发送时窗口尺寸变了：没点中不算已发，自己的草稿能认出并清掉，草稿不见时先回读群；核对过程中被人发出、窗口报错或按钮发灰都不卡住也不重复发",
       "reproducible_offline": true,
       "suite": "regression_delivery",
       "test_name": "fs_delivery_065_a_resized_window_neither_blocks_nor_doubles_a_segment",
@@ -4967,7 +4967,7 @@
     {
       "case_id": "FS-DELIVERY-066",
       "domain": "delivery",
-      "title": "输入框里的草稿按读屏实际误差认定是不是自己打的，首尾被人加过字的不算",
+      "title": "输入框里的草稿按读屏实际误差认定是不是自己打的，中间或首尾被人加过字的不算；滚动后首行只露一半、末行拆成两框时仍认得出",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "lib",
@@ -5410,6 +5410,25 @@
       "historical_ref": "AA-201，2026-12-19 14:11 测试1群两张 681 像素高的照片（聊天区 981 像素）之间有空屏，每次重读都报两屏未能连上；合成版面，真实读屏帧只在本机重放、不入库"
     },
     {
+      "case_id": "FS-READ-166",
+      "domain": "reading",
+      "title": "只找到聊天缩略图的照片连找三次原图，带文字的小截图仍只找一次",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::photo_intake::tests::fs_read_166_the_original_behind_a_bare_tile_is_looked_for_three_times",
+      "historical_ref": "AA-206，2026-12-19 第 903 单第 3 张照片只找了一次原图；合成照片"
+    },
+    {
+      "case_id": "FS-VISION-089",
+      "domain": "vision_text",
+      "title": "同一应用的下一页先存下整图时，不当成本页还没到的原图",
+      "reproducible_offline": true,
+      "suite": "vision_lib",
+      "test_name": "cache::tests::fs_vision_089_the_next_page_is_not_taken_for_the_original_still_to_come",
+      "historical_ref": "AA-206 发布前审查发现；合成截图"
+    },
+    {
       "case_id": "FS-VISION-086",
       "domain": "vision_text",
       "title": "只有一行字的长条截图能和缓存里的原图对上，同样形状、别的文字的气泡不会被当成图片",
@@ -5497,6 +5516,66 @@
       "historical_ref": "AA-203，工单 881：第 24 题在自己的部分讲完后，方法部分又讲了一遍；合成任务"
     },
     {
+      "case_id": "FS-TICKET-121",
+      "domain": "ticket",
+      "title": "只取到缩略图的照片，提示词不归因于学生照片，不请重拍也不请补题目页；小截图上认出的短语照样保留",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "brain::conversation::tests::fs_ticket_121_a_bare_tile_is_not_the_students_unclear_photo",
+      "historical_ref": "AA-206，第 903 单讲解对学生说印刷字太小看不清；合成照片"
+    },
+    {
+      "case_id": "FS-TICKET-122",
+      "domain": "ticket",
+      "title": "讲解发完后才找到原图的照片由程序自动补讲：不重复建单，别人的页、退回过的文件、老师已接手的不补，按内容读文件",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::photo_intake::late::tests::fs_ticket_122_a_page_found_after_the_explanation_is_made_up_without_anyone",
+      "historical_ref": "AA-206，第 903 单 29、31 题因原图没认到而没讲；合成照片"
+    },
+    {
+      "case_id": "FS-TICKET-124",
+      "domain": "ticket",
+      "title": "自动补讲单知道原单和后来的工单已经讲过什么，原单的其他照片一并可看；学生这时另问的题单独成单",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "cursor::photo_intake::late::tests::fs_ticket_124_a_make_up_knows_what_was_explained_and_keeps_to_itself",
+      "historical_ref": "AA-206 发布前审查发现；合成工单"
+    },
+    {
+      "case_id": "FS-TICKET-125",
+      "domain": "ticket",
+      "title": "自动补讲只讲新找到的页上、原单没讲出来的题，规划把范围扩成整批时由程序收回",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::found::fs_ticket_125_a_make_up_for_a_found_page_leaves_out_what_was_explained",
+      "historical_ref": "AA-206，第 903 单库副本回放中三次有一次把四篇全部重讲；合成规划"
+    },
+    {
+      "case_id": "FS-TICKET-126",
+      "domain": "ticket",
+      "title": "作文和阅读混在一单，阅读页后来才找到时，自动补讲不再批一遍已批改的作文",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "worker::process::essays::tests::fs_ticket_126_a_make_up_does_not_take_up_the_essay_beside_it",
+      "historical_ref": "AA-206 发布前第二轮审查发现；合成工单"
+    },
+    {
+      "case_id": "FS-TICKET-123",
+      "domain": "ticket",
+      "title": "整单的题都没读出来时发一句话，不因正文为空反复付费重答；缩略图提醒一单一条",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "answer_flow::execute::fs_ticket_123_a_ticket_of_one_unread_page_gets_a_sentence_and_one_reminder",
+      "historical_ref": "AA-206 发布前审查发现；合成工单"
+    },
+    {
       "case_id": "FS-VISION-087",
       "domain": "vision_text",
       "title": "批改页沿长边切成互相重叠的几段，横拍的页左右切",
@@ -5504,6 +5583,15 @@
       "suite": "vision_lib",
       "test_name": "choice_visual::part_tests::fs_vision_087_a_page_is_cut_along_its_longer_side_into_overlapping_parts",
       "historical_ref": "AA-195，合成页面尺寸"
+    },
+    {
+      "case_id": "FS-VISION-088",
+      "domain": "vision_text",
+      "title": "字密的整页照片能从缓存的小图认到原图，同一原图存了两份也不算分不清；相近的两页仍不换",
+      "reproducible_offline": true,
+      "suite": "vision_lib",
+      "test_name": "cache::tests::fs_vision_088_a_dense_page_finds_its_original_behind_the_small_copy",
+      "historical_ref": "AA-206，第 903 单 2224×3264 的原图已在缓存却选了 197×290 的小图；合成页面"
     },
     {
       "case_id": "FS-INFRA-087",

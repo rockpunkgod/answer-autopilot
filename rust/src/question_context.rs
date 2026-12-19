@@ -147,8 +147,11 @@ pub fn before_photo_reviews(
     if makeup.is_object() && !new_input {
         history.clear();
     }
+    // The words of the ticket made up for were written before it was answered. What has been
+    // explained by now is what the make-up must not repeat.
     let cutoff = parts
         .iter()
+        .filter(|p| background.is_none() || p["question_id"].as_i64() == Some(id))
         .find(|p| p["role"] != "context" && !s(&p["seen_at"]).is_empty())
         .map(|p| s(&p["seen_at"]))
         .unwrap_or("");
@@ -184,9 +187,15 @@ pub fn before_photo_reviews(
             quoted_photos::verify_print(store, row, old, &mut parts)?;
         }
         let status = s(&old["status"]);
+        // The student asked while the program was making up for a page by itself: the answer
+        // must know what went out in between.
+        let made_up = store
+            .get(&format!("photo_sources:{qid}"))?
+            .is_some_and(|v| v["late_original"] == true);
         let partial = !matches!(status, "SENT" | "HUMAN")
             || linked.contains(&qid)
             || (status == "SENT"
+                && !made_up
                 && !stamp(&old["sent_at"])
                     .zip(cutoff_stamp)
                     .is_some_and(|(sent, limit)| sent <= limit));
@@ -225,6 +234,9 @@ pub fn before_photo_reviews(
     };
     if let Some(source) = background {
         result.plan["cache_photo_makeup"] = true.into();
+        if makeup["late_original"] == true {
+            result.plan["late_original"] = true.into();
+        }
         result.plan["source_question_ids"] = json!([source]);
     }
     if let Some(source) = marking_reply {

@@ -173,7 +173,10 @@ fn draft_end(
 /// a draft of ours is not asked to read back character for character. It has to end as `body`
 /// does, and begin as it does when all of it shows: words someone added there are not ours.
 fn typed_for(visible: &str, body: &str) -> bool {
-    use super::fingerprint::{similar, text_key};
+    use super::fingerprint::{sequence_ratio, text_key};
+    // Letter for letter: past 200 letters the usual ratio leaves out the common ones, and an
+    // English paragraph with one misread letter was taken for another text.
+    let similar = |a: &str, b: &str| sequence_ratio(a, b, false);
     let (seen, whole) = (text_key(visible), text_key(body));
     let (n, all) = (seen.chars().count(), whole.chars().count());
     let end = |s: &str, k: usize| s.chars().skip(s.chars().count().saturating_sub(k)).collect::<String>();
@@ -181,11 +184,32 @@ fn typed_for(visible: &str, body: &str) -> bool {
     if n < 12.min(all) || all == 0 || end(&seen, 6) != end(&whole, 6) {
         return false;
     }
+    // Longer than what was typed, it has words of someone else between ours: erasing as much as
+    // was typed would take theirs and leave the beginning of ours.
+    if n > all + 1 + all / 100 {
+        return false;
+    }
     if n * 100 >= all * 97 {
         begin(&seen, 6) == begin(&whole, 6) && similar(&seen, &whole) >= 0.97
     } else {
         n >= 40 && similar(&seen, &end(&whole, n)) >= 0.97
     }
+}
+
+/// Whether these rows are a draft of ours. Scrolled, the editor can cut its top line in half,
+/// which reads as garbage; that line then does not count. Whether it has scrolled is judged with
+/// the line there, so that words put in front of a whole draft are not taken for half a line.
+fn ours(rows: &[answer_vision::detector::Row], body: &str) -> bool {
+    use super::fingerprint::text_key;
+    let below = |cut: i32| {
+        rows.iter().filter(|r| r.0[1] > cut).map(|r| r.1.as_str()).collect::<Vec<_>>().join(" ")
+    };
+    let all = below(i32::MIN);
+    let letters = |text: &str| text_key(text).chars().count();
+    typed_for(&all, body)
+        || rows.iter().any(|r| r.0[1] <= 3)
+            && letters(&all) * 100 < letters(body) * 97
+            && typed_for(&below(3), body)
 }
 
 // Only use the last complete OCR line of the draft. The crop excludes
@@ -200,7 +224,8 @@ fn caret_after(area: Rect, rows: &[answer_vision::detector::Row]) -> Option<cont
         || right >= width
         || bottom <= top
         || bottom >= height
-        || rows.iter().any(|r| r.0[3] > bottom)
+        // Two boxes of one line can end a pixel apart.
+        || rows.iter().any(|r| r.0[3] > bottom + (bottom - top) / 2)
     {
         return None;
     }
@@ -269,6 +294,16 @@ fn fs_delivery_066_our_draft_is_recognised_as_the_screen_reads_it() {
     assert!(typed_for(body, body) && typed_for(&read, body));
     // One letter in ninety misread; the lines joined by spaces.
     assert!(typed_for(&body.replace("核对", "校对"), body));
+    // A paragraph of English, with the misread letter where little else is rare around it.
+    let essay = "The rain had stopped before the last bus came, and the two sisters stood at the gate and looked at the lane that led to their old school. Neither of them said a word at first. Then the older one laughed, took her hand and told her that the best days are the ones that nobody plans at all.";
+    for (at, _) in essay.match_indices("the ") {
+        let misread = format!("{}{}{}", &essay[..at], "tbe ", &essay[at + 4..]);
+        assert!(typed_for(&misread, essay), "{at}");
+    }
+    // A teacher put a remark into the middle of it.
+    let middle = essay.len() / 2;
+    let remark = format!("{} not C as I said {}", &essay[..middle], &essay[middle..]);
+    assert!(!typed_for(&remark, essay));
     // Scrolled: the editor shows only the end of a long segment.
     let long = format!("{}{body}", "前面还有很长的一段合成讲解，编辑框里放不下。".repeat(8));
     assert!(typed_for(body, &long));
@@ -278,6 +313,18 @@ fn fs_delivery_066_our_draft_is_recognised_as_the_screen_reads_it() {
         assert!(!typed_for(&other, body), "{other}");
     }
     assert!(typed_for("＠学生甲 收到", "＠学生甲 收到") && !typed_for("", ""));
+
+    // The line the editor cuts in half reads as garbage, and does not count. Words in front of a
+    // whole draft are not such a line.
+    let row = |top: i32, text: &str| ([10, top, 600, top + 18], text.to_owned(), 0.9);
+    let scrolled = [row(0, "一月上丿口十八丁丨丷土木亠厂冂几"), row(24, body)];
+    assert!(ours(&scrolled, &long) && !typed_for(&format!("{} {body}", scrolled[0].1), &long));
+    assert!(!ours(&[row(0, "老师补一句"), row(24, body)], body));
+    assert!(!ours(&[row(12, "一月上丿口十八丁丨丷土木亠厂冂几"), row(36, body)], &long));
+    // Two boxes of the last line that end two pixels apart: the caret goes behind the right one.
+    let area = Rect { left: 150, top: 700, right: 750, bottom: 800 };
+    let last = [([10, 30, 90, 52], "前半".to_owned(), 0.9), ([96, 30, 180, 50], "后半".to_owned(), 0.9)];
+    assert_eq!(caret_after(area, &last), Some((340., 740.)));
 }
 
 impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
@@ -379,7 +426,8 @@ impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
     }
     fn draft_present(&self) -> Option<bool> {
         let (_, rows) = self.draft_rows()?;
-        Some(rows.iter().any(|(_, text, _)| !text.trim().is_empty()))
+        // A lone mark is the cursor or the edge of a button, not a draft.
+        Some(rows.iter().any(|(_, text, _)| !super::fingerprint::text_key(text).is_empty()))
     }
     fn focus_draft_end(&mut self, body: &str) -> Result<bool> {
         let Some((area, rows)) = self.draft_rows() else { return Ok(false) };
@@ -390,13 +438,11 @@ impl<N: Navigation> super::delivery::WindowDelivery for DesktopDelivery<N> {
         Ok(true)
     }
     fn draft_is_ours(&self, body: &str) -> bool {
-        self.draft_rows().is_some_and(|(_, rows)| {
-            typed_for(&rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join(" "), body)
-        })
+        self.draft_rows().is_some_and(|(_, rows)| ours(&rows, body))
     }
     fn focus_own_draft_end(&mut self, body: &str) -> Result<bool> {
         let Some((area, rows)) = self.draft_rows() else { return Ok(false) };
-        if !typed_for(&rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join(" "), body) {
+        if !ours(&rows, body) {
             return Ok(false);
         }
         let Some(point) = caret_after(area, &rows) else { return Ok(false) };

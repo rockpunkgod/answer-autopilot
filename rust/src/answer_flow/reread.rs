@@ -41,6 +41,21 @@ pub fn items<T: Transport>(
     )
     .map_err(|e| e.to_string())
 }
+/// The questions to ask a clearer photo for, and the ones left open without a word. What another
+/// photo cuts off may be on a page of the task of which only the tile was found, and the print
+/// missing from an answer sheet on any such page of the ticket.
+pub(crate) fn resend(
+    unknown: Vec<String>,
+    hidden: &Value,
+    tile: bool,
+    lost: bool,
+) -> (Vec<String>, Vec<String>) {
+    unknown.into_iter().partition(|n| {
+        hidden[n].as_str().is_some_and(|why| {
+            !(tile && why.ends_with("没拍全") || lost && why == "只有答题卡")
+        })
+    })
+}
 pub fn unclear<T: Transport>(
     ctx: &Review,
     teacher: &mut Teacher<T>,
@@ -75,7 +90,7 @@ pub fn unclear<T: Transport>(
         return Ok((answer, None));
     }
     let selected = set(&t["images"]);
-    let pages = list(&q["image_catalog"])
+    let mut pages = list(&q["image_catalog"])
         .iter()
         .filter(|p| {
             selected.is_empty()
@@ -85,16 +100,25 @@ pub fn unclear<T: Transport>(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let mut paths = pages
-        .iter()
-        .map(|p| PathBuf::from(s(p, "image_path")))
-        .collect::<Vec<_>>();
-    if !selected.is_subset(
+    let listed = selected.is_subset(
         &pages
             .iter()
             .filter_map(|p| p["image_number"].as_i64())
             .collect(),
-    ) {
+    );
+    // What cannot be read on a tile may be perfectly clear on the student's photo: whether the
+    // print is hidden is judged on the other photos, and on tiles alone not at all.
+    let tile = pages.iter().any(crate::originals::only_tile);
+    let lost = tile || !crate::originals::lost_pages(q, std::slice::from_ref(t)).is_empty();
+    let tiles_only = pages.iter().all(crate::originals::no_original);
+    if !tiles_only {
+        pages.retain(|p| !crate::originals::no_original(p));
+    }
+    let mut paths = pages
+        .iter()
+        .map(|p| PathBuf::from(s(p, "image_path")))
+        .collect::<Vec<_>>();
+    if !listed {
         paths.push(PathBuf::new());
     }
     ctx.activity(&format!("看图复核第 {target} {unit}的{source}"))?;
@@ -127,6 +151,7 @@ pub fn unclear<T: Transport>(
         Ok((data, readings, hidden))
     };
     let (data, readings, hidden) = match read() {
+        Ok((data, readings, _)) if tiles_only => (data, readings, json!({})),
         Ok(v) => v,
         Err(e) => {
             ctx.event(
@@ -150,13 +175,14 @@ pub fn unclear<T: Transport>(
         let revised = teacher.answer(q, t, ctx.index, ctx.total)?;
         (answer, unknown) = segments::split_unclear(&revised);
     }
-    let (ask, rest): (Vec<_>, Vec<_>) = unknown.into_iter().partition(|n| hidden.get(n).is_some());
+    let (ask, rest) = resend(unknown, &hidden, tile, lost);
     if !rest.is_empty() {
         ctx.event(
             "WARN",
             &format!(
-                "识别缺口：第 {} {unit}仍待定，未确认照片遮挡或模糊，不向学生要清晰版",
-                rest.join("、")
+                "识别缺口：第 {} {unit}仍待定，{}，不向学生要清晰版",
+                rest.join("、"),
+                if lost { "有一张照片只取到缩略图" } else { "未确认照片遮挡或模糊" }
             ),
         )?;
     }

@@ -279,9 +279,29 @@ fn history_record(item: &Value) -> String {
 pub(crate) fn cache_makeup_note(q: &Value) -> Option<String> {
     let ctx = &q["context_plan"];
     if ctx["cache_photo_makeup"] != true { return None; }
-    let mut note = String::from("这是工作台补收的照片。按原单学生的请求，只讲本单新增照片的题。原单题图只作背景，不重复讲。");
+    let late = ctx["late_original"] == true;
+    let numbers = |own: bool| {
+        list(&q["image_catalog"])
+            .iter()
+            .filter(|p| (p["question_id"] == q["id"]) == own)
+            .map(|p| display(&p["image_number"]))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let mut note = if late {
+        let read = numbers(false);
+        let others = if read.is_empty() {
+            String::new()
+        } else {
+            format!("图片 {read} 是原单里当时就读到的，文章或题目跨页时拿来对照，上面已经讲过的题不讲。")
+        };
+        format!("图片 {} 是原单里的一张：当时只取到缩略图，上面的题没讲成，现在找到了原图。{others}只讲学生在原单里要求讲、原单没讲出来（原单汇总写待定或没有提到）、文章或题目至少有一部分在新找到的照片上的题。文章在新照片上、题目印在读到的页上的也要讲，images 把这两页都写上。原单或后来的工单讲过的题不重复讲，学生没问的题不讲。没有这样的题时，needs_answer 填 false。", numbers(true))
+    } else {
+        String::from("这是工作台补收的照片。按原单学生的请求，只讲本单新增照片的题。原单题图只作背景，不重复讲。")
+    };
     if let Some(old) = list(&q["history"]).iter().find(|h| h["id"] == ctx["photo_makeup_of"]) {
-        for p in list(&old["parts"]).iter().filter(|p| p["role"] == "student") {
+        // The pages of the earlier ticket are in the catalog of a make-up the program began.
+        for p in list(&old["parts"]).iter().filter(|p| p["role"] == "student" && !(late && p["kind"] == "image")) {
             let label = if p["kind"] == "image" { "原单照片识别文字" } else { "原单学生原话" };
             note.push_str(&format!("\n{label}：{}", first_chars(txt(&p["text"]), 4000)));
         }

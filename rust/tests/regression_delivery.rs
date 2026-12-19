@@ -39,6 +39,9 @@ struct MockWindow {
     misread: bool,
     /// How many clicks on "send" find the window resized.
     resizes: usize,
+    /// Readbacks so far, and the one right after which someone presses Enter on the draft.
+    readbacks: usize,
+    send_after_readback: Option<usize>,
 }
 
 impl MockWindow {
@@ -71,6 +74,8 @@ impl MockWindow {
             resized: false,
             misread: false,
             resizes: 0,
+            readbacks: 0,
+            send_after_readback: None,
         }
     }
 }
@@ -99,6 +104,10 @@ impl WindowDelivery for MockWindow {
                 .unwrap()
                 .put(&journal::pending_key(q), &next)
                 .unwrap();
+        }
+        self.readbacks += 1;
+        if self.send_after_readback == Some(self.readbacks) {
+            self.editor.clear();
         }
         Ok(self.recovered.pop_front().flatten())
     }
@@ -665,7 +674,8 @@ fn fs_delivery_048_supplement_keeps_unverified_draft_and_releases_a_verified_old
         }
         let before = ui.editor.clone();
         let result = delivery::send_due(store.connection_mut(), &mut ui, "测试", &cfg(), None);
-        if mode == "verified" {
+        // Stopped before the click, an attempt leaves no picture of its draft: the words tell.
+        if matches!(mode, "verified" | "no_original_digest") {
             result.unwrap();
             assert_eq!(ui.erasures, [before.len()]);
             assert!(ui.editor.is_empty());
@@ -913,6 +923,90 @@ fn fs_delivery_065_a_resized_window_neither_blocks_nor_doubles_a_segment() {
         (1, 0, ("SENT".into(), 1))
     );
 
+    // A click that missed, up to the second readback, which settles it as not sent.
+    let missed = || {
+        let (mut store, q) = seed();
+        let mut ui = MockWindow::new(2000.0);
+        ui.fail_on = Some("click_send");
+        send(&mut store, &mut ui).unwrap_err();
+        (ui.fail_on, ui.sent_clicks, ui.resized) = (None, 0, true);
+        ui.now += 5.0;
+        ui.recovered.extend([Some(false), Some(false)]);
+        send(&mut store, &mut ui).unwrap_err();
+        ui.now += 21.0;
+        (store, q, ui)
+    };
+    // Sent by hand while that readback was still at work on its picture of the group.
+    let (mut store, q, mut ui) = missed();
+    ui.before["confirmed_edge"] = "合成新边界".into();
+    ui.send_after_readback = Some(ui.readbacks + 1);
+    assert!(
+        send(&mut store, &mut ui)
+            .unwrap_err()
+            .contains("草稿已移出")
+    );
+    ui.now += 10.0;
+    ui.recovered.push_back(Some(true));
+    send(&mut store, &mut ui).unwrap();
+    assert_eq!(
+        (ui.typed.len(), ui.sent_clicks, recovered_status(&store, q)),
+        (1, 0, ("SENT".into(), 1))
+    );
+    // The window fails at that very moment: the record of the draft is still there.
+    let (mut store, q, mut ui) = missed();
+    let record = store.get(&journal::pending_key(q)).unwrap();
+    ui.views
+        .push_back(Err(Error::Navigation("合成窗口错误".into())));
+    assert!(
+        send(&mut store, &mut ui)
+            .unwrap_err()
+            .contains("合成窗口错误")
+    );
+    assert!(record.is_some() && store.get(&journal::pending_key(q)).unwrap() == record);
+    // With the button grey the draft is taken back, and never typed onto when it cannot be.
+    for erased in [true, false] {
+        let (mut store, _, mut ui) = missed();
+        ui.button_stuck = true;
+        ui.fail_on = (!erased).then_some("erase");
+        let said = send(&mut store, &mut ui).unwrap_err();
+        let expected = if erased {
+            "COMPOSER_DRAFT_CLEARED"
+        } else {
+            "COMPOSER_DRAFT_PRESERVED"
+        };
+        assert!(said.contains(expected), "{said}");
+        assert_eq!((ui.typed.len(), ui.sent_clicks), (1, 0));
+    }
+    // Nor onto a draft the screen does not recognise, at whichever step the button went grey.
+    for settled in [false, true] {
+        let (mut store, _, mut ui) = missed();
+        if settled {
+            // The attempt that gave up on it recorded what it looked like.
+            ui.unreadable_draft = true;
+            let said = send(&mut store, &mut ui).unwrap_err();
+            assert!(said.contains("COMPOSER_DRAFT_PRESERVED"), "{said}");
+        }
+        ui.unreadable_draft = true;
+        ui.button_stuck = true;
+        for _ in 0..4 {
+            ui.recovered.push_back(Some(false));
+            let said = send(&mut store, &mut ui).map_err(|e| e.to_string());
+            assert!(said.is_ok() || said.is_err_and(|e| !e.contains("NOT_READY")));
+            ui.now += 25.0;
+        }
+        assert_eq!((ui.typed.len(), ui.sent_clicks), (1, 0), "{settled}");
+        assert!(!ui.editor.is_empty());
+    }
+    // The student added something: the draft under the grey button goes as well.
+    let (mut store, q, mut ui) = missed();
+    ui.button_stuck = true;
+    store
+        .put(&format!("interrupt:{q}"), &json!({"at":2020.}))
+        .unwrap();
+    send(&mut store, &mut ui).unwrap();
+    assert!(ui.editor.is_empty());
+    assert_eq!(recovered_status(&store, q), ("COLLECTING".into(), 0));
+
     // The button went grey, so the editor passes for blank. Our text in it is taken back and
     // never typed onto; a stray mark the screen reads there does not hold the segment for good.
     for ours in [true, false] {
@@ -1118,40 +1212,64 @@ fn fs_delivery_063_unready_send_button_takes_back_its_own_draft() {
         }
     }
 
-    // A draft typed by an earlier attempt is never erased this way, and a grey
-    // button with text still in the editor is not taken for an empty editor.
-    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    // A draft typed by an earlier attempt waits for the button as long, and then goes too, if
+    // it is ours. A grey button with text in the editor is not taken for an empty editor.
     let group = "合成练习群";
-    let q = seed_answered(&store, group, "学生甲", "ANSWERED", "SENT", &body);
-    let mut ui = MockWindow::new(2000.0);
-    let blank = Composer {
-        blank: true,
-        enabled: false,
+    let typed_before = || {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let q = seed_answered(&store, group, "学生甲", "ANSWERED", "SENT", &body);
+        let mut ui = MockWindow::new(2000.0);
+        let blank = Composer {
+            blank: true,
+            enabled: false,
+        };
+        ui.views.extend([
+            Ok(blank),
+            Ok(blank),
+            Err(Error::Navigation("打字后窗口关闭".into())),
+        ]);
+        delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap_err();
+        assert_eq!(
+            store.get(&journal::pending_key(q)).unwrap().unwrap()["composer_posted"],
+            true
+        );
+        ui.now += 5.0;
+        ui.button_stuck = true;
+        (store, q, ui)
     };
-    ui.views.extend([
-        Ok(blank),
-        Ok(blank),
-        Err(Error::Navigation("打字后窗口关闭".into())),
-    ]);
-    delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None).unwrap_err();
-    assert_eq!(
-        store.get(&journal::pending_key(q)).unwrap().unwrap()["composer_posted"],
-        true
-    );
-    ui.now += 5.0;
-    ui.button_stuck = true;
-    ui.recovered.extend([Some(false), Some(false)]);
-    for _ in 0..2 {
-        let err = delivery::send_due(store.connection_mut(), &mut ui, group, &cfg(), None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("COMPOSER_SEND_NOT_READY：已记录输入"), "{err}");
+    let again = |store: &mut Store, ui: &mut MockWindow| {
         ui.now += 30.0;
+        delivery::send_due(store.connection_mut(), ui, group, &cfg(), None)
+            .map_err(|e| e.to_string())
+    };
+    let (mut store, q, mut ui) = typed_before();
+    ui.recovered
+        .extend([Some(false), Some(false), Some(false), Some(true)]);
+    let said = again(&mut store, &mut ui).unwrap_err();
+    assert!(said.contains("COMPOSER_DRAFT_CLEARED"), "{said}");
+    assert_eq!((ui.typed.len(), ui.erasures.len()), (1, 1));
+    ui.button_stuck = false;
+    again(&mut store, &mut ui).unwrap_err();
+    again(&mut store, &mut ui).unwrap();
+    assert_eq!(
+        (ui.typed.len(), ui.sent_clicks, recovered_status(&store, q)),
+        (2, 1, ("SENT".into(), 1))
+    );
+    // Not recognised as ours, it stays, with a note for a teacher, who may well send it.
+    let (mut store, q, mut ui) = typed_before();
+    ui.unreadable_draft = true;
+    ui.recovered.extend([Some(false), Some(false), Some(true)]);
+    for _ in 0..2 {
+        let said = again(&mut store, &mut ui).unwrap_err();
+        assert!(said.contains("COMPOSER_DRAFT_PRESERVED"), "{said}");
     }
+    ui.editor.clear();
+    again(&mut store, &mut ui).unwrap();
     assert!(ui.erasures.is_empty());
-    assert_eq!(ui.typed.len(), 1);
-    assert_eq!(ui.sent_clicks, 0);
-    assert_eq!(taken_back(&store, q), 0);
+    assert_eq!(
+        (ui.typed.len(), ui.sent_clicks, recovered_status(&store, q)),
+        (1, 0, ("SENT".into(), 1))
+    );
 }
 
 #[test]

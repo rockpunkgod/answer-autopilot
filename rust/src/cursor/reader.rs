@@ -468,6 +468,13 @@ impl Reader {
         let thumbs = st.home.join("thumbs");
         std::fs::create_dir_all(&thumbs).map_err(|e| Error::Input(e.to_string()))?;
         photo_intake::fetch_originals(db, d, nav, g, &st.home, &thumbs)?;
+        photo_intake::late::after_reading(
+            db,
+            st,
+            g,
+            &thumbs,
+            &mut photo_intake::LocalPhotos { nav, desktop: d },
+        )?;
         cancelled(stop)?;
         records::intake::open_records(db, d, nav, g, &st.home, &thumbs, stop)?;
         if !scrolled {

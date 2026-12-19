@@ -74,8 +74,11 @@ pub fn attach(
     let open = if let Some(id) = adjacent {
         Some((id, String::from("COLLECTING")))
     } else {
+        // A page the program makes up for by itself is not what the student is writing about.
         tx.prepare_cached(
-            "SELECT id,status FROM questions q WHERE group_name=?1 AND student=?2 AND (
+            "SELECT id,status FROM questions q WHERE group_name=?1 AND student=?2
+           AND NOT EXISTS (SELECT 1 FROM kv WHERE key='photo_sources:'||q.id AND json_valid(value)
+             AND json_extract(value,'$.late_original')=1) AND (
            status IN ('COLLECTING','READY','CLASSIFYING','NEEDS_CONTEXT','CLASSIFIED','ANSWERING','ANSWERED')
            OR (status='IGNORED' AND reason=?3 AND updated_at BETWEEN ?4 AND ?5 AND
              NOT EXISTS (SELECT 1 FROM questions later WHERE later.group_name=?1 AND later.student=?2 AND later.id>q.id)))
@@ -144,7 +147,9 @@ pub fn attach(
     }
     if !(msg.kind == "text" && bare_ack(msg.text)) {
         let sending = tx.prepare_cached(
-            "SELECT id FROM questions WHERE group_name=? AND student=? AND status='SENDING' ORDER BY id DESC LIMIT 1",
+            "SELECT id FROM questions q WHERE group_name=? AND student=? AND status='SENDING'
+             AND NOT EXISTS (SELECT 1 FROM kv WHERE key='photo_sources:'||q.id AND json_valid(value)
+               AND json_extract(value,'$.late_original')=1) ORDER BY id DESC LIMIT 1",
         )?
         .query_row(params![group, student], |r| r.get::<_, i64>(0))
         .optional()?;

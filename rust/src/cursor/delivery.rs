@@ -259,7 +259,7 @@ fn recorded_evidence(
                 row,
             )?;
             // Left in the editor, it would hold up every paragraph after it.
-            if ui.inspect(group, true).is_ok_and(|state| !state.blank) {
+            if ui.inspect(group, true).is_ok_and(|state| !state.blank) || ui.draft_is_ours(body) {
                 let _ = clear_own_draft(db, ui, group, q, body);
             }
             queue::yielded(db, group, 0.0, ui.now())?;
@@ -332,7 +332,9 @@ fn submit(
         reuse = Some(expected.to_owned());
     }
     if !*posted {
-        if !state.blank {
+        // A grey button makes the editor look blank. Where this ticket left a draft, whatever can
+        // be read there is taken for it, or for words of someone else: nothing is typed behind it.
+        if !state.blank || held || left && ui.draft_present() == Some(true) {
             return Err(nav(
                 "COMPOSER_DRAFT_PRESERVED：输入框已有草稿或未找到发送按钮",
             ));
@@ -360,6 +362,16 @@ fn submit(
                     return Err(nav(
                         "COMPOSER_SEND_NOT_READY：发送按钮迟迟不可用，已删掉刚输入的这段，核对群里没有后重新输入",
                     ));
+                }
+                // The draft of an earlier attempt would wait for this button without end. The
+                // record keeps saying typed, so the group is read before it is typed again.
+                if !typed_now {
+                    if clear_own_draft(db, ui, group, q, body)? {
+                        return Err(nav("COMPOSER_DRAFT_CLEARED：发送按钮迟迟不可用，已清掉上次的草稿，核对群里没有后重新输入"));
+                    }
+                    if ui.draft_present() == Some(true) {
+                        return Err(nav("COMPOSER_DRAFT_PRESERVED：发送按钮迟迟不可用，输入框里的草稿不能确认是自己的"));
+                    }
                 }
                 return Err(nav("COMPOSER_SEND_NOT_READY：已记录输入，等待发送按钮可用"));
             }
@@ -551,23 +563,23 @@ fn withdraw_interrupted_draft<W: WindowDelivery>(
         let body = s(pending, "text");
         let clear = |ui: &mut W| -> Result<bool> {
             let state = ui.inspect(group, true)?;
-            if state.blank {
+            // A grey button looks like an empty editor; text in it is not gone.
+            if state.blank && ui.draft_present() != Some(true) {
                 return Ok(true);
             }
-            let Some(digest) = ui.draft_digest().filter(|s| !s.is_empty()) else {
-                return Ok(false);
-            };
-            if !state.enabled || typed.is_none() || ui.paused() {
+            let digest = ui.draft_digest().filter(|s| !s.is_empty());
+            if !state.blank && digest.is_none() || ui.paused() {
                 return Ok(false);
             }
-            // Unchanged to the pixel, or ours as far as the screen reads (see `submit`).
-            let verified = if typed == Some(digest.as_str()) && ui.focus_draft_end(body)? {
-                ui.inspect(group, false)?.enabled && ui.draft_digest() == Some(digest)
-            } else {
+            // Unchanged to the pixel, or ours as far as the screen reads (see `submit`). An
+            // attempt stopped before the click left no picture to compare with.
+            let verified = if digest.is_some() && typed == digest.as_deref() && ui.focus_draft_end(body)? {
+                ui.inspect(group, false)?.enabled && ui.draft_digest() == digest
+            } else if ui.draft_is_ours(body) && ui.focus_own_draft_end(body)? {
+                ui.inspect(group, false)?;
                 ui.draft_is_ours(body)
-                    && ui.focus_own_draft_end(body)?
-                    && ui.inspect(group, false)?.enabled
-                    && ui.draft_is_ours(body)
+            } else {
+                false
             };
             if !verified
                 || kv(db, &journal::pending_key(q))?.as_ref() != Some(pending)
@@ -584,7 +596,7 @@ fn withdraw_interrupted_draft<W: WindowDelivery>(
                 return Ok(false);
             }
             ui.erase_typed(units)?;
-            Ok(ui.inspect(group, false)?.blank)
+            Ok(ui.inspect(group, false)?.blank && ui.draft_present() != Some(true))
         };
         if !matches!(clear(ui), Ok(true)) {
             let warn = format!("composer_draft_warned:{q}");
@@ -812,6 +824,7 @@ pub fn send_due(
         && pending["phase"] == "prepared"
         && !posted
         && pending["retry_draft"].as_str().is_some_and(|s| !s.is_empty());
+    let mut in_editor = false;
     if posted || left {
         found = ui.recover(group, &body, &pending["before"])?;
         if found != Some(true)
@@ -831,6 +844,14 @@ pub fn send_due(
             }
         }
     } else if !pending.is_null() && pending["phase"] != "prepared" {
+        // The editor before the group: a draft seen here and sent by hand a moment later is
+        // either read back below or missed by `submit`, and never typed a second time. Nothing
+        // on the window is asked for between settling the record and writing the next one, so
+        // an error cannot lose what is known of the draft.
+        if pending["composer_posted"] == true {
+            let state = ui.inspect(group, true)?;
+            in_editor = !state.blank || ui.draft_is_ours(&body);
+        }
         let legacy = answer && pending["legacy"] == true;
         // A legacy boundary precedes all paragraphs. A repeated paragraph
         // cannot be distinguished from an earlier one by that boundary.
@@ -857,10 +878,7 @@ pub fn send_due(
         && if left {
             expected.is_some()
         } else {
-            !posted
-                && expected.is_none()
-                && pending["composer_posted"] == true
-                && ui.inspect(group, true).is_ok_and(|state| !state.blank)
+            !posted && expected.is_none() && in_editor
         };
     let clicked = found != Some(true);
     if clicked {

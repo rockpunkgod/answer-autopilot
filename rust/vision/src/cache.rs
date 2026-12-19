@@ -87,6 +87,17 @@ fn family(path: &Path) -> String {
         .into()
 }
 
+/// The same picture saved twice: the photo a student sent to two groups, say.
+fn same_file(a: &Match, b: &Match) -> bool {
+    a.size == b.size && a.edge == b.edge && distance(&a.sample.fine, &b.sample.fine) <= FINE_MARGIN
+}
+
+/// The full-size photo behind a small copy that matched best. The chat draws a densely printed
+/// page in a way that can differ from both by more than they differ from each other: 0.19 from
+/// the small copy and 0.23 from the original, which were 0.11 apart, while every other photo
+/// stood beyond 0.65 (ticket 903: the page was answered from 197 by 290 pixels and the student
+/// was told that the print was too small). There the small copy speaks for the tile, and the
+/// original has to be its picture beyond doubt.
 fn sharper(
     target: &[f32],
     thumb: &RgbImage,
@@ -98,11 +109,38 @@ fn sharper(
         return None;
     }
     let preview = &best.sample.fine;
-    if distance(target, preview) > 0.16 {
+    let shown = distance(target, preview);
+    if shown > 0.30 {
         return None;
     }
+    // Files saved together come first. An original opened later, by a teacher or on the program's
+    // own later look, has only the small copy to vouch for it.
+    let (found, any) = larger(target, thumb, best, matches, nearest, shown > 0.16, false);
+    if any {
+        return found;
+    }
+    larger(target, thumb, best, matches, nearest, true, true).0
+}
+
+/// The one full-size photo that `best` is the small copy of, and whether any came near. With
+/// `by_copy` the candidates are compared with the small copy alone, and more strictly; `later`
+/// also takes files saved more than five minutes apart from it.
+fn larger(
+    target: &[f32],
+    thumb: &RgbImage,
+    best: &Match,
+    matches: &[Match],
+    nearest: f64,
+    by_copy: bool,
+    later: bool,
+) -> (Option<Match>, bool) {
+    let preview = &best.sample.fine;
     let ratio = aspect(thumb);
     let already_larger = best.edge > thumb.width().max(thumb.height());
+    let others: Vec<_> = matches
+        .iter()
+        .filter(|m| distance(preview, &m.sample.fine) > FINE_MARGIN)
+        .collect();
     let mut families: Vec<(String, f32, &Match)> = Vec::new();
     for candidate in matches {
         if candidate.edge < SMALL_EDGE
@@ -111,31 +149,49 @@ fn sharper(
         {
             continue;
         }
-        let dt = candidate
+        let apart = candidate
             .stamp
             .duration_since(best.stamp)
-            .or_else(|_| best.stamp.duration_since(candidate.stamp))
-            .ok()?;
-        if dt.as_secs_f64() > 300.0 {
+            .unwrap_or_else(|e| e.duration());
+        // An earlier file is another state of the page: before the student circled a question on
+        // it, or with someone else's answers.
+        if apart.as_secs_f64() > 300.0 && !(later && candidate.stamp > best.stamp) {
             continue;
         }
         if (candidate.sample.ratio - ratio).abs() > 0.02 * ratio {
             continue;
         }
         let fine = &candidate.sample.fine;
-        let err = distance(fine, target).max(distance(fine, preview));
+        let copied = distance(fine, preview);
+        let err = if by_copy {
+            copied
+        } else {
+            copied.max(distance(fine, target))
+        };
         // Coarse neighbors can be different pages of the same app. Before
         // upgrading one, require the fine agreement already used for previews.
-        let limit = if already_larger && candidate.distance <= nearest + 0.12 {
+        let limit = if !by_copy && already_larger && candidate.distance <= nearest + 0.12 {
             0.16
         } else {
             0.30
         };
-        if err > limit {
+        // The next page of the same app may be saved in full before this one is. Its own small
+        // copy, of the same size as this one, is closer to it. WeCom also keeps copies of a
+        // photo at 600 or 800 pixels, which are closer to their original than the smallest.
+        let anothers = || {
+            others.iter().any(|m| {
+                m.edge.abs_diff(best.edge) <= 2
+                    && distance(fine, &m.sample.fine) + FINE_MARGIN < copied
+            })
+        };
+        if err > limit || anothers() {
             continue;
         }
         let name = family(&candidate.path);
-        if let Some(slot) = families.iter_mut().find(|(n, _, _)| n == &name) {
+        if let Some(slot) = families
+            .iter_mut()
+            .find(|(n, _, m)| n == &name || same_file(m, candidate))
+        {
             if (candidate.edge, candidate.size) > (slot.2.edge, slot.2.size)
                 || ((candidate.edge, candidate.size) == (slot.2.edge, slot.2.size) && err < slot.1)
             {
@@ -146,10 +202,23 @@ fn sharper(
         }
     }
     families.sort_by(|a, b| a.1.total_cmp(&b.1));
-    if families.len() > 1 && (f64::from(families[1].1) - f64::from(families[0].1)) < 0.04 {
-        return None;
+    let any = !families.is_empty();
+    let margin = if by_copy { 0.10 } else { 0.04 };
+    if families.len() > 1 && (f64::from(families[1].1) - f64::from(families[0].1)) < margin {
+        return (None, any);
     }
-    families.first().map(|(_, _, m)| (*m).clone())
+    // Another picture that looks like the tile leaves open whether `best` is its copy at all.
+    if by_copy
+        && (families
+            .first()
+            .is_some_and(|f| f.1 > 0.14 || distance(&f.2.sample.fine, target) > 0.30)
+            || others.iter().any(|m| {
+                distance(target, &m.sample.fine) <= 0.40 && distance(preview, &m.sample.fine) > 0.14
+            }))
+    {
+        return (None, any);
+    }
+    (families.first().map(|(_, _, m)| (*m).clone()), any)
 }
 
 #[derive(Default)]
@@ -504,6 +573,177 @@ mod tests {
             }
         }
         assert!(!matcher.matches_cached_photo(&wrong, root.path(), now, 72));
+    }
+
+    /// Ticket 903, 2026-12-19: the chat's tile of a densely printed page was 0.19 from the small
+    /// copy in the cache and 0.23 from the original. The original was there, twice, and the
+    /// small copy was kept.
+    #[test]
+    fn fs_vision_088_a_dense_page_finds_its_original_behind_the_small_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let dir = root
+            .path()
+            .join("test/Cache/Image")
+            .join(now.format("%Y-%m").to_string());
+        fs::create_dir_all(&dir).unwrap();
+        // A page of small print: paragraphs of uneven lines, words of uneven width.
+        let page = |seed: u32| {
+            RgbImage::from_fn(1112, 1632, |x, y| {
+                let row = y / 16;
+                let word = (x + row * 37 + seed * 211) / 41;
+                let key = (word * 2_654_435 + row * 374_761 + seed * 668_265).wrapping_mul(2_246_822_519);
+                let ink = y % 16 < 9 && x > 60 && x < 1050 - (key >> 24) % 60 && (row + seed * 5) % (9 + seed % 3) != 0 && key % 7 != 0 && x % 5 < 3;
+                Rgb(if ink { [60; 3] } else { [215; 3] })
+            })
+        };
+        let original = page(1);
+        let uneven = |image: &RgbImage, strength: f32, (a, b, of): (u32, u32, u32)| {
+            RgbImage::from_fn(image.width(), image.height(), |x, y| {
+                let k = 1.0 - strength * ((x / 4 * a + y / 4 * b) % of) as f32 / of as f32;
+                Rgb(image.get_pixel(x, y).0.map(|v| (f32::from(v) * k) as u8))
+            })
+        };
+        // The small copy is not quite the original, and the chat draws that copy 301 high.
+        let plain = thumbnail(&original, 290);
+        let small = (1..40)
+            .map(|k| uneven(&plain, k as f32 / 100.0, (5, 3, 7)))
+            .find(|s| distance(&signature(s, (80, 80)), &signature(&original, (80, 80))) > 0.10)
+            .unwrap();
+        let drawn = image::imageops::resize(&small, small.width() * 301 / small.height(), 301, image::imageops::FilterType::Triangle);
+        let shown = |strength: f32| uneven(&drawn, strength, (7, 13, 5));
+        let fine = |a: &RgbImage, b: &RgbImage| distance(&signature(a, (80, 80)), &signature(b, (80, 80)));
+        let tile = (1..40).map(|k| shown(k as f32 / 100.0)).find(|t| fine(t, &small) > 0.17).unwrap();
+        let (to_small, to_original, between) = (fine(&tile, &small), fine(&tile, &original), fine(&small, &original));
+        // Far enough behind the small copy not to be taken without it.
+        assert!(to_small < 0.30 && to_original < 0.30 && to_original > to_small + FINE_MARGIN && between <= 0.14, "{to_small} {to_original} {between}");
+
+        let find = || OriginalMatcher::default().find_original(&tile, root.path(), now, 72);
+        let copy = dir.join("copy.png");
+        small.save(&copy).unwrap();
+        // Another page of the batch, and nothing else: the small copy is all there is.
+        page(2).save(dir.join("next.png")).unwrap();
+        assert_eq!(find(), Some(copy.clone()));
+        // Its original, received in two groups under two names.
+        let names = [dir.join("first.png"), dir.join("second.png")];
+        for name in &names {
+            original.save(name).unwrap();
+        }
+        assert!(find().is_some_and(|p| names.contains(&p)));
+        // A page that resembles the small copy almost as well leaves it open which one it is.
+        for name in &names {
+            fs::remove_file(name).unwrap();
+        }
+        let retouched = |from: u32| {
+            let mut other = original.clone();
+            for (_, y, p) in other.enumerate_pixels_mut() {
+                if y >= from && y < from + 20 {
+                    *p = Rgb([215; 3]);
+                }
+            }
+            other
+        };
+        let (one, two) = (retouched(300), retouched(900));
+        assert!(fine(&one, &small) < 0.14 && fine(&two, &small) < 0.14 && fine(&one, &two) > FINE_MARGIN, "{} {} {}", fine(&one, &small), fine(&two, &small), fine(&one, &two));
+        one.save(&names[0]).unwrap();
+        two.save(&names[1]).unwrap();
+        assert_eq!(find(), Some(copy.clone()));
+
+        // So does one further off, unless it is further off than another page could be.
+        let error = |page: &RgbImage| fine(page, &small);
+        let washed = |rows: u32| {
+            let mut other = original.clone();
+            for (_, y, p) in other.enumerate_pixels_mut() {
+                if y >= 1600 - rows {
+                    *p = Rgb([215; 3]);
+                }
+            }
+            other
+        };
+        let off = |low: f32, high: f32| {
+            (1..75).map(|k| washed(k * 10)).find(|p| (low..high).contains(&error(p)) && fine(p, &tile) < 0.30)
+        };
+        for name in &names {
+            fs::remove_file(name).unwrap();
+        }
+        let (near, far) = (off(error(&one) + 0.05, error(&one) + 0.09), off(0.15, 0.29));
+        one.save(&names[0]).unwrap();
+        near.expect("a page 0.05 to 0.09 further off").save(&names[1]).unwrap();
+        assert_eq!(find(), Some(copy.clone()));
+        fs::remove_file(&names[0]).unwrap();
+        far.expect("a page 0.15 to 0.29 off").save(&names[1]).unwrap();
+        assert_eq!(find(), Some(copy.clone()));
+        fs::remove_file(&names[1]).unwrap();
+
+        // Opened by someone an hour later, the original is found all the same.
+        let age = |path: &Path, minutes: u64| {
+            let at = SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
+            fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+        };
+        age(&copy, 60);
+        original.save(&names[0]).unwrap();
+        assert_eq!(find(), Some(names[0].clone()));
+        // Also with the copy WeCom keeps at 800 pixels, which is nearer to it than the small one.
+        let middle = dir.join("middle.png");
+        thumbnail(&original, 800).save(&middle).unwrap();
+        assert!(fine(&thumbnail(&original, 800), &original) + FINE_MARGIN < between);
+        assert_eq!(find(), Some(names[0].clone()));
+        fs::remove_file(&middle).unwrap();
+        // A file as much older than the small copy is the page in an earlier state.
+        age(&names[0], 120);
+        assert_eq!(find(), Some(copy.clone()));
+        // A few seconds older is the usual order of saving.
+        fs::File::options().write(true).open(&names[0]).unwrap()
+            .set_modified(fs::metadata(&copy).unwrap().modified().unwrap() - std::time::Duration::from_secs(9)).unwrap();
+        assert_eq!(find(), Some(names[0].clone()));
+        age(&names[0], 0);
+        // Unless another picture looks like the tile: then whose copy this is stays open.
+        let like = (1..60)
+            .map(|k| uneven(&drawn, k as f32 / 100.0, (3, 11, 5)))
+            .find(|p| fine(p, &tile) > 0.30 && fine(p, &small) > 0.14)
+            .unwrap();
+        assert!(fine(&like, &tile) <= 0.40, "{}", fine(&like, &tile));
+        let lookalike = dir.join("like.png");
+        like.save(&lookalike).unwrap();
+        assert_eq!(find(), Some(copy.clone()));
+        age(&copy, 0);
+        assert_eq!(find(), Some(copy));
+    }
+
+    /// Two screenshots of the same app: the next one can be there in full before this one is.
+    #[test]
+    fn fs_vision_089_the_next_page_is_not_taken_for_the_original_still_to_come() {
+        let root = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let dir = root
+            .path()
+            .join("test/Cache/Image")
+            .join(now.format("%Y-%m").to_string());
+        fs::create_dir_all(&dir).unwrap();
+        // The same frame and headings, other words in the middle.
+        let page = |seed: u32| {
+            RgbImage::from_fn(1112, 1632, |x, y| {
+                let row = y / 24;
+                let changed = if (20..34).contains(&row) { seed } else { 0 };
+                let key = ((x / 37) * 2_654_435 + row * 374_761 + changed * 668_265).wrapping_mul(2_246_822_519);
+                let ink = y % 24 < 13 && x > 70 && x < 1040 && key % 5 != 0 && x % 6 < 3;
+                Rgb(if ink { [40; 3] } else { [235; 3] })
+            })
+        };
+        let fine = |a: &RgbImage, b: &RgbImage| distance(&signature(a, (80, 80)), &signature(b, (80, 80)));
+        let (one, two) = (page(1), page(2));
+        let (small, next) = (thumbnail(&one, 290), thumbnail(&two, 290));
+        let tile = thumbnail(&one, 301);
+        // Nearer than any limit for an original, and yet another page.
+        let off = fine(&two, &small);
+        assert!(off < 0.30 && off > fine(&two, &next) + FINE_MARGIN && fine(&two, &tile) > fine(&small, &tile) + FINE_MARGIN, "{off}");
+        small.save(dir.join("one.png")).unwrap();
+        next.save(dir.join("two.png")).unwrap();
+        two.save(dir.join("two_full.png")).unwrap();
+        let find = || OriginalMatcher::default().find_original(&tile, root.path(), now, 72);
+        assert_eq!(find(), Some(dir.join("one.png")));
+        one.save(dir.join("one_full.png")).unwrap();
+        assert_eq!(find(), Some(dir.join("one_full.png")));
     }
 
     #[test]

@@ -9,6 +9,18 @@ fn source(p: &Value) -> bool {
         .as_str()
         .is_some_and(|path| !path.is_empty() && Path::new(path).is_file())
 }
+/// The photos an essay may be on, and whether the student's words are about their writing. In a
+/// make-up the program began, the pages of the earlier ticket lie there to be looked at: an essay
+/// among them has been corrected, and what the student wrote about it was answered.
+fn in_question(q: &Value) -> (Vec<Value>, bool) {
+    let late = q["context_plan"]["late_original"] == true;
+    let pics = writing::current_photos(q)
+        .into_iter()
+        .filter(|p| !late || p["question_id"] == q["id"])
+        .cloned()
+        .collect();
+    (pics, !late && writing::writing_intent(q))
+}
 fn linked_prompt_followup(q: &Value, ctx: &Value, tasks: &[Value], unit: &Value) -> bool {
     if q["intent"]["category"] != 2 || ctx["scope"] != "specific" {
         return false;
@@ -68,13 +80,10 @@ pub(super) fn plan(
     if !ctx.is_object() {
         ctx = json!({})
     }
-    let pics = writing::current_photos(q)
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
+    let (pics, intent) = in_question(q);
     let asked = !makeup
         && (!pending.is_empty()
-            || writing::writing_intent(q)
+            || intent
             || is_writing(s(&verdict["type"]))
             || ts.iter().any(|t| is_writing(s(&t["type"]))));
     let covered = if makeup {
@@ -262,7 +271,7 @@ pub(super) fn plan(
             stray.clone()
         }
         .into_iter()
-        .filter(|p| !source(p))
+        .filter(|p| !source(p) || crate::originals::only_tile(p))
         .map(|p| p["image_number"].to_string())
         .collect();
         if !missing.is_empty() && !has_pending {
@@ -410,8 +419,22 @@ pub(super) fn plan(
 
 #[cfg(test)]
 mod tests {
-    use super::linked_prompt_followup;
+    use super::{in_question, linked_prompt_followup};
     use serde_json::{Value, json};
+
+    /// An essay and a reading page in one ticket: when the reading page is found later, the
+    /// essay, already corrected, is not corrected again.
+    #[test]
+    fn fs_ticket_126_a_make_up_does_not_take_up_the_essay_beside_it() {
+        let photo = |id: i64, ticket: i64| json!({"id":id,"question_id":ticket,"kind":"image","role":"student","image_number":id});
+        let mut q = json!({"id":9,"context_plan":{"photo_makeup_of":3},"image_catalog":[photo(1, 3), photo(2, 9)],
+            "parts":[photo(1, 3), {"id":5,"question_id":3,"kind":"text","role":"student","text":"帮我改一下作文，还有29题"}, photo(2, 9)]});
+        let (pics, intent) = in_question(&q);
+        assert_eq!((pics.len(), intent), (2, true));
+        q["context_plan"]["late_original"] = true.into();
+        let (pics, intent) = in_question(&q);
+        assert_eq!((pics.len(), &pics[0]["id"], intent), (1, &json!(2), false));
+    }
 
     fn case() -> (Value, Value, Vec<Value>, Value) {
         let q = json!({"id":2,"intent":{"category":2},

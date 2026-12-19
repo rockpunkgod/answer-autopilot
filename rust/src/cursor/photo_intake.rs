@@ -22,6 +22,8 @@ use std::{
     time::Duration,
 };
 
+pub mod late;
+
 fn error(s: &str) -> Error {
     Error::Navigation(s.into())
 }
@@ -336,7 +338,7 @@ pub fn cached_pending(
     )?;
     let available = rows(
         db,
-        "SELECT m.id,m.fingerprint,m.side,m.sender,0,m.image_path,EXISTS(SELECT 1 FROM kv WHERE kv.key='original_upgrade:'||m.id) FROM messages m JOIN questions q ON q.id=m.question_id WHERE m.group_name=? AND m.kind='image' AND m.role IN ('student','context') AND m.image_path IS NOT NULL AND m.seen_at>=? AND q.status IN ('COLLECTING','READY') ORDER BY m.id",
+        "SELECT m.id,m.fingerprint,m.side,m.sender,0,m.image_path,COALESCE((SELECT CAST(value AS INTEGER) FROM kv WHERE kv.key='original_upgrade:'||m.id),0)>=3 FROM messages m JOIN questions q ON q.id=m.question_id WHERE m.group_name=? AND m.kind='image' AND m.role IN ('student','context') AND m.image_path IS NOT NULL AND m.seen_at>=? AND q.status IN ('COLLECTING','READY') ORDER BY 7,COALESCE((SELECT CAST(value AS INTEGER) FROM kv WHERE kv.key='original_upgrade:'||m.id),0),m.id",
         g,
         since,
     )?;
@@ -367,7 +369,20 @@ pub fn cached_pending(
         let id = r["id"].as_i64().unwrap();
         let path = thumbs.join(format!("{id}.png"));
         if upgrading {
-            put(db, &format!("original_upgrade:{id}"), &json!(1))?;
+            // A small picture is looked for once. The bare tile of a page is tried three times:
+            // the original may still be on its way.
+            let key = format!("original_upgrade:{id}");
+            let text: String = db.query_row(
+                "SELECT COALESCE(text,'') FROM messages WHERE id=?",
+                [id],
+                |r| r.get(0),
+            )?;
+            let tries = if crate::originals::no_original(&json!({"text":text,"image_path":r["image_path"]})) {
+                ledger::kv(db, &key)?.and_then(|v| v.as_i64()).unwrap_or_default() + 1
+            } else {
+                3
+            };
+            put(db, &key, &json!(tries))?;
             if !path.is_file() {
                 continue;
             }
@@ -514,4 +529,79 @@ pub fn fetch_originals(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Cache(Option<PathBuf>, usize);
+    impl Photos for Cache {
+        fn find(&mut self, _: &RgbImage) -> Option<PathBuf> {
+            self.1 += 1;
+            self.0.clone()
+        }
+        fn retain(&mut self, _: &Connection, _: &str, p: &Path, _: &Path) -> Result<Option<PathBuf>> {
+            Ok(Some(p.to_owned()))
+        }
+        fn text(&mut self, _: &Path) -> Result<String> {
+            Ok("29. What is the text mainly about?".into())
+        }
+    }
+
+    /// Ticket 903: one look for the original, then the page was answered from its tile.
+    #[test]
+    fn fs_read_166_the_original_behind_a_bare_tile_is_looked_for_three_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, thumbs) = (dir.path().join("data"), dir.path().join("thumbs"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&thumbs).unwrap();
+        let file = |name: &str, w, h| {
+            let path = data.join(name);
+            RgbImage::new(w, h).save(&path).unwrap();
+            path
+        };
+        let page = file("page.png", 1112, 1632);
+        let run = |size: (u32, u32), text: &str, found_at: usize| {
+            let mut store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+            let db = store.connection_mut();
+            let seen = now();
+            db.execute("INSERT INTO questions(id,group_name,student,created_at,status) VALUES(1,'合成群','甲',?,'READY')", [&seen]).unwrap();
+            let tile = file("tile.png", size.0, size.1);
+            db.execute("INSERT INTO messages(id,question_id,group_name,sender,side,role,kind,fingerprint,seen_at,image_path,text) VALUES(7,1,'合成群','甲','left','student','image','01',?,?,?)",
+                params![seen, tile.to_string_lossy(), text]).unwrap();
+            RgbImage::new(206, 301).save(thumbs.join("7.png")).unwrap();
+            let mut photos = Cache(None, 0);
+            for pass in 1..=5 {
+                photos.0 = (pass >= found_at).then(|| page.clone());
+                cached_pending(db, "合成群", "2000", &data, &thumbs, &mut photos).unwrap();
+            }
+            let path: String = db.query_row("SELECT image_path FROM messages WHERE id=7", [], |r| r.get(0)).unwrap();
+            (photos.1, Path::new(&path) == page)
+        };
+        // Found on the third look; never found, it is not looked for without end.
+        assert_eq!(run((197, 290), "", 3), (3, true));
+        assert_eq!(run((197, 290), "", 9), (3, false));
+        // A small picture with its words on it is looked for once, as before.
+        assert_eq!(run((300, 60), "She has been looking forward to the trip.", 9), (1, false));
+        assert_eq!(run((600, 800), "", 9), (1, false));
+
+        // Four are looked for at a time, those not yet looked for first.
+        let mut store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+        let db = store.connection_mut();
+        let seen = now();
+        db.execute("INSERT INTO questions(id,group_name,student,created_at,status) VALUES(1,'合成群','甲',?,'READY')", [&seen]).unwrap();
+        let tile = file("tile.png", 197, 290);
+        for id in 1..=5 {
+            db.execute("INSERT INTO messages(id,question_id,group_name,sender,side,role,kind,fingerprint,seen_at,image_path,text) VALUES(?,1,'合成群','甲','left','student','image','01',?,?,'')",
+                params![id, seen, tile.to_string_lossy()]).unwrap();
+        }
+        let mut photos = Cache(None, 0);
+        for tried in [vec![1, 1, 1, 1], vec![2, 2, 2, 1, 1]] {
+            cached_pending(db, "合成群", "2000", &data, &thumbs, &mut photos).unwrap();
+            let counts: Vec<i64> = db.prepare("SELECT CAST(value AS INTEGER) FROM kv WHERE key GLOB 'original_upgrade:*' ORDER BY key").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().map(|n| n.unwrap()).collect();
+            assert_eq!(counts, tried);
+        }
+    }
 }

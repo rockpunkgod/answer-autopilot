@@ -17,6 +17,7 @@ use answer_vision::{
 const REVIEW: &str = include_str!("../../resources/batch_plan_review.txt");
 mod counted;
 pub(crate) mod coverage;
+mod found;
 mod margin;
 pub mod passage_pages;
 mod remaining;
@@ -542,11 +543,12 @@ impl Planner<'_> {
         let individually_located = can_scope && photo_pointer::individual_requests(q, points);
         let clarifying = can_scope && scan.needs_number(q);
         let pointer_source = q["intent"]["material_source_question_id"].as_i64();
+        let late = prev["late_original"] == true;
         let review_ungraded_batch =
-            review_ungraded_batch(q, kind, clarifying || individually_located);
+            !late && review_ungraded_batch(q, kind, clarifying || individually_located);
         if makeup {
             scope = "remaining_batch";
-        } else if pointer_source.is_some() || clarifying || individually_located && batch(scope) {
+        } else if late || pointer_source.is_some() || clarifying || individually_located && batch(scope) {
             scope = "specific";
         } else if review_ungraded_batch {
             scope = "all_batch";
@@ -652,6 +654,9 @@ impl Planner<'_> {
                 .collect::<Vec<_>>();
             for p in catalog {
                 let n = &p["image_number"];
+                if crate::intake_text::sticker_image(p) {
+                    continue;
+                }
                 if !p["question_id"]
                     .as_i64()
                     .is_some_and(|id| sources.contains(&id))
@@ -675,7 +680,13 @@ impl Planner<'_> {
                 }) {
                     continue;
                 }
-                tasks.push(json!({"type":kind,"material":format!("图片{n}中尚未覆盖的材料"),"targets":"全部可见题","images":[n],"focus":"整批覆盖检查发现此图未分配任务，请覆盖图中材料；题面确实缺失时明确请学生补全，不能编造。"}));
+                // The page is missing here, not on the student's photo.
+                let gap = if crate::originals::only_tile(p) {
+                    "认不出的题按【看不清】处理"
+                } else {
+                    "题面确实缺失时明确请学生补全"
+                };
+                tasks.push(json!({"type":kind,"material":format!("图片{n}中尚未覆盖的材料"),"targets":"全部可见题","images":[n],"focus":format!("整批覆盖检查发现此图未分配任务，请覆盖图中材料；{gap}，不能编造。")}));
                 if entry.is_none() {
                     coverage.push(json!({"image":n,"materials":[],"note":"规划遗漏图片，已追加逐图讲解任务；未识别内容须说明缺口。"}))
                 }
@@ -834,6 +845,10 @@ impl Planner<'_> {
         if makeup {
             tasks = remaining::subtract(tasks, prev, catalog)?;
         }
+        if late {
+            tasks = found::keep(q, tasks)?;
+            target = tasks.iter().map(|t| s(&t["targets"])).collect::<Vec<_>>().join(",");
+        }
         let mut recovered = false;
         for task in &mut tasks {
             recovered |= recover_split_questions(q, task);
@@ -855,6 +870,7 @@ impl Planner<'_> {
             || clarifying
             || matches!(q["intent"]["category"].as_u64(), Some(1..=6))
             || v.get("needs_answer").is_none_or(truthy);
+        let needs = needs && !(late && tasks.is_empty());
         let reason = if makeup {
             "接着补讲原单尚未交付的题".to_owned()
         } else if corrected_margin {

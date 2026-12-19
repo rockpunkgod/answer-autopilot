@@ -117,6 +117,13 @@ pub fn run<T: Transport>(
             .collect();
         q["batch_draft_ids"] = json!(draft_ids);
     }
+    let lost = lost_pages(ctx, q, &tasks)?;
+    if !lost.is_empty() {
+        ctx.event("WARN", &format!(
+            "本单第 {} 张照片只取到缩略图，没找到原图，上面的题这次讲不了。程序会继续找，讲解发完后 24 小时内找到就自动补讲",
+            lost.join("、")
+        ))?;
+    }
     name_questions_elsewhere(&mut tasks);
     let total = tasks.len();
     let mut bodies = Vec::new();
@@ -213,6 +220,18 @@ pub fn run<T: Transport>(
         bodies.push(note.into());
         blocks.push((false, note.into()));
     }
+    let tries = ctx.row["attempts"].as_i64().unwrap_or_default();
+    // The page may have come with an earlier ticket: the student asks again for what was left out.
+    let unread = !lost.is_empty()
+        || tasks.iter().any(|t| {
+            crate::brain::turns::selected(q, t)
+                .iter()
+                .any(|p| crate::originals::only_tile(p))
+        });
+    if all_undecided(&bodies, &summaries, unread, tries) {
+        bodies.push(UNDECIDED.into());
+        blocks.push((false, UNDECIDED.into()));
+    }
     if blocks.iter().any(|b| b.0) || truthy(&q["context_plan"]["writing_units"]) {
         q["_answer_messages"] = json!(segments::freeze_messages(&blocks, &prefix, max)?);
     }
@@ -227,7 +246,7 @@ pub fn run<T: Transport>(
         summary = "无".into();
     }
     let gaps = [
-        ("原图", truthy(&q["missing_originals"])),
+        ("原图", truthy(&q["missing_originals"]) || !lost.is_empty()),
         ("作文材料", !missing.is_empty()),
         ("看不清", !request.is_empty()),
         ("待定", summary.contains("待定")),
@@ -260,6 +279,44 @@ pub fn run<T: Transport>(
         return Err("EMPTY_COMPLETION".into());
     }
     Ok(Some((bodies.join("\n\n"), summary)))
+}
+
+const UNDECIDED: &str = "这道题我还不能确定答案。";
+
+/// Nothing asked for could be read, and the student is not to blame for it: one sentence goes
+/// out. An empty reply would be asked for again, and paid for again, for an hour. With every
+/// page in hand that is worth trying twice.
+fn all_undecided(bodies: &[String], summaries: &[String], unread: bool, tries: i64) -> bool {
+    let open = summaries.iter().any(|s| s.contains("待定"));
+    // One draft in ten leaves the summary out.
+    let silent = !summaries.iter().any(|s| meaningful(s));
+    bodies.is_empty() && (open && (unread || tries >= 2) || unread && silent)
+}
+
+/// Which of the ticket's photos, counted as the student sent them, were not read for want of
+/// their original. After 补收照片 the new file stands for the tile.
+fn lost_pages(ctx: &Review, q: &Value, tasks: &[Value]) -> Result<Vec<String>> {
+    let lost = crate::originals::lost_pages(q, tasks);
+    if lost.is_empty()
+        || ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages m JOIN kv k ON k.key='cache_photo_part:'||m.id WHERE m.question_id=?)",
+            [ctx.row["id"].as_i64()],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(vec![]);
+    }
+    let own = list(&q["image_catalog"])
+        .iter()
+        .filter(|p| p["question_id"] == q["id"])
+        .map(|p| &p["id"])
+        .collect::<Vec<_>>();
+    Ok(lost
+        .iter()
+        .filter_map(|p| own.iter().position(|id| **id == p["id"]))
+        .map(|i| (i + 1).to_string())
+        .collect())
 }
 
 fn meaningful(summary: &str) -> bool {
@@ -346,4 +403,42 @@ fn fs_ticket_120_a_method_answer_leaves_the_questions_to_their_own_part() {
     name_questions_elsewhere(&mut alone);
     let method = prompt(&alone[0], 1, 1);
     assert!(method.contains("若学生还明确要求做题") && !method.contains("不要再称呼同学"));
+}
+
+/// Ticket 903 asked about a page of which only the chat's tile was found. With nothing else in
+/// the ticket the answer would have no body at all.
+#[test]
+#[cfg(feature = "native-ocr")]
+fn fs_ticket_123_a_ticket_of_one_unread_page_gets_a_sentence_and_one_reminder() {
+    let all = |bodies: &[&str], summary: &str, lost, tries| {
+        let own = |words: &[&str]| words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        all_undecided(&own(bodies), &own(&[summary]), lost, tries)
+    };
+    assert!(all(&[], "29 待定，31 待定", true, 0));
+    // With every page in hand the model is asked again first.
+    assert!(!all(&[], "29 待定", false, 1) && all(&[], "29 待定", false, 2));
+    assert!(!all(&["第 23 题讲解"], "23 A，29 待定", true, 0) && !all(&[], "23 A", true, 5));
+    // The model may say nothing at all about the page.
+    assert!(all(&[], "", true, 0) && all(&[], "无", true, 0) && !all(&[], "", false, 5));
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, w, h| {
+        let path = dir.path().join(name);
+        image::RgbImage::new(w, h).save(&path).unwrap();
+        path
+    };
+    let page = |id: i64, ticket: i64, path: &std::path::Path, text: &str| json!({"id":id,"image_number":id-70,"question_id":ticket,"kind":"image","image_path":path,"text":text});
+    let (tile, full) = (file("tile.png", 197, 290), file("page.png", 1112, 1632));
+    // The reminder counts the ticket's own photos, not those of earlier tickets.
+    let q = json!({"id":9,"image_catalog":[page(71, 8, &tile, ""), page(72, 9, &full, ""),
+        page(73, 9, &tile, ""), page(74, 9, &tile, "")]});
+    let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+    let cfg = crate::config::Settings::load(dir.path());
+    let row = json!({"id":9,"group_name":"合成群"});
+    let ctx = Review { cfg: &cfg, db: store.connection(), row: &row, index: 1, total: 1 };
+    assert_eq!(lost_pages(&ctx, &q, &[]).unwrap(), ["2", "3"]);
+    // The new file of 补收照片 stands for the tile.
+    store.connection().execute("INSERT INTO messages(id,question_id,group_name,side,kind,role,seen_at) VALUES(80,9,'合成群','left','image','student','2026-01-15T09:00:00+09:00')", []).unwrap();
+    store.put("cache_photo_part:80", &json!(true)).unwrap();
+    assert!(lost_pages(&ctx, &q, &[]).unwrap().is_empty());
 }

@@ -402,6 +402,22 @@ fn mean(values: &[f32]) -> f32 {
     sum(values) / values.len() as f32
 }
 
+/// Whether a file is no more than the tile the chat shows: WeCom's own small copies are about
+/// 200 by 300 pixels, on which no printed page can be read.
+pub fn tile_sized(path: &Path) -> bool {
+    dimensions(path).is_some_and(|(w, h)| w * h < 120_000 && w.max(h) < 700)
+}
+
+/// By content: of the files in WeCom's cache more than a quarter are PNG under the name .jpg,
+/// and some have no extension.
+pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .and_then(|reader| reader.with_guessed_format())
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 pub fn signature(image: &RgbImage, size: (usize, usize)) -> Vec<f32> {
     let gray: Vec<_> = image
         .pixels()

@@ -52,7 +52,7 @@ pub fn bind(ctx:&Review<'_>,q:&mut Value)->Result<Plan>{
         for t in &mut tasks{if let Some(u)=t.get_mut("unit"){follow::refresh_delivered(db,row,u).map_err(|e|e.to_string())?;}}
     }
     let mut missing=String::new();
-    if truthy(&context["writing_missing"])&&!spelling(&context["writing_missing"]).starts_with("请补发图片")&&writing::current_photos(q).iter().all(|p|same::source_photo(p)){
+    if truthy(&context["writing_missing"])&&!spelling(&context["writing_missing"]).starts_with("请补发图片")&&writing::current_photos(q).iter().all(|p|same::source_photo(p)&&!crate::originals::only_tile(p)){
         missing=binding::missing_draft_request(list(&context["writing_units"]),&writing::words(q));
     }
     if tasks.is_empty()&&!missing.is_empty(){

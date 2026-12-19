@@ -200,7 +200,13 @@ pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prom
     let mut messages=build(ocr,st,prompts,q,t,index,total)?;
     let missing = truthy(&q["missing_originals"]).then_some("这几张照片的原图没取到。只讲其余材料能够确认的内容，缺的题面不要推测，不得说学生发错了题或页。回复末尾会统一请学生重发这几张。");
     if let Some(last)=messages.last_mut() {
-        add_page_request(last, plan, t);
+        // The page may well be there, on the photo the program does not have, also where that one
+        // came with an earlier ticket.
+        if crate::originals::lost_pages(q, std::slice::from_ref(t)).is_empty()
+            && !turns::selected(q, t).iter().any(|p| crate::originals::only_tile(p))
+        {
+            add_page_request(last, plan, t);
+        }
         add_asked_answer(last, t);
         let makeup = if plan["remaining_makeup"] == true {
             let delivered = items(&plan["delivered_tasks"])
@@ -233,6 +239,15 @@ pub fn conversation(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prom
     }
     Ok(messages)
 }
+/// Ticket 903: asked to name the gap, the answer told the student that the print was too small.
+const TILE:&str="（这张图程序只取到缩略图，没有取到原图。图上的字认不出来不是学生拍得不清，也不是印刷字小。只在这张图里的题按【看不清】处理：不猜、不讲，正文里不提这几题，也不提这张图，【汇总】写“待定”。）";
+fn photo_words(p:&Value)->String{
+    // A word or two on a clipping are what the student asks about; only with none is it a tile.
+    if crate::originals::only_tile(p)&&!s(&p["text"]).chars().any(char::is_alphanumeric){return TILE.into()}
+    let words=p["text"].as_str().filter(|s|!s.is_empty()).unwrap_or("（此图未识别出文字，请说明具体缺口）");
+    if crate::originals::no_original(p){return format!("{words}\n（这张图程序只取到小图，上面的文字可能不全。够用就照常讲，不够的题按【看不清】处理，不说学生拍得不清。）")}
+    words.into()
+}
 fn build(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prompts::AnswerPrompts,q:&Value,t:&mut Value,index:usize,total:usize)->Result<Vec<Value>,String>{
     answer_vision::writing::followup::restore(q,t);
     let kind=s(&t["type"]).to_owned();let targets=s(&t["targets"]).to_owned();
@@ -262,7 +277,7 @@ fn build(ocr:&mut PageOcr,st:&Settings,prompts:&mut crate::model_prompts::Answer
     }
     add(&mut current,"\n\n【学生写在题旁的追问】\n",&marking::page_questions(q,t,&wanted),"\n请结合这道题的原句回应。");
     add(&mut current,"\n\n【本题原图的空位与配图选项】\n",s(&t["_choice_visual"]),"");
-    if !selected.is_empty()&&!use_print{let texts=selected.iter().map(|p|format!("图片{}（发题批次{}）\n{}",p["image_number"],p["question_id"],p["text"].as_str().filter(|s|!s.is_empty()).unwrap_or("（此图未识别出文字，请说明具体缺口）"))).collect::<Vec<_>>().join("\n\n");add(&mut current,"\n\n【本任务原始题面，固定图片编号，优先于历史片段】\n",&texts,"");}
+    if !selected.is_empty()&&!use_print{let texts=selected.iter().map(|p|format!("图片{}（发题批次{}）\n{}",p["image_number"],p["question_id"],photo_words(p))).collect::<Vec<_>>().join("\n\n");add(&mut current,"\n\n【本任务原始题面，固定图片编号，优先于历史片段】\n",&texts,"");}
     if subject=="阅读理解"&&total==1{
         static PHRASE:LazyLock<Regex>=LazyLock::new(||Regex::new(r"(?:如何|怎么|怎样)(?:用英[语文])?(?:去)?(?:翻译|表达|说)\s*[“「]([^”」\n]+)[”」]").unwrap());
         let words=items(&q["parts"]).iter().filter(|p|p["kind"]=="text"&&p["role"]!="context"&&!truthy(&p["quoted"])).map(|p|s(p.get("student_text").unwrap_or(&p["text"]))).collect::<Vec<_>>().join("\n");
@@ -398,6 +413,62 @@ mod tests {
         let q=json!({"id":2,"student":"甲","parts":sources.parts,"image_catalog":sources.catalog,"history":sources.history});
         let material=crate::materials::material(&q,Some(&crate::model_prompts::PlanningOrder::default()),&json!({})).unwrap();
         assert!(material.contains(ask) && material.contains("合成补发题目页"));
+    }
+
+    #[test]
+    fn fs_ticket_121_a_bare_tile_is_not_the_students_unclear_photo() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = |name: &str, w, h, text: &str| {
+            let path = dir.path().join(name);
+            image::RgbImage::new(w, h).save(&path).unwrap();
+            json!({"image_number":3,"image_path":path,"text":text})
+        };
+        let tile = photo("tile.png", 197, 290, "");
+        for required in ["不是学生拍得不清", "不是印刷字小", "【看不清】", "正文里不提这几题", "待定"] {
+            assert!(photo_words(&tile).contains(required), "{required}");
+        }
+        // Not even the small copy was found, or its file is gone.
+        assert_eq!(photo_words(&json!({"text":""})), TILE);
+        assert_eq!(photo_words(&json!({"text":"","image_path":dir.path().join("gone.png")})), TILE);
+        // A clipping that small with its words on it, and a page that gave none, as before.
+        let words = "She has been looking forward to the trip.";
+        assert_eq!(photo_words(&photo("clip.png", 300, 60, words)), words);
+        assert!(photo_words(&photo("page.png", 2224, 3264, "")).contains("请说明具体缺口"));
+        // The phrase a student clipped to ask about it is all there is, and it stays.
+        for phrase in ["make up for lost time", "他把钥匙落在了车里。", "as"] {
+            let said = photo_words(&photo("phrase.png", 500, 120, phrase));
+            assert!(said.starts_with(phrase) && said.contains("照常讲") && !said.contains("不讲，"), "{said}");
+        }
+
+        // Nobody is asked for a clearer photo because of what is missing on the tile. What is
+        // covered on another photo is still asked for.
+        use crate::answer_flow::reread::resend;
+        let hidden = json!({"29":"D选项末尾没拍全","30":"题干被挡住了"});
+        let ids = |ns: &[&str]| ns.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let unknown = || ids(&["29", "30", "31"]);
+        assert_eq!(resend(unknown(), &hidden, false, false), (ids(&["29", "30"]), ids(&["31"])));
+        assert_eq!(resend(unknown(), &hidden, true, true), (ids(&["30"]), ids(&["29", "31"])));
+        // Nor for the question page, when one of the ticket's pages is such a tile.
+        let sheet = json!({"29":"只有答题卡","30":"D选项末尾没拍全"});
+        assert_eq!(resend(ids(&["29", "30"]), &sheet, false, true), (ids(&["30"]), ids(&["29"])));
+        assert_eq!(resend(ids(&["29", "30"]), &sheet, false, false), (ids(&["29", "30"]), vec![]));
+
+        // The pages a reminder names, and for which no question page is asked: the ticket's own,
+        // and a picture without any file only if a task was given it.
+        let page = |id: i64, n: i64, mut p: Value| {
+            (p["question_id"], p["image_number"], p["kind"]) = (id.into(), n.into(), "image".into());
+            p
+        };
+        let q = json!({"id":5,"image_catalog":[page(4, 1, tile.clone()), page(5, 2, tile.clone()),
+            page(5, 3, photo("other.png", 300, 60, words)), page(5, 4, json!({"text":""})),
+            page(5, 5, photo("sticker.png", 240, 240, "")), page(5, 6, json!({"text":"","role":"record"}))]});
+        let lost = |tasks: Value| crate::originals::lost_pages(&q, tasks.as_array().unwrap())
+            .iter().map(|p| p["image_number"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(lost(json!([{"images":[3]}])), [2]);
+        assert_eq!(lost(json!([{"images":[3]},{"images":[4, 5, 6]}])), [2, 4, 5]);
+        assert_eq!(lost(json!([{"type":"应用文","images":[1, 2, 3, 4, 5, 6]}])), [2]);
+        // A picture inside a forwarded record is asked for as before.
+        assert!(photo_words(&json!({"text":"","role":"record"})).contains("请说明具体缺口"));
     }
 
     #[test]

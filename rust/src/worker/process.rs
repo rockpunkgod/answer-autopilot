@@ -465,7 +465,10 @@ fn classified(
         .get(&format!("supplement_of:{id}"))?
         .unwrap_or_default();
     let cache_makeup = q["context_plan"]["cache_photo_makeup"] == true;
-    if !truthy(&plan["needs_answer"]) && pending.is_empty() && !truthy(&supplement) && !cache_makeup {
+    // A teacher who adds a photo wants it explained. A page the program found by itself may have
+    // nothing on it that was asked.
+    let late = q["context_plan"]["late_original"] == true;
+    if !truthy(&plan["needs_answer"]) && pending.is_empty() && !truthy(&supplement) && (!cache_makeup || late) {
         if truthy(&q["missing_originals"]) {
             photo_conflicts::request_only(store, row, "CLASSIFYING", truthy(&st.values["ack_text"]))?;
             return Ok(false);
@@ -530,6 +533,9 @@ fn classified(
     if cache_makeup {
         for key in ["photo_makeup_of", "cache_photo_makeup", "source_question_ids"] {
             ctx[key] = q["context_plan"][key].clone();
+        }
+        if late {
+            ctx["late_original"] = true.into();
         }
     }
     if let Some(p) = q.get("writing_recheck_photos") {
