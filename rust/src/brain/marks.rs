@@ -34,9 +34,9 @@ pub fn pen_messages(number: u32, lines: Value) -> Vec<Value> {
 
 /// The letter that stands and the one it replaced, where that one was written in black or pencil
 /// and this one in a coloured pen. An answer changed before marking is changed with the pen in
-/// hand; another pen was taken to correct it. Of the rewritten letters on twenty pages the nine
-/// told apart like this, twice and in the same order, were all the right answer. One changed with
-/// the same pen was not (AA-207).
+/// hand; another pen is mostly taken to correct it. Of the rewritten letters on twenty pages the
+/// nine told apart like this, twice and in the same order, were all the right answer. One changed
+/// with the same pen was not (AA-207).
 fn other_pen(reply: &str) -> Option<(String, String)> {
     let row: Value = serde_json::from_str(reply.get(reply.find('{')?..=reply.rfind('}')?)?).ok()?;
     let letter = |key: &str| {
@@ -77,20 +77,25 @@ fn parse(reply: &str, numbers: &BTreeSet<u32>) -> BTreeMap<u32, Seen> {
 
 /// For each question: the letter both readings give, [`NONE`], or "" when they differ.
 /// On a page the grading pass never saw (`unread`), only a red letter over the same
-/// crossed-out one counts; a student may also have changed an answer before marking. One in
-/// another colour counts where it is not the letter of `ours` and was written with another pen.
+/// crossed-out one counts; a student may also have changed an answer before marking. So it is for
+/// the questions there another reading `disputed`, unless the letter is the one of `ours`.
+///
+/// The second value holds the letters that go against `ours` and were written with another pen. A
+/// student who did the page in pencil and then in ink has such letters too, right or wrong, and
+/// where our answer differs theirs is the wrong one often enough: they are an opinion.
 pub fn agreed(
     numbers: &BTreeSet<u32>,
     unread: &BTreeSet<u32>,
+    disputed: &BTreeSet<u32>,
     ours: &Value,
     mut look: impl FnMut(Look) -> Result<String, String>,
-) -> Result<Value, String> {
+) -> Result<(Value, Value), String> {
     let a = parse(&look(Look::Pages)?, numbers);
+    let against = |n: &u32, letter: &str| letter != NONE && s(&ours[n.to_string()]) != letter;
     let mut pens = json!({});
-    for n in unread {
+    for n in unread.union(disputed) {
         let Some((last, first, red)) = a.get(n) else { continue };
-        let rewritten = last != NONE && matches!(first.as_bytes(), [b'A'..=b'G']) && first != last;
-        if *red || !rewritten || s(&ours[n.to_string()]) == last {
+        if *red || !against(n, last) || first == last || !matches!(first.as_bytes(), [b'A'..=b'G']) {
             continue;
         }
         // A page that cannot be cut, or a reading that fails, proves nothing.
@@ -105,21 +110,20 @@ pub fn agreed(
     // rewriting found by the first, it would change nothing.
     let candidate = |n: &u32| a.get(n).is_some_and(|x| x.2 && x.0 != NONE && !x.1.is_empty() && x.1 != x.0);
     if numbers.iter().all(|n| unread.contains(n) && !candidate(n)) {
-        return Ok(pens);
+        return Ok((json!({}), pens));
     }
     let b = parse(&look(Look::Pages)?, numbers);
-    let mut out = pens;
+    let mut out = json!({});
     for n in numbers {
         let same = a.get(n).zip(b.get(n)).filter(|(x, y)| x.0 == y.0);
         let letter = same.map_or("", |(x, _)| x.0.as_str());
-        if !unread.contains(n) {
+        let red = same.is_some_and(|(x, y)| x == y && x.2 && x.0 != NONE && !x.1.is_empty() && x.1 != x.0);
+        let strict = unread.contains(n) || disputed.contains(n) && !letter.is_empty() && against(n, letter);
+        if red || !strict {
             out[n.to_string()] = letter.into();
-        } else if let Some((x, y)) = same.filter(|(x, y)| x == y && x.2 && x.0 != NONE && !x.1.is_empty() && x.1 != x.0) {
-            let _ = y;
-            out[n.to_string()] = x.0.as_str().into();
         }
     }
-    Ok(out)
+    Ok((out, pens))
 }
 
 #[cfg(test)]
@@ -135,15 +139,15 @@ mod tests {
         ]
         .into_iter();
         let none = BTreeSet::new();
-        let seen = agreed(&numbers, &none, &json!({}), |_| Ok(replies.next().unwrap().to_owned())).unwrap();
+        let seen = agreed(&numbers, &none, &none, &json!({}), |_| Ok(replies.next().unwrap().to_owned())).unwrap().0;
         assert_eq!(seen, json!({"2":"C","3":NONE,"21":"","31":""}));
-        assert!(agreed(&numbers, &none, &json!({}), |_| Err("HTTP_500".into())).is_err());
+        assert!(agreed(&numbers, &none, &none, &json!({}), |_| Err("HTTP_500".into())).is_err());
         // Nobody graded this page: only the same red letter over the same crossed-out one.
         let page = r#"{"2":{"first":"A","final":"C","colour":"红"},"3":{"first":"B","final":"D","colour":"黑"},"21":{"first":"","final":"A","colour":"红"},"31":{"first":"B","final":""}}"#;
-        assert_eq!(agreed(&numbers, &numbers, &json!({"3":"D"}), |_| Ok(page.to_owned())).unwrap(), json!({"2":"C"}));
+        assert_eq!(agreed(&numbers, &numbers, &none, &json!({"3":"D"}), |_| Ok(page.to_owned())).unwrap().0, json!({"2":"C"}));
         let mut reads = 0;
         let plain = r#"{"2":{"first":"A","final":""},"3":{"first":"B","final":"D","colour":"黑"}}"#;
-        let seen = agreed(&numbers, &numbers, &json!({"3":"D"}), |_| { reads += 1; Ok(plain.to_owned()) }).unwrap();
+        let seen = agreed(&numbers, &numbers, &none, &json!({"3":"D"}), |_| { reads += 1; Ok(plain.to_owned()) }).unwrap().0;
         assert_eq!((seen, reads), (json!({}), 1), "one reading is enough when it finds nothing red");
         let task = json!({"type":"阅读理解","material":"Passage 9"});
         let sent = messages(&numbers, &task, json!([{"type":"text","text":""},{"type":"image_url"}]));
@@ -160,10 +164,11 @@ mod tests {
         let pen = |first: &str, colour: &str, last: &str, other: &str| json!({"first":first,"first_colour":colour,"final":last,"final_colour":other}).to_string();
         let run = |ours: &str, lines: Vec<String>| {
             let (mut pages, mut asked, mut lines) = (0, vec![], lines.into_iter());
-            let seen = agreed(&numbers, &numbers, &json!({"29":"B","30":"B","31":ours}), |look| match look {
+            let (firm, seen) = agreed(&numbers, &numbers, &BTreeSet::new(), &json!({"29":"B","30":"B","31":ours}), |look| match look {
                 Look::Pages => { pages += 1; Ok(page.to_owned()) }
                 Look::Lines(n) => { asked.push(n); lines.next().ok_or_else(|| "HTTP_500".to_owned()) }
             }).unwrap();
+            assert_eq!(firm, json!({}));
             (seen, pages, asked)
         };
         let blue = || pen("B", "黑", "C", "蓝色");
@@ -182,6 +187,20 @@ mod tests {
         ] {
             assert_eq!(run("A", lines.clone()).0, json!({}), "{lines:?}");
         }
+        // Disputed by another reading, such a letter is no firmer: changed with the same pen it
+        // proves nothing, with another pen it is an opinion. One that is our answer settles it,
+        // and so does a red one.
+        let one: BTreeSet<u32> = [31].into();
+        let none = BTreeSet::new();
+        let read = |ours: &str, colour: &str, pen: &str| {
+            let page = json!({"31":{"first":"B","final":"C","colour":colour}}).to_string();
+            let lines = json!({"first":"B","first_colour":"黑","final":"C","final_colour":pen}).to_string();
+            agreed(&one, &none, &one, &json!({"31":ours}), |look| Ok(match look { Look::Pages => page.clone(), Look::Lines(_) => lines.clone() })).unwrap()
+        };
+        assert_eq!(read("A", "黑", "黑"), (json!({}), json!({})));
+        assert_eq!(read("A", "蓝", "蓝"), (json!({}), json!({"31":"C"})));
+        assert_eq!(read("C", "黑", "黑"), (json!({"31":"C"}), json!({})));
+        assert_eq!(read("A", "红", "红"), (json!({"31":"C"}), json!({})));
         assert!(pen_messages(31, json!({"type":"image_url"}))[1]["content"][0]["text"] == "题号：31");
     }
 }

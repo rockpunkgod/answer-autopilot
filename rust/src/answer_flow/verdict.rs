@@ -20,6 +20,7 @@ pub fn corrections(q:&Value,t:&Value,verified_only:bool)->Value{
     // Two more readings of the page: their letter replaces the first reading, and a
     // correction neither of them found is dropped.
     for(n,l)in t["_red_seen"].as_object().into_iter().flatten(){match l.as_str(){Some(crate::brain::marks::NONE)=>{out.as_object_mut().unwrap().shift_remove(n);},Some(l)if !l.is_empty()=>out[n]=json!(l),_=>{}}}
+    for(n,l)in t["_pen_seen"].as_object().into_iter().flatten(){if out.get(n).is_none(){out[n]=l.clone();}}
     if !targets.is_empty(){out.as_object_mut().unwrap().retain(|n,_|targets.contains(n))}out
 }
 fn task_grading<'a>(q:&'a Value,t:&Value)->Value{
@@ -106,13 +107,16 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     // not confirmed, it is no more than an opinion itself (AA-194).
     let seen=|n:&String,firm:bool|t["_red_seen"][n.as_str()].as_str().is_some_and(|l|l.is_empty()!=firm);
     let firm:BTreeSet<String>=corrected.iter().filter(|n|seen(n,true)).cloned().collect();
-    let unsure:BTreeSet<String>=corrected.iter().filter(|n|seen(n,false)).cloned().collect();
+    // A letter rewritten with another pen is one as well (AA-207).
+    let pens:BTreeSet<String>=corrected.iter().filter(|n|t["_pen_seen"].get(n.as_str()).is_some()&&!firm.contains(*n)).cloned().collect();
+    let unsure:BTreeSet<String>=corrected.iter().filter(|n|seen(n,false)||pens.contains(*n)).cloned().collect();
     if !grammar {
         for n in corrected.iter().filter(|n|!unsure.contains(*n)) { t["_paper_conflicts"][n] = json!({"mark":red[n]}); }
     }
     if truthy(&print)&&number_keys(&ours).iter().all(|n|print.get(n).is_some()){return super::cloze::check_reviewed(ctx,model,q,t,body,&sum,&print,&ours)}
     let mut sourced:BTreeSet<_>=corrected.iter().cloned().collect();let mut red_lines=vec![];let mut lines=vec![];let mut said=vec![];
     if !corrected.is_empty(){red_lines.push(format!("这张卷子题旁的手写订正为{}，已有答案是{}。按题干与原文核实订正是否成立。",corrected.iter().map(|n|format!("第{n}题 {}",s(&red,n))).collect::<Vec<_>>().join("、"),corrected.iter().map(|n|s(&ours,n)).collect::<Vec<_>>().join("、")));
+        if !pens.is_empty(){red_lines.push(format!("第{}题的订正是划掉原来的字母、换了另一支笔写的，多半是对过答案之后改的。",pens.iter().cloned().collect::<Vec<_>>().join("、")));}
         said.push(format!("卷面手写订正 {}",corrected.iter().map(|n|format!("{n}{}",s(&red,n))).collect::<Vec<_>>().join("、")));}
     let (chosen,own,mut analysis)=task_keys(q,t);let verified_keys=super::cloze::reference_keys(q,t);let checks:Vec<_>=chosen.into_iter().chain(list(&verified_keys)).filter_map(|k|Some((k["image"].as_i64(),key_conflicts(&sum,k,grammar)?))).collect();
     // On a corrected question an aligned key either disputes our answer (reported below)
@@ -230,7 +234,7 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     }
     let mut fixed=json!({});for(n,a)in original.as_object().unwrap(){fixed[n]=verdict.get(n).cloned().unwrap_or_else(||json!([a,""]));}
     for &n in &paper { fixed[n] = json!([red[n], "按卷面手写订正，结合原文讲清理由。"]); }
-    if !semantic_numbers.is_empty()&&t["type"]=="七选五"{let mut counts=HashMap::<String,usize>::new();let mut initial=HashMap::<String,usize>::new();for(n,a)in original.as_object().unwrap(){*counts.entry(array_s(&fixed[n],0).into()).or_default()+=1;*initial.entry(a.as_str().unwrap_or("").into()).or_default()+=1;}if counts.iter().any(|(k,v)|*v>initial.get(k).copied().unwrap_or(0).max(1)){t["_verdict_issue"]=json!("复核改判会把同一选项填入两个空，保留原稿待核对");ctx.event("WARN",&format!("{head}；{}",s(t,"_verdict_issue")))?;return Ok(None)}}
+    if (!semantic_numbers.is_empty()||!unsure.is_empty())&&t["type"]=="七选五"{let mut counts=HashMap::<String,usize>::new();let mut initial=HashMap::<String,usize>::new();for(n,a)in original.as_object().unwrap(){*counts.entry(array_s(&fixed[n],0).into()).or_default()+=1;*initial.entry(a.as_str().unwrap_or("").into()).or_default()+=1;}if counts.iter().any(|(k,v)|*v>initial.get(k).copied().unwrap_or(0).max(1)){t["_verdict_issue"]=json!("复核改判会把同一选项填入两个空，保留原稿待核对");ctx.event("WARN",&format!("{head}；{}",s(t,"_verdict_issue")))?;return Ok(None)}}
     let basis = if paper.is_empty() { "判定" } else { "要求" };
     let mut after=json!({});
     for attempt in 1..=2 {

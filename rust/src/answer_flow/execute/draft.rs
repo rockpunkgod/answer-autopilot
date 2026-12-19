@@ -285,7 +285,9 @@ pub(super) fn one<T: Transport>(
                     Err(e) => details.push(format!("原文语义未核对：{e}")),
                 }
             }
-            t.as_object_mut().unwrap().shift_remove("_red_seen");
+            for key in ["_red_seen", "_pen_seen"] {
+                t.as_object_mut().unwrap().shift_remove(key);
+            }
             if matches!(kind.as_str(), "阅读理解" | "七选五" | "完形填空") && originals(ctx)? {
                 let chosen = keys::summary_answers(&target_summary, false);
                 let red = verdict::corrections(q, t, false);
@@ -295,7 +297,8 @@ pub(super) fn one<T: Transport>(
                     .filter_map(|n| n.parse().ok())
                     .collect();
                 // A page the grading pass never saw may carry corrections nobody has read.
-                let unread: BTreeSet<u32> = if ungraded(q, t) {
+                let blind = ungraded(q, t);
+                let unread: BTreeSet<u32> = if blind {
                     number_keys(&chosen).iter().filter_map(|n| n.parse().ok()).filter(|n| !doubted.contains(n)).collect()
                 } else {
                     BTreeSet::new()
@@ -305,17 +308,21 @@ pub(super) fn one<T: Transport>(
                 // already answered: the judge once voted 3 to 0 for the very letter the
                 // student had crossed out (ticket 592).
                 doubted.extend(number_keys(&disputes).iter().filter_map(|n| n.parse::<u32>().ok()));
+                let disputed: BTreeSet<u32> = doubted.iter().copied().filter(|n| blind && !conflicts.contains(n)).collect();
                 let unread: BTreeSet<u32> = unread.into_iter().filter(|n| !doubted.contains(n)).collect();
                 doubted.extend(&unread);
                 if !doubted.is_empty() {
                     ctx.activity("看两遍原图上题旁改写的字母")?;
                     use crate::brain::marks::{Look, agreed};
-                    let seen = agreed(&doubted, &unread, &chosen, |look| match look {
+                    let seen = agreed(&doubted, &unread, &disputed, &chosen, |look| match look {
                         Look::Pages => teacher.marks(q, t, &doubted),
                         Look::Lines(n) => teacher.pens(q, t, n),
                     });
                     match seen {
-                        Ok(seen) => t["_red_seen"] = seen,
+                        Ok((seen, pens)) => {
+                            t["_red_seen"] = seen;
+                            t["_pen_seen"] = pens;
+                        }
                         Err(e) => {
                             // Not confirmed, the first reading stays an opinion.
                             let mut seen = json!({});

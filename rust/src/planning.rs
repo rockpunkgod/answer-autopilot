@@ -290,7 +290,10 @@ pub fn place_numbers(
     for (t, ns) in tasks.iter().zip(&mut planned) {
         let k = s(&t["type"]);
         let original = ns.len();
-        if is_objective(k) {
+        // Papers without listening number their cloze 21 to 35. Where the student named no
+        // number, a task planned from its page is what the planner read there.
+        let read = wanted.is_empty() && !(s(&t["material"]).is_empty() && s(&t["focus"]).is_empty());
+        if is_objective(k) && !read {
             ns.retain(|n| {
                 if paper_section(*n).is_some_and(|section| section != k) {
                     stray.insert(*n);

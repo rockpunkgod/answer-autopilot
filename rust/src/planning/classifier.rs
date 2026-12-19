@@ -551,15 +551,7 @@ impl Planner<'_> {
             scope = "remaining_batch";
         } else if late || pointer_source.is_some() || clarifying || individually_located && batch(scope) {
             scope = "specific";
-        } else if review_ungraded_batch
-            || continuing.is_none()
-                && !truthy(resend)
-                && !batch(scope)
-                && !is_writing(kind)
-                && !truthy(&read["find_wrong"])
-                && !truthy(&read["explain"])
-                && later::left_out(q, &v["tasks"], &words)?
-        {
+        } else if review_ungraded_batch {
             scope = "all_batch";
         }
         if batch(scope) {
@@ -695,7 +687,10 @@ impl Planner<'_> {
                 } else {
                     "题面确实缺失时明确请学生补全"
                 };
-                let kind = later::kind_of(q, p).unwrap_or(kind);
+                let kind = match later::kinds_of(q, p)[..] {
+                    [only] => only,
+                    _ => kind,
+                };
                 tasks.push(json!({"type":kind,"material":format!("图片{n}中尚未覆盖的材料"),"targets":"全部可见题","images":[n],"focus":format!("整批覆盖检查发现此图未分配任务，请覆盖图中材料；{gap}，不能编造。")}));
                 if entry.is_none() {
                     coverage.push(json!({"image":n,"materials":[],"note":"规划遗漏图片，已追加逐图讲解任务；未识别内容须说明缺口。"}))
@@ -854,6 +849,18 @@ impl Planner<'_> {
         sources.extend(pointer_source);
         if makeup {
             tasks = remaining::subtract(tasks, prev, catalog)?;
+        }
+        if !makeup
+            && !late
+            && !batch(scope)
+            && !truthy(resend)
+            && !clarifying
+            && points.is_empty()
+            && !is_writing(kind)
+            && !truthy(&read["find_wrong"])
+            && !truthy(&read["explain"])
+        {
+            tasks.extend(later::left_out(q, &tasks, &words)?);
         }
         if late {
             tasks = found::keep(q, tasks)?;

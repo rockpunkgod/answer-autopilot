@@ -124,6 +124,23 @@ fn advance(db: &Connection, q: &Value, retry: Option<f64>, replace_plan: bool) -
     )? == 1)
 }
 
+/// Nothing new to plan with. Planned again from the same words, "there are still two" once turned
+/// from two exercises into two blanks of the one explained before (ticket 916).
+fn keep_plan(tx: &rusqlite::Transaction<'_>, q: &Value) -> Result<()> {
+    if let Ok(plan) = serde_json::from_str::<Value>(s(q, "plan"))
+        && let Ok(mut context) = serde_json::from_str::<Value>(s(q, "context_plan"))
+        && plan.as_array().is_some_and(|tasks| !tasks.is_empty())
+        && context.is_object()
+    {
+        context["question_text_missing"] = true.into();
+        tx.execute(
+            "UPDATE questions SET status='CLASSIFIED',plan=?,context_plan=? WHERE id=?",
+            params![s(q, "plan"), context.to_string(), q["id"].as_i64()],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn complete(
     db: &mut Connection,
     q: &Value,
@@ -151,19 +168,8 @@ pub(super) fn complete(
     if !advance(&tx, q, None, true)? {
         return Ok(false);
     }
-    // Nothing new to plan with. Planned again from the same words, "there are still two" once
-    // turned from two exercises into two blanks of the one explained before (ticket 916).
-    if found.is_empty()
-        && let Ok(plan) = serde_json::from_str::<Value>(s(q, "plan"))
-        && let Ok(mut context) = serde_json::from_str::<Value>(s(q, "context_plan"))
-        && plan.as_array().is_some_and(|tasks| !tasks.is_empty())
-        && context.is_object()
-    {
-        context["question_text_missing"] = true.into();
-        tx.execute(
-            "UPDATE questions SET status='CLASSIFIED',plan=?,context_plan=? WHERE id=?",
-            params![s(q, "plan"), context.to_string(), q["id"].as_i64()],
-        )?;
+    if found.is_empty() {
+        keep_plan(&tx, q)?;
     }
     let group = s(q, "group_name");
     let student = s(q, "student");
@@ -251,6 +257,7 @@ pub(super) fn record_failure(
         )?;
     } else {
         tx.execute("DELETE FROM kv WHERE key=?", [key])?;
+        keep_plan(&tx, q)?;
     }
     let group = s(q, "group_name");
     let text = if unavailable {
@@ -377,6 +384,16 @@ mod tests {
                 assert!(now["plan"].is_null() && now["context_plan"].is_null());
             }
         }
+        // Nor is it made again where the search failed twice.
+        let (_dir, mut store, _) = fixture();
+        let db = store.connection_mut();
+        db.execute("UPDATE questions SET plan=?,context_plan='{}'", [&plan]).unwrap();
+        for _ in 0..2 {
+            record_failure(db, &row(db), &Error::Input("合成读取错误".into()), 100., Failure::Material).unwrap();
+        }
+        let now = row(db);
+        assert_eq!((&now["status"], &now["plan"]), (&json!("CLASSIFIED"), &json!(plan)));
+        assert_eq!(now["context_plan"], json!({"question_text_missing":true}).to_string());
     }
 
     #[test]

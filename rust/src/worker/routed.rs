@@ -149,6 +149,8 @@ impl<T: Transport> process::Stages for NativeStages<'_, T> {
             s(&q["context_plan"]["scope"]),
             "all_batch" | "remaining_batch"
         ) && !truthy(&q["context_plan"]["writing_units"])
+            // Kept after a search that found nothing: the words are still all there is to go by.
+            && !truthy(&q["context_plan"]["question_text_missing"])
             && items(&q["cleaned_images"])
                 .iter()
                 .any(|p| !truthy(&p["matched_blank_hints"]))
