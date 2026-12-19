@@ -46,14 +46,6 @@ fn goes_on(open: &Open, first: i64, top: &str) -> bool {
             && !yes(r#"[.!?]["'”’)]*\s*$"#, &open.passage)
             && top.trim_start().starts_with(|c: char| c.is_ascii_lowercase())
 }
-/// Do the first questions of a page belong to a passage that starts on the page before?
-pub fn runs_on(before: &str, page: &str) -> bool {
-    let Some(first) = rx(NUMBER).captures(page).ok().flatten() else { return false };
-    let top = &page[..first.get(0).unwrap().start()];
-    !yes(HEADING, top)
-        && (english(top).len() < 25
-            || left_open(before).is_some_and(|open| first[1].parse().is_ok_and(|n| goes_on(&open, n, page))))
-}
 /// Each question of a page, and whether its passage starts at the top of the page, without a
 /// heading of its own.
 fn page_rows(text:&str)->Vec<(String,Value,bool)>{let re=rx(NUMBER);let label=rx(r"(?<![A-Za-z])([A-D])(?:[.．、]\s*|(?=To\s))");let section=rx(HEADING);let marks=re.captures_iter(text).flatten().collect::<Vec<_>>();let mut prev=None;let mut tail=&text[..marks.first().map_or(text.len(),|m|m.get(0).unwrap().start())];let mut passage="";let mut out=Vec::new();let mut top=false;

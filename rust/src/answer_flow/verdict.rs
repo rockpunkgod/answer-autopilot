@@ -140,7 +140,7 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
     let mut key_backed:BTreeSet<String>=BTreeSet::new();
     for (img,check) in &checks{let wrong=list(&check["wrong"]);key_backed.extend(list(&check["pairs"]).iter().filter(|p|!wrong.contains(p)).map(|p|p[0].to_string()).filter(|n|img.is_none_or(|i|!differing.contains(&(i,n.clone())))));}
     backed.extend(key_backed.iter().cloned());
-    for n in pens.intersection(&key_backed){red_lines.push(format!("作业帮找到的原题第{n}题也是 {}，和已有答案相同。",s(&ours,n)));}
+    for n in corrected.iter().filter(|n|key_backed.contains(*n)){red_lines.push(format!("作业帮找到的原题第{n}题也是 {}，和已有答案相同。",s(&ours,n)));}
     for n in backed.iter().filter(|n|!sourced.contains(*n)){if disputed.as_object_mut().is_some_and(|m|m.shift_remove(n).is_some()){t["_picture_upheld"][n]="source".into();}}
     if lines.is_empty()&&red_lines.is_empty()&&!truthy(&disputed){return Ok(None)}
     let keyed=!lines.is_empty();let semantic_only=truthy(&disputed)&&lines.is_empty()&&red_lines.is_empty();let mut evidence=red_lines;if analysis.is_empty()||checks.iter().any(|(_,f)|truthy(&f["wrong"])){evidence.extend(lines)}
@@ -175,7 +175,10 @@ pub fn check(ctx:&Review<'_>,model:&mut dyn Models,q:&Value,t:&mut Value,body:&s
             let dropped = m.shift_remove("_dropped");
             errors.extend(dropped.iter().flat_map(list).filter_map(Value::as_str).map(str::to_owned));
             m.retain(|n, row| ours.get(n).is_some() && !array_s(row, 0).is_empty());
-            m.extend(held.as_object().unwrap().clone());
+            // A vote for our answer is never lost to the one before it.
+            for (n, row) in held.as_object().unwrap() {
+                if !(strict(n) && m.get(n).is_some_and(|new| alike(&new[0], &ours[n.as_str()], grammar))) { m.insert(n.clone(), row.clone()); }
+            }
             let lacks = dropped.is_some() && number_keys(&asked).iter().any(|n| strict(n) && m.get(n).is_none());
             if again>0 && (m.is_empty() || lacks) { again-=1; held=v; continue }
             held=json!({});

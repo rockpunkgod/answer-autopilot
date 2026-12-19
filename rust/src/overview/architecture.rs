@@ -109,7 +109,7 @@ pub(super) fn view(
             .collect::<Vec<_>>()
     };
     let spent = Usage::new(&s.home).summary_at(24., rt.moment.timestamp_micros() as f64 / 1e6);
-    let classify = ["classify", "batch_plan_review"];
+    let classify = ["classify", "batch_plan_review", "later_pages"];
     let local = &rt.health["local"];
     let local_down = truthy(local) && !truthy(&local["ok"]);
     let zyb = &rt.health["zyb"];

@@ -5420,6 +5420,16 @@
       "historical_ref": "AA-206，2026-12-19 第 903 单第 3 张照片只找了一次原图；合成照片"
     },
     {
+      "case_id": "FS-TICKET-129",
+      "domain": "ticket",
+      "title": "整批检查按图定题型时，听力页的题不当成阅读理解",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::later::fs_ticket_129_a_listening_page_is_no_reading",
+      "historical_ref": "AA-208 独立审查；合成页面文字"
+    },
+    {
       "case_id": "FS-TICKET-128",
       "domain": "ticket",
       "title": "不含听力的卷子完形从 21 题、语法从 36 题开始时，按材料规划的题型不按高考编号改",
@@ -5432,7 +5442,7 @@
     {
       "case_id": "FS-TICKET-127",
       "domain": "ticket",
-      "title": "一句“讲下这道题”之后又发来的题图也讲，补的任务按那张图的题型；点了题号或只发了续页的照旧",
+      "title": "一句“讲下这道题”之后又发来的题图也讲，由规划模型判断并入、另讲还是不讲；答复用不了时沿用原规划，点了题号的不再问",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "lib",

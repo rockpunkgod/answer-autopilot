@@ -37,20 +37,20 @@ pub fn pen_messages(number: u32, lines: Value) -> Vec<Value> {
 /// print: behind a stem or an option (31 of 523 questions), in a blank ("____ BC They also help").
 pub fn unwritten(item: &Value) -> Value {
     static END: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"([?？!！.。:：_＿"”)）])\s*(?:\d{1,2}\s*)?[A-G]{1,3}\s*$|\s[A-G]{2,3}\s*$"#).unwrap()
+        Regex::new(r#"(?:([?？!！.。:：_＿"”)）])(?:\s+\d{1,2})?\s*[A-G]{1,3}|([A-Za-z])\s+[A-G]{2,3})\s*$"#).unwrap()
     });
     static FRONT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\s*[A-G]{1,3}\s+((?:What|Which|Why|How|Who|Where|When|According|The|In)\b)").unwrap());
     static BLANK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)(_{2,}|\b\d{2})[ \t]*[A-G]{1,3}\.?([ \t]+[A-Z]|[ \t]*$)").unwrap());
+        LazyLock::new(|| Regex::new(r"(?m)(?:(_{2,})[ \t]*[A-G]{1,3}|(\b\d{2})[ \t]*[A-G])\.?([ \t]+[A-Z]|[ \t]*$)").unwrap());
     static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)([?？])[ \t]*[A-G]{1,3}[ \t]*$").unwrap());
-    let end = |text: &str| END.replace(text, "$1").trim_end().to_owned();
+    let end = |text: &str| END.replace(text, "$1$2").trim_end().to_owned();
     let mut item = item.clone();
     item["stem"] = FRONT.replace(&end(s(&item["stem"])), "$1").into_owned().into();
     for option in item["options"].as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
         *option = end(s(option)).into();
     }
-    item["passage"] = LINE.replace_all(&BLANK.replace_all(s(&item["passage"]), "$1$2"), "$1").into_owned().into();
+    item["passage"] = LINE.replace_all(&BLANK.replace_all(s(&item["passage"]), "$1$2$3"), "$1").into_owned().into();
     item
 }
 
@@ -303,6 +303,8 @@ mod tests {
             ("What is the best title? BC", "A clue. D", "It is old. A new one came.", ("What is the best title?", "A clue.", "It is old. A new one came.")),
             ("The word \"it\" refers to ______. BC", "Crisis AC", "____ BC They also help.", ("The word \"it\" refers to ______.", "Crisis", "____ They also help.")),
             ("C What can we learn", "He left. 17 C", "Read more. 37 F\nIt works. ____ A Then rest.", ("What can we learn", "He left.", "Read more. 37\nIt works. ____ Then rest.")),
+            // Not a year, a time or a price.
+            ("It dates from 221 BC", "At 10:30 C", "In 55 BC Julius came.", ("It dates from 221 BC", "At 10:30 C", "In 55 BC Julius came.")),
             ("A study shows that", "Plan B", "In 2010 A was first.", ("A study shows that", "Plan B", "In 2010 A was first.")),
         ] {
             let (a, b, c, other) = clean(stem, option, passage);

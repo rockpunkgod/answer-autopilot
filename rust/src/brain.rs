@@ -41,7 +41,7 @@ fn s(v: &Value) -> &str {
 fn items(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
-fn front(text: &str, count: usize) -> &str {
+pub(crate) fn front(text: &str, count: usize) -> &str {
     text.char_indices()
         .nth(count)
         .map_or(text, |(i, _)| &text[..i])

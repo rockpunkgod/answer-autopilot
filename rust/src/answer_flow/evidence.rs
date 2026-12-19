@@ -18,7 +18,7 @@ pub(crate) fn original_text(path: &std::path::Path) -> Result<String> {
     paper_ocr::with_engine(|ocr| answer_vision::paper::original_text(ocr, path).map_err(|e| e.to_string()))
 }
 use paper_ocr::{printed_line_order,reading_blocks};
-pub use reading::{runs_on,same_stem,inference_paragraph,matches_visible_options,visual as visual_choices};
+pub use reading::{same_stem,inference_paragraph,matches_visible_options,visual as visual_choices};
 pub use completion::{cloze_items,paired_options};
 pub(crate) use completion::{cloze_option_line,change_focus};
 pub use insertion::{gap_items,matched_sheet as matched_gap_sheet,printed as printed_gap_items,checked_gap_reasoning};

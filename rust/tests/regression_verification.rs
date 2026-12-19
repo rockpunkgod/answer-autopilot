@@ -1467,7 +1467,7 @@ fn fs_verify_047_another_pen_is_an_opinion_until_an_independent_solution_agrees(
             (
                 vec![lost(), pair("B", "C"), pair("D", "C"), pair("D", "C")],
                 4,
-                "30 D，31 C",
+                "30 B，31 C",
             ),
             (
                 vec![

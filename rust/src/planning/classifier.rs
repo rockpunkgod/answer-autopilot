@@ -555,7 +555,7 @@ impl Planner<'_> {
             scope = "all_batch";
         }
         if batch(scope) {
-            messages.push(json!({"role":"assistant","content":initial}));
+            messages.push(json!({"role":"assistant","content":initial.clone()}));
             let review = if makeup {
                 format!(
                     "{REVIEW}\n本次补讲由程序比对上次范围。先列原单所有篇目和每篇全部可辨题号，包括已经讲过的；同篇尽量沿用此前材料名称。每个任务核对学生答案。原单任务：{}",
@@ -861,7 +861,13 @@ impl Planner<'_> {
             && !truthy(&read["explain"])
             && !truthy(&read["asks_meaning"])
         {
-            later::left_out(q, &mut tasks, &v["coverage"], &words)?;
+            let mut coverage = v["coverage"].take();
+            later::left_out(q, &mut tasks, &mut coverage, &words, |prompt| {
+                messages.push(json!({"role":"assistant","content":initial}));
+                messages.push(json!({"role":"user","content":prompt}));
+                chat(&messages, 180, Some("later_pages"))
+            })?;
+            v["coverage"] = coverage;
         }
         if late {
             tasks = found::keep(q, tasks)?;
