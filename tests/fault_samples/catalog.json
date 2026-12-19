@@ -5420,6 +5420,16 @@
       "historical_ref": "AA-206，2026-12-19 第 903 单第 3 张照片只找了一次原图；合成照片"
     },
     {
+      "case_id": "FS-TICKET-128",
+      "domain": "ticket",
+      "title": "不含听力的卷子完形从 21 题、语法从 36 题开始时，按材料规划的题型不按高考编号改",
+      "reproducible_offline": true,
+      "requires_feature": "native-ocr",
+      "suite": "lib",
+      "test_name": "planning::classifier::later::fs_ticket_128_exercises_planned_from_their_pages_keep_their_kind",
+      "historical_ref": "AA-208 独立审查发现；合成规划"
+    },
+    {
       "case_id": "FS-TICKET-127",
       "domain": "ticket",
       "title": "一句“讲下这道题”之后又发来的题图也讲，补的任务按那张图的题型；点了题号或只发了续页的照旧",
@@ -5442,7 +5452,7 @@
     {
       "case_id": "FS-VERIFY-046",
       "domain": "verification",
-      "title": "没有红笔的页面，黑笔划掉、换彩色笔改写的字母，两次看清且与讲解不同才算订正",
+      "title": "没有红笔的页面，黑笔划掉、换彩色笔改写的字母，两次看清且与讲解不同才作为意见；同一支笔改的不算",
       "reproducible_offline": true,
       "requires_feature": "native-ocr",
       "suite": "lib",
