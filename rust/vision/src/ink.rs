@@ -459,7 +459,7 @@ pub(crate) fn paper_estimate(image: &RgbImage) -> PhotoResult<(RgbImage, RgbImag
 }
 
 /// sRGB levels as linear light.
-fn linear() -> [f32; 256] {
+pub(crate) fn linear() -> [f32; 256] {
     std::array::from_fn(|i| {
         let s = i as f32 / 255.0;
         if s <= 0.04045 {

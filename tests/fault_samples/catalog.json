@@ -5420,6 +5420,15 @@
       "historical_ref": "AA-206，2026-12-19 第 903 单第 3 张照片只找了一次原图；合成照片"
     },
     {
+      "case_id": "FS-VISION-090",
+      "domain": "vision_text",
+      "title": "昏暗偏色的照片上也能看出换了一支笔，只裁所问的那一题",
+      "reproducible_offline": true,
+      "suite": "vision_lib",
+      "test_name": "pens::tests::fs_vision_090_a_second_pen_shows_on_dim_tinted_paper",
+      "historical_ref": "AA-207，第 903 单 31 题黑笔写 B、蓝笔改 C 没有算作订正；合成页面"
+    },
+    {
       "case_id": "FS-VISION-089",
       "domain": "vision_text",
       "title": "同一应用的下一页先存下整图时，不当成本页还没到的原图",
