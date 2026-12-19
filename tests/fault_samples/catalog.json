@@ -5460,6 +5460,24 @@
       "historical_ref": "AA-207，第 903 单 31 题；合成读图结果"
     },
     {
+      "case_id": "FS-VERIFY-047",
+      "domain": "verification",
+      "title": "换笔改写的字母只是意见，三票一致才改；只看印刷题面独立做两遍也一致才按订正处理",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_047_another_pen_is_an_opinion_until_an_independent_solution_agrees",
+      "historical_ref": "AA-207，第 903 单 31 题；合成判决票"
+    },
+    {
+      "case_id": "FS-VERIFY-048",
+      "domain": "verification",
+      "title": "文章从前一页开始时，复核拿到的是接好的全文，不同的两篇不会接在一起",
+      "reproducible_offline": true,
+      "suite": "regression_verification",
+      "test_name": "fs_verify_048_a_passage_started_on_the_page_before_is_whole",
+      "historical_ref": "AA-209，第 914 单 C 篇；合成页面文字"
+    },
+    {
       "case_id": "FS-VISION-090",
       "domain": "vision_text",
       "title": "昏暗偏色的照片上也能看出换了一支笔，只裁所问的那一题",
